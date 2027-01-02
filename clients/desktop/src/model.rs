@@ -245,6 +245,7 @@ pub struct AgentReport {
     pub error: Option<Box<str>>,
     /// Only its terminal's notifications tell what it does: nothing of easl runs in it.
     pub notifies: bool,
+    pub terminal_input: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -329,7 +330,7 @@ impl BoardObject {
     /// Its agent takes mentions beside a prompt, through what easl runs in it.
     #[cfg(feature = "viewer")]
     pub fn takes_mentions(&self) -> bool {
-        self.runs_agent() && self.agent_report.as_ref().is_some_and(|report| !report.notifies)
+        self.runs_agent() && self.agent_report.as_ref().is_some_and(|report| !report.notifies && report.terminal_input)
     }
 
     /// The name of the folder that this terminal starts in.
@@ -790,9 +791,16 @@ impl<'de> Deserialize<'de> for BoardObject {
             })).filter(|name| Some(name.as_str()) != title.as_deref()).map(String::into_boxed_str);
         #[cfg(feature = "viewer")]
         let agent_report = props.agent.filter(|_| kind == Kind::Terminal)
-            .and_then(|raw| parse::<Map<String, Value>>(Some(raw))?.get("kind")?.as_str().map(Box::from))
-            .map(|kind| Box::new(AgentReport {
+            .and_then(|raw| {
+                let agent = parse::<Map<String, Value>>(Some(raw))?;
+                let kind = agent.get("kind")?.as_str()?;
+                let terminal_input = kind != "omp-managed" ||
+                    agent.get("terminalInput").and_then(Value::as_bool) == Some(true);
+                Some((Box::from(kind), terminal_input))
+            })
+            .map(|(kind, terminal_input)| Box::new(AgentReport {
                 kind,
+                terminal_input,
                 name: text(props.name).filter(|name| !name.trim().is_empty()).map(String::into_boxed_str),
                 error: lifecycle.as_ref().and_then(|report| parse::<Box<str>>(report.error)),
                 notifies: lifecycle.as_ref()

@@ -27,6 +27,7 @@ type inboxWaiter struct {
 	id       any
 	conn     Conn
 	tile     string
+	lease    int
 	protocol int
 	wakeOnly bool
 	timer    *time.Timer
@@ -198,7 +199,7 @@ func (r *Router) queueMessage(ctx context.Context, rid any, text string, termina
 		if queued, ok := queuedMessage(b, terminal.ID, id); ok {
 			return r.duplicateMessage(rid, queued, terminal, b)
 		}
-		if _, restarting := r.restarts[terminal.ID]; restarting {
+		if _, restarting := r.restarts[terminal.ID]; restarting && !board.ManagedAttach(terminal) {
 			return nil, restartingFailure(terminal.ID)
 		}
 		if r.noteIntegrationGone(b, terminal.ID) || b.AgentExited(terminal.ID) {
@@ -248,6 +249,10 @@ func queuedMessage(b *board.Board, terminal, id string) (board.Message, bool) {
 // request; this one is refused all the same.
 func (r *Router) noteIntegrationGone(b *board.Board, tile string) bool {
 	terminal, ok := b.Objects()[tile]
+	if ok && board.ManagedLeaseExpired(terminal, time.Now()) {
+		_ = b.Sending(func() error { return b.ExpireManagedLease(tile) }, nil)
+		return false // The viewer remains, but there is no live peer integration.
+	}
 	if !ok || !board.TakesMessages(terminal) || board.TerminalHost(terminal) != "" {
 		return false
 	}
@@ -360,6 +365,16 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 	if hasNoticeAck && (!wakeOnly || protocol < board.PageNoticeProtocol) {
 		return nil, invalid("noticeAck requires wakeOnly: true and protocol ≥ %d", board.PageNoticeProtocol)
 	}
+	var lease int
+	if v := p["lease"]; v != nil {
+		var ok bool
+		if lease, ok = model.Int(v); !ok || lease <= 0 {
+			return nil, invalid("lease must be a positive integer")
+		}
+	}
+	if err := b.CheckInboxLease(tile, lease); err != nil {
+		return nil, err
+	}
 	delivered := false
 	if ack := strings_(p["ack"]); len(ack) > 0 {
 		delivered = len(b.AckMessages(ack, tile, false)) > 0
@@ -387,9 +402,9 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 	h := r.newHolder(c)
 	offered := r.offer(tile, b, h, protocol, wakeOnly)
 	if len(offered) > 0 || waitMs == 0 {
-		return r.readInbox(offered, tile, b, h, protocol, wakeOnly)
+		return r.readInbox(offered, tile, b, h, lease, protocol, wakeOnly)
 	}
-	w := &inboxWaiter{id: id, conn: c, tile: tile, protocol: protocol, wakeOnly: wakeOnly}
+	w := &inboxWaiter{id: id, conn: c, tile: tile, lease: lease, protocol: protocol, wakeOnly: wakeOnly}
 	r.inboxWaiters = append(r.inboxWaiters, w)
 	w.timer = time.AfterFunc(time.Duration(waitMs)*time.Millisecond, func() {
 		r.reg.Mu.Lock()
@@ -397,7 +412,11 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 		for i, x := range r.inboxWaiters {
 			if x == w {
 				r.inboxWaiters = append(r.inboxWaiters[:i:i], r.inboxWaiters[i+1:]...)
-				w.conn.Send(okReply(w.id, map[string]any{"messages": []any{}}))
+				if err := b.CheckInboxLease(tile, w.lease); err != nil {
+					w.conn.Send(failureReply(w.id, err))
+				} else {
+					w.conn.Send(okReply(w.id, map[string]any{"messages": []any{}}))
+				}
 				return
 			}
 		}
@@ -409,7 +428,11 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 // takes and no open connection holds, now held by h; none while agent.restart has a client
 // kill and relaunch it (restarts).
 func (r *Router) offer(tile string, b *board.Board, h holder, protocol int, wakeOnly bool) []board.Message {
-	if _, restarting := r.restarts[tile]; restarting {
+	terminal := b.Objects()[tile]
+	if _, restarting := r.restarts[tile]; restarting && !board.ManagedAttach(terminal) {
+		return nil
+	}
+	if board.ManagedAttach(terminal) && !board.TakesMessages(terminal) {
 		return nil
 	}
 	pending := pendingFor(tile, b, protocol, wakeOnly)
@@ -491,7 +514,7 @@ const maxReadChanges = 4
 // once the board changed maxReadChanges times meanwhile, the messages rendered so far go and the
 // rest are let go. Nothing is delivered to a terminal gone or restarting, on a board closed or
 // closing, or over a connection closed. What a poll lets go of goes to the polls waiting for it.
-func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board, h holder, protocol int, wakeOnly bool) (any, error) {
+func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board, h holder, lease, protocol int, wakeOnly bool) (any, error) {
 	reads, labels := mention.NewReads(board.InboxBytes), board.NewLabels()
 	prepared := map[messageHold]preparedItem{}
 	revision := b.Revision()
@@ -502,12 +525,12 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 			r.serveInbox(tile, b)
 			return nil, fail(api.CodeUnavailable, "the connection closed or easld is closing")
 		}
-		if err := r.deliverable(tile, b); err != nil {
+		if err := r.deliverable(tile, b, lease); err != nil {
 			r.letGo(messages, tile, h, wakeOnly)
-			if _, closed := err.(*Failure); closed {
-				return nil, err
+			if err == errRestarting {
+				return map[string]any{"messages": []any{}}, nil
 			}
-			return map[string]any{"messages": []any{}}, nil
+			return nil, err
 		}
 		if b.Revision() != revision {
 			revision = b.Revision()
@@ -551,22 +574,22 @@ func (r *Router) readInbox(messages []board.Message, tile string, b *board.Board
 // errRestarting: a poll's terminal is held by agent.restart; it answers with nothing.
 var errRestarting = errors.New("restarting")
 
-// deliverable: messages may go to tile now. A board closed or closing, or the terminal gone, is
-// a *Failure for the poll; a restart holding the terminal is errRestarting.
-func (r *Router) deliverable(tile string, b *board.Board) error {
+// deliverable checks the terminal and lease again after an inbox read drops the registry lock.
+func (r *Router) deliverable(tile string, b *board.Board, lease int) error {
 	if current, open := r.reg.Board(b.ID()); !open || current != b {
 		return fail(api.CodeNotFound, "board %s was closed", b.ID())
 	}
 	if _, err := r.availableBoard(b); err != nil {
 		return err
 	}
-	if _, ok := b.Objects()[tile]; !ok {
+	terminal, ok := b.Objects()[tile]
+	if !ok {
 		return fail(api.CodeNotFound, "terminal %s was closed", tile)
 	}
-	if _, restarting := r.restarts[tile]; restarting {
+	if _, restarting := r.restarts[tile]; restarting && !board.ManagedAttach(terminal) {
 		return errRestarting
 	}
-	return nil
+	return b.CheckInboxLease(tile, lease)
 }
 
 // prepareBatch renders into prepared, through reads, the messages it lacks, in order, each
@@ -842,19 +865,30 @@ func (r *Router) serveInbox(tile string, b *board.Board) {
 	r.serveInboxKnowing(tile, b, board.NewLabels())
 }
 
-// serveInboxKnowing is serveInbox knowing what labels learnt of senders' names and titles.
-func (r *Router) serveInboxKnowing(tile string, b *board.Board, labels *board.Labels) {
+func (r *Router) rejectStaleInboxes(tile string, b *board.Board) {
 	kept := r.inboxWaiters[:0]
 	for _, w := range r.inboxWaiters {
-		if w.conn.IsOpen() {
-			kept = append(kept, w)
-		} else {
+		if !w.conn.IsOpen() {
 			w.timer.Stop()
+			continue
 		}
+		if w.tile == tile {
+			if err := b.CheckInboxLease(tile, w.lease); err != nil {
+				w.timer.Stop()
+				w.conn.Send(failureReply(w.id, err))
+				continue
+			}
+		}
+		kept = append(kept, w)
 	}
 	clear(r.inboxWaiters[len(kept):])
 	r.inboxWaiters = kept
-	if _, restarting := r.restarts[tile]; restarting {
+}
+
+// serveInboxKnowing is serveInbox knowing what labels learnt of senders' names and titles.
+func (r *Router) serveInboxKnowing(tile string, b *board.Board, labels *board.Labels) {
+	r.rejectStaleInboxes(tile, b)
+	if _, restarting := r.restarts[tile]; restarting && !board.ManagedAttach(b.Objects()[tile]) {
 		return
 	}
 	boards, senders := r.reg.SortedBoards(), board.NewSenders(labels)
@@ -900,7 +934,7 @@ func (r *Router) answerWoken(w *inboxWaiter, h holder, messages []board.Message)
 	b, err := r.boardForObject(w.tile)
 	var result any
 	if err == nil {
-		result, err = r.readInbox(r.stillHeld(messages, w.tile, b, h, w.protocol, w.wakeOnly), w.tile, b, h, w.protocol, w.wakeOnly)
+		result, err = r.readInbox(r.stillHeld(messages, w.tile, b, h, w.protocol, w.wakeOnly), w.tile, b, h, w.lease, w.protocol, w.wakeOnly)
 	} else {
 		r.letGo(messages, w.tile, h, w.wakeOnly)
 	}
@@ -1066,7 +1100,7 @@ func (r *Router) pageAgent(page model.Object, b *board.Board) (string, error) {
 	case !board.TakesPageMessages(terminal):
 		return "", fail(api.CodeUnsupported, "the agent in terminal %s that created this page does not take page messages: it needs an integration at protocol ≥ %d", creator, board.PageNoticeProtocol)
 	}
-	if _, restarting := r.restarts[creator]; restarting {
+	if _, restarting := r.restarts[creator]; restarting && !board.ManagedAttach(terminal) {
 		return "", restartingFailure(creator)
 	}
 	return creator, nil

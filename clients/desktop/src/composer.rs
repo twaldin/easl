@@ -82,6 +82,7 @@ pub(super) struct Item {
     pub agent: bool,
     /// A terminal whose agent takes mentions beside a prompt. Another one gets them as text.
     pub takes_mentions: bool,
+    pub managed_omp: bool,
     pub x: f64,
     pub y: f64,
 }
@@ -106,6 +107,7 @@ impl Item {
             terminal: object.kind == Kind::Terminal,
             agent: object.runs_agent(),
             takes_mentions: object.takes_mentions(),
+            managed_omp: object.agent_report.as_ref().is_some_and(|report| report.kind.as_ref() == "omp-managed"),
             x: object.frame.x,
             y: object.frame.y,
         }
@@ -3106,7 +3108,10 @@ impl Composer {
             let item = self.items.iter().find(|item| item.id == *target);
             // An agent that waits takes the text as its answer, alone.
             let answers = self.asks(target).is_some();
-            let writes = item.is_some_and(|item| !item.takes_mentions) && !answers;
+            // An inline mention block would turn a command into prose before the host checks it.
+            let managed_command = item.is_some_and(|item| item.managed_omp)
+                && text.trim_start().starts_with(['/', '!', '$']);
+            let writes = item.is_some_and(|item| !item.takes_mentions) && !answers && !managed_command;
             let staged = saved
                 .tokens
                 .iter()

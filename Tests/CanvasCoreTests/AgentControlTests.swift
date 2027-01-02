@@ -214,6 +214,30 @@ final class AgentControlTests {
 
     // MARK: agent.restart
 
+    @Test func managedOwnerViewerRestartsWithoutReplacingTheOwnerLease() async throws {
+        let viewer = ["tstack-v2", "owner", "terminal", "project"]
+        let tile = terminal(name: "owner", command: viewer)
+        let owner: [String: JSONValue] = ["tile": .string(tile), "kind": "omp-managed", "lease": 100]
+        let initial: [String: JSONValue] = owner.merging(["protocol": 4, "draft": .bool(true)]) { _, new in new }
+        let session: [String: JSONValue] = owner.merging(["sessionId": "s1"]) { _, new in new }
+        try await report(tile, "working", seq: 101, initial)
+        #expect(try await call("agent.report_session", session)["ok"] == .bool(true))
+        let before = board.objects[tile]?.props["agent"]
+        let send: [String: JSONValue] = ["target": .string(tile), "text": "keep this for the live owner"]
+        #expect(try await call("agent.prompt", send)["result"]?["delivery"] == "message")
+        #expect(try await call("agent.restart", ["target": .string(tile), "mode": "resume", "force": .bool(true)])["error"]?["code"] == "unavailable")
+        #expect(try await call("agent.restart", ["target": .string(tile), "mode": "fresh"])["result"]?["command"]?.array?.compactMap(\.string) == viewer)
+        #expect(board.objects[tile]?.props["agent"] == before)
+        #expect(board.messages[tile]?.first?.text == "keep this for the live owner")
+        #expect(try await call("agent.release", owner)["ok"] == .bool(true))
+        #expect(board.objects[tile]?.props["agent"] == nil && board.messages[tile] == nil)
+        #expect(try await call("agent.prompt", send)["error"]?["code"] == "unavailable")
+        let next: [String: JSONValue] = owner.merging(["lease": 200, "protocol": 4]) { _, new in new }
+        try await report(tile, "working", seq: 201, next)
+        #expect(try await call("agent.release", owner)["ok"] == .bool(true))
+        #expect(try await call("agent.prompt", send)["result"]?["delivery"] == "message")
+    }
+
     @Test func restartRefusesWhatWouldLoseWorkUnlessForced() async throws {
         let tile = terminal(name: "worker", command: ["omp"])
         _ = try await call("agent.report_session", ["tile": .string(tile), "kind": "omp", "sessionId": "s1"])

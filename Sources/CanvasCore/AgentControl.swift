@@ -238,6 +238,12 @@ extension ApiRouter {
         }
         if pasting[terminal.id] != nil { throw Self.pastingFailure(terminal.id) }
         let force = p["force"]?.bool == true
+        let viewer = PromptTarget.managedAttach(terminal)
+        if viewer {
+            guard mode == "fresh" else { throw Failure("unavailable", "\(terminal.id)'s owner is managed by its supervisor; fresh restarts only the viewer") }
+            guard PromptTarget.ownerViewerCommand(terminal) else { throw Failure("unavailable", "\(terminal.id) has no configured T-Stack viewer command to restart") }
+            guard args.isEmpty else { throw Failure("invalid_params", "restarting an owner viewer does not take agent arguments") }
+        }
         if !force { try refuseRestart(terminal, on: board) }
         let agent = terminal.props["agent"]
         let kind = agent?["kind"]?.string
@@ -246,7 +252,7 @@ extension ApiRouter {
             throw Failure("unavailable", "\(terminal.id) has no recorded agent session to resume (its agent never reported one, or it exited); mode fresh starts it anew")
         }
         let command = terminal.props["command"]?.array?.compactMap(\.string) ?? []
-        guard let launch = AgentResume.relaunch(kind: kind, command: command, session: session, model: agent?["model"]?.string,
+        guard let launch = AgentResume.relaunch(kind: viewer ? nil : kind, command: command, session: session, model: agent?["model"]?.string,
                                                 thinking: agent?["thinking"]?.string, args: args) else {
             throw Failure("unavailable", "\(terminal.id) runs no known agent and has no command to relaunch")
         }
@@ -266,7 +272,7 @@ extension ApiRouter {
         restarting.insert(tile)
         defer {
             restarting.remove(tile)
-            board.agentRestartEnded(tile)
+            if !viewer { board.agentRestartEnded(tile) }
             serveInbox(tile, on: board)
         }
         try await restartTerminal(board, tile, launch.argv, {
@@ -277,14 +283,16 @@ extension ApiRouter {
             // From the kill until the relaunch is recorded, the killed agent's release waits for
             // that record, which replaces it, so the tile keeps showing its lifecycle (an unseen
             // `done` stays: `Board.restartedAgent`).
-            board.agentRestartBegan(tile)
+            if !viewer { board.agentRestartBegan(tile) }
         }, {
             // Closed while its session was killed: its delete ended the agent session and
             // bounced the queue; there is nothing to relaunch into.
             guard board.objects[tile] != nil else { throw Failure("not_found", "terminal \(tile) was closed while it restarted: nothing was relaunched") }
-            board.endAgentSession(tile)
-            self.forgetPrompts(to: tile)
-            try board.restartedAgent(tile: tile, command: launch.command, agent: relaunched)
+            if !viewer {
+                board.endAgentSession(tile)
+                self.forgetPrompts(to: tile)
+                try board.restartedAgent(tile: tile, command: launch.command, agent: relaunched)
+            }
         })
         guard let current = board.objects[tile] else { throw Failure("not_found", "terminal \(tile) was closed while it restarted") }
         return .object(["agent": agentEntry(current, on: board), "command": .array(launch.argv.map(JSONValue.string))])
@@ -294,6 +302,12 @@ extension ApiRouter {
     /// message or draft a restart would lose, in that order, or the user in it. A draft no
     /// integration reports is one the user may have.
     private func refuseRestart(_ terminal: CanvasObject, on board: Board) throws {
+        if PromptTarget.managedAttach(terminal), PromptTarget.takesMessages(terminal) {
+            if terminalStatus?(board, terminal.id).focused == true {
+                throw Failure("conflict", "\(terminal.id) has keyboard focus: the user may be typing in it; force: true restarts anyway")
+            }
+            return // The owner and its editor/queue are not children of the viewer.
+        }
         switch Self.state(of: terminal) {
         case LifecycleState.blocked.rawValue:
             let blocker = terminal.props["lifecycle"]?["message"]?.string.map { " (“\($0)”)" } ?? ""

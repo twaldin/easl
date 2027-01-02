@@ -42,8 +42,37 @@ func RunsAgent(o model.Object) bool {
 	return LifecycleState(o) != "" && hasKind
 }
 
+const managedOMP = "omp-managed"
+
+// ManagedAttach identifies the supervisor's viewer even between owner launches.
+func ManagedAttach(o model.Object) bool {
+	agent, _ := o.Props["agent"].(map[string]any)
+	return agent["kind"] == managedOMP || OwnerViewerCommand(o)
+}
+
+// OwnerViewerCommand is the exact configured command that can safely be restarted as a viewer.
+func OwnerViewerCommand(o model.Object) bool {
+	words, _ := o.Props["command"].([]any)
+	if len(words) != 4 || words[1] != "owner" || words[2] != "attach" && words[2] != "terminal" {
+		return false
+	}
+	command, _ := words[0].(string)
+	return filepath.Base(command) == "tstack-v2"
+}
+
+// ManagedLeaseExpired is checked before routing to a disappeared owner, even when its viewer lives.
+func ManagedLeaseExpired(o model.Object, now time.Time) bool {
+	agent, _ := o.Props["agent"].(map[string]any)
+	until, _ := jsonInt(agent["leaseUntil"])
+	return agent["kind"] == managedOMP && int64(until) <= now.Unix()
+}
+
 // Drains: the terminal's agent integration takes staged mentions with its next prompt.
-func Drains(o model.Object) bool { return RunsAgent(o) && !NotifyingReports(o) }
+func Drains(o model.Object) bool {
+	agent, _ := o.Props["agent"].(map[string]any)
+	return RunsAgent(o) && !NotifyingReports(o) &&
+		(agent["kind"] != managedOMP || agent["terminalInput"] == true && !ManagedLeaseExpired(o, time.Now()))
+}
 
 func isLifecycleState(s string) bool {
 	for _, x := range model.LifecycleStates {
@@ -71,8 +100,10 @@ type Report struct {
 	Protocol *int
 	// Draft and Pid are what only the running agent knows (its unsent input, its process): a
 	// report keeps them in props.agent, a report without them removes them.
-	Draft *bool
-	Pid   *int
+	Draft         *bool
+	Pid           *int
+	Lease         int
+	TerminalInput bool
 }
 
 // ReportLifecycle applies lifecycle reports in sequence, including approvals, final answers,
@@ -115,13 +146,36 @@ func (b *Board) ReportLifecycle(r Report) error {
 		}
 		endedAt = stamp.UTC().Format(time.RFC3339Nano)
 	}
+	newLease := false
+	if r.Kind == managedOMP {
+		if r.Lease <= 0 {
+			return InvalidParams("omp-managed needs a lease")
+		}
+		key := managedLeaseKey(r.Tile)
+		agent, _ := terminal.Props["agent"].(map[string]any)
+		current, _ := jsonInt(agent["lease"])
+		if current != r.Lease {
+			if r.Lease <= b.lifecycleSeq[key] {
+				return InvalidParams("omp-managed lease was retired or replaced")
+			}
+			if agent["kind"] == managedOMP {
+				if err := b.ReleaseAgent(r.Tile); err != nil {
+					return err
+				}
+				terminal = b.objects[r.Tile]
+			}
+			keep(b, b.lifecycleSeq, key)
+			b.lifecycleSeq[key] = r.Lease
+			newLease = true
+		}
+	}
 	source := r.Source
 	if source == "" {
 		source = r.Kind
 	}
 	key := r.Tile + "|" + source
 	if r.Seq != nil {
-		if last, ok := b.lifecycleSeq[key]; ok && *r.Seq <= last {
+		if last, ok := b.lifecycleSeq[key]; ok && *r.Seq <= last && !newLease {
 			if r.State == "working" && r.Call != nil {
 				b.resolveApproval(r.Tile, *r.Call)
 			}
@@ -268,7 +322,13 @@ func orEmpty(v any) any {
 // agentPatch is what a report merges into props.agent: its kind, and its draft and pid, removed
 // when the report doesn't say them.
 func (r Report) agentPatch() map[string]any {
-	patch := map[string]any{"kind": r.Kind, "draft": nil, "pid": nil}
+	patch := map[string]any{"kind": r.Kind, "draft": nil, "pid": nil, "lease": nil, "leaseUntil": nil, "terminalInput": nil}
+	if r.Kind == managedOMP {
+		patch["lease"] = float64(r.Lease)
+		patch["leaseUntil"] = float64(time.Now().Unix() + 30)
+		patch["terminalInput"] = r.TerminalInput
+		patch["sessionPath"] = nil
+	}
 	if r.Draft != nil {
 		patch["draft"] = *r.Draft
 	}
@@ -365,6 +425,8 @@ func (b *Board) ReportParams(p map[string]any) error {
 	if n, ok := TruncInt(p["pid"]); ok {
 		r.Pid = &n
 	}
+	r.Lease, _ = jsonInt(p["lease"])
+	r.TerminalInput, _ = p["terminalInput"].(bool)
 	return b.ReportLifecycle(r)
 }
 
@@ -391,7 +453,7 @@ func jsonInt(v any) (int, bool) { return model.Int(v) }
 // runs (agent.restart relaunches it with them); one left out, or empty, keeps its last value.
 // Another session where one was recorded (a new conversation, or a replacement agent) ends the
 // agent session its messages were queued for (endAgentSession).
-func (b *Board) ReportSession(tile, kind string, sessionID, sessionPath, agentModel, thinking *string) error {
+func (b *Board) ReportSession(tile, kind string, sessionID, sessionPath, agentModel, thinking *string, lease int) error {
 	terminal, err := b.Object(tile)
 	if err != nil {
 		return err
@@ -399,6 +461,13 @@ func (b *Board) ReportSession(tile, kind string, sessionID, sessionPath, agentMo
 	agent, _ := model.Clone(terminal.Props["agent"]).(map[string]any)
 	if agent == nil {
 		agent = map[string]any{}
+	}
+	if kind == managedOMP {
+		current, _ := jsonInt(agent["lease"])
+		if lease <= 0 || current != lease {
+			return InvalidParams("omp-managed session report needs its registered lease")
+		}
+		sessionPath = nil // The supervisor, not Easl, owns the transcript.
 	}
 	previous, recorded := agent["sessionId"].(string)
 	agent["kind"] = kind
@@ -421,6 +490,70 @@ func (b *Board) ReportSession(tile, kind string, sessionID, sessionPath, agentMo
 	if recorded && sessionID != nil && *sessionID != previous {
 		b.endAgentSession(tile)
 	}
+	return nil
+}
+
+func managedLeaseKey(tile string) string { return tile + "|omp-managed:lease" }
+
+// CheckInboxLease fences managed inbox requests without mutating the queue.
+func (b *Board) CheckInboxLease(tile string, lease int) error {
+	terminal := b.objects[tile]
+	if lease == 0 && !ManagedAttach(terminal) {
+		return nil
+	}
+	agent, _ := terminal.Props["agent"].(map[string]any)
+	current, _ := jsonInt(agent["lease"])
+	if lease == 0 || current != lease || agent["kind"] != managedOMP {
+		if lease > 0 && (lease <= b.lifecycleSeq[managedLeaseKey(tile)] || lease < current) {
+			return InvalidParams("omp-managed lease was retired or replaced")
+		}
+		return InvalidParams("omp-managed inbox needs its registered lease")
+	}
+	if ManagedLeaseExpired(terminal, time.Now()) {
+		return InvalidParams("omp-managed lease expired; renew with agent.report")
+	}
+	return nil
+}
+
+// ReleaseParams also fences spooled releases, which can arrive after a new launch.
+func (b *Board) ReleaseParams(tile, kind string, lease int) error {
+	terminal, err := b.Object(tile)
+	if err != nil {
+		return err
+	}
+	agent, _ := terminal.Props["agent"].(map[string]any)
+	if kind != managedOMP && agent["kind"] != managedOMP {
+		return b.ReleaseAgent(tile)
+	}
+	if kind != managedOMP || lease <= 0 {
+		return nil
+	}
+	key := managedLeaseKey(tile)
+	if lease > b.lifecycleSeq[key] {
+		keep(b, b.lifecycleSeq, key)
+		b.lifecycleSeq[key] = lease
+	}
+	current, _ := jsonInt(agent["lease"])
+	if agent["kind"] != managedOMP || current != lease {
+		return nil
+	}
+	return b.ReleaseAgent(tile)
+}
+
+// ExpireManagedLease stops routing after a missed heartbeat but lets the same live process
+// recover (for example, after the board was closed). Explicit release cannot be recovered.
+func (b *Board) ExpireManagedLease(tile string) error {
+	terminal, ok := b.objects[tile]
+	if !ok || !ManagedLeaseExpired(terminal, time.Now()) || LifecycleState(terminal) == "" {
+		return nil
+	}
+	agent := model.Merge(terminal.Props["agent"], map[string]any{"protocol": nil, "pid": nil, "draft": nil})
+	if _, err := b.Update(tile, nil, nil, nil, map[string]any{"lifecycle": nil, "agent": agent}, tile, ""); err != nil {
+		return err
+	}
+	b.endAgentSession(tile)
+	b.DropComposerPrompts(tile)
+	b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": nil})
 	return nil
 }
 
@@ -613,7 +746,7 @@ func (b *Board) TerminalNotice(tile, message, program string, watched, bell, ans
 	if state := LifecycleState(terminal); state != "" && state != "unknown" && !NotifyingReports(terminal) {
 		return nil
 	}
-	if program != "" && !(bell && answersKey) {
+	if !ManagedAttach(terminal) && program != "" && !(bell && answersKey) {
 		kind := program
 		if NotifyingReports(terminal) {
 			agent, _ := terminal.Props["agent"].(map[string]any)
@@ -655,6 +788,9 @@ func (b *Board) TerminalAtPrompt(tile string) error {
 	terminal, ok := b.objects[tile]
 	if !ok || terminal.Type != model.Terminal {
 		return nil
+	}
+	if ManagedAttach(terminal) {
+		return b.ExpireManagedLease(tile)
 	}
 	b.DropComposerPrompts(tile)
 	state := LifecycleState(terminal)
@@ -702,6 +838,13 @@ func (b *Board) Replay(entries []SpoolEntry) {
 		case "agent.report":
 			_ = b.Sending(func() error { return b.ReportParams(params) }, nil)
 		case "agent.release":
+			kind, _ := params["kind"].(string)
+			agent, _ := b.objects[e.Tile].Props["agent"].(map[string]any)
+			if kind == managedOMP || agent["kind"] == managedOMP {
+				lease, _ := jsonInt(params["lease"])
+				_ = b.Sending(func() error { return b.ReleaseParams(e.Tile, kind, lease) }, nil)
+				continue
+			}
 			source, ok := params["source"].(string)
 			if !ok {
 				source, _ = params["kind"].(string)

@@ -22,6 +22,7 @@ fn item(id: &str, kind: &str, title: &str, y: f64) -> Item {
         terminal: kind == "terminal",
         agent: kind == "terminal" && title.contains("omp"),
         takes_mentions: kind == "terminal",
+        managed_omp: false,
         x: 0.,
         y,
     }
@@ -444,6 +445,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                managed_omp: false,
                 x: 0.,
                 y: 80.,
             },
@@ -456,6 +458,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                managed_omp: false,
                 x: 0.,
                 y: 40.,
             },
@@ -468,6 +471,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                managed_omp: false,
                 x: 10.,
                 y: 5.,
             },
@@ -480,6 +484,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                managed_omp: false,
                 x: 0.,
                 y: 1.,
             },
@@ -684,6 +689,46 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
     assert_eq!(within.params["text"], format!("<canvas-mentions>\n{typed}"));
     let again = composer.land(ticket, within.kind.clone(), Err(Fault::Lost));
     assert_eq!(again[0].params["text"], within.params["text"], "another text would be another prompt");
+}
+
+#[test]
+fn managed_omp_only_drains_opted_in_prose_and_never_turns_commands_into_prose() {
+    for (terminal_input, text, inline) in [
+        (None, "review", true),
+        (Some(false), "review", true),
+        (Some(true), "review", false),
+        (Some(false), "/model", false),
+        (Some(false), "!ls", false),
+        (Some(false), "$ ls", false),
+    ] {
+        let mut agent = json!({"kind": "omp-managed"});
+        if let Some(enabled) = terminal_input {
+            agent["terminalInput"] = json!(enabled);
+        }
+        let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": [
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 120, "h": 80}, "props": {"title": "Audit log"}},
+            {"id": "obj_owner", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 0, "y": 100, "w": 120, "h": 80},
+             "props": {"agent": agent, "lifecycle": {"state": "idle"}}},
+        ]});
+        let scene = super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let mut composer = Composer::at(CLOCK);
+        composer.open();
+        composer.sync_scene(&scene, Some("obj_owner"), None);
+        composer.commit_text(None, &format!("{text} @au"));
+        composer.press(&key("enter"));
+        let (_, calls) = send_ready(&mut composer);
+        let [call] = &calls[..] else { panic!("one prompt for the owner") };
+        assert_eq!(call.params["text"], format!("{text} [1]"));
+        if inline {
+            assert!(call.params.get("staged").is_none());
+            assert_eq!(call.written[0].mention.tile(), "obj_note");
+        } else {
+            assert!(call.written.is_empty(), "do not prepend a mention block to {text}");
+            assert_eq!(call.params["staged"][0]["target"]["object"], "obj_note");
+        }
+    }
 }
 
 #[test]
