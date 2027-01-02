@@ -1,7 +1,7 @@
 //! Files that the user drops on the board or opens by a link or by name, each in a tile of its kind.
 
 use super::{
-    Viewer, browser_chrome::NEW_BROWSER, browser_host::Go, placement::{Near, free_slot, taken}, web_engine, xy,
+    Viewer, browser_chrome::NEW_BROWSER, browser_host::{self, Go}, placement::{Near, free_slot, taken}, xy,
 };
 use crate::terminal::url_path;
 pub(super) use easl_desktop::{Media, media};
@@ -302,7 +302,7 @@ impl Viewer {
     pub(super) fn open_web_page(
         &mut self, url: &str, saved: Option<SystemTime>, beside: Option<&str>, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if web_engine::find_browser().is_err() {
+        if !browser_host::installed() {
             return cx.open_url(url);
         }
         let Some(scene) = self.edit_scene().filter(|scene| !scene.closed) else {

@@ -5,9 +5,10 @@ use super::web_engine::{Copied, Lease};
 use easl_desktop::{HostFile, Link, PreviewError, TransportError, copy_host_file, media_file};
 use gpui::SharedString;
 use std::{
+    borrow::Cow,
     env, fs,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::Arc,
 };
 
@@ -89,7 +90,25 @@ fn place(file: &fs::File, _: &Path) -> io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_vec(path).into())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// In the form that `fs::canonicalize` gives, which the root that it is compared with has.
+#[cfg(windows)]
+fn place(file: &fs::File, _: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is open, and the buffer has the length that is given.
+        let length = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0) } as usize;
+        match length {
+            0 => return Err(io::Error::last_os_error()),
+            // A buffer that is too small is answered with the length that it needs.
+            _ if length >= path.len() => path.resize(length + 1, 0),
+            _ => return Ok(std::ffi::OsString::from_wide(&path[..length]).into()),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn place(_: &fs::File, path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path)
 }
@@ -102,12 +121,41 @@ fn opened(path: &Path) -> Result<(fs::File, PathBuf), Missing> {
     #[cfg(unix)]
     // Opening a pipe would wait for its writer.
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path).map_err(|_| Missing::NotFound)?;
+    let file = options.open(literal(path)).map_err(|_| Missing::NotFound)?;
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(Missing::NotFound);
     }
     let place = place(&file, path).map_err(|_| Missing::NotFound)?;
     Ok((file, place))
+}
+
+/// Whether `path` may be opened. On Windows only one on a drive: to open `\\server\share` is to
+/// sign in to that server, and `\\.\name` is a device. `C:name` is wherever this app is on that drive.
+pub(super) fn on_a_drive(path: &Path) -> bool {
+    let mut parts = path.components();
+    !cfg!(windows) || matches!(parts.next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) && parts.next() == Some(Component::RootDir)
+}
+
+/// The whole path `path` in the form in which Windows takes every name for a file's. As paths are
+/// usually written, `CON`, `COM1` and the like are devices in any folder before Windows 11, and `NUL`
+/// still is.
+fn literal(path: &Path) -> Cow<'_, Path> {
+    let mut parts = path.components();
+    let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) = (parts.next(), parts.next()) else { return path.into() };
+    let Prefix::Disk(drive) = prefix.kind() else { return path.into() };
+    // That form has no `.`, `..` or `/`.
+    let mut names = Vec::new();
+    for part in parts {
+        match part {
+            Component::Normal(name) => names.push(name),
+            Component::ParentDir => drop(names.pop()),
+            _ => {}
+        }
+    }
+    let mut whole = std::ffi::OsString::from(format!(r"\\?\{}:\", char::from(drive)));
+    whole.push(names.join(std::ffi::OsStr::new(r"\")));
+    PathBuf::from(whole).into()
 }
 
 fn small_text(path: &Path) -> Option<String> {
@@ -131,8 +179,10 @@ fn repository(dir: &Path) -> Option<PathBuf> {
     if !kind.is_file() {
         return None;
     }
-    let git = fs::canonicalize(link.parent()?.join(small_text(&link)?.strip_prefix("gitdir:")?.trim())).ok()?;
-    let listed = fs::canonicalize(git.join(small_text(&git.join("gitdir"))?.trim())).ok()?;
+    // What these two files name may be anywhere.
+    let real = |path: PathBuf| on_a_drive(&path).then(|| fs::canonicalize(literal(&path)).ok())?;
+    let git = real(link.parent()?.join(small_text(&link)?.strip_prefix("gitdir:")?.trim()))?;
+    let listed = real(git.join(small_text(&git.join("gitdir"))?.trim()))?;
     let worktrees = git.parent()?;
     (listed == link && worktrees.file_name()? == "worktrees").then(|| worktrees.parent().map(Path::to_owned))?
 }
@@ -140,8 +190,11 @@ fn repository(dir: &Path) -> Option<PathBuf> {
 /// The real directory of `root`, if it is in the board's own or in a worktree of its repository.
 /// The host checks only how a tile spells its root, which may go through a link.
 fn real_root(board: &str, root: &str) -> Result<PathBuf, Missing> {
-    let board = fs::canonicalize(board).map_err(|_| Missing::NotFound)?;
-    let root = fs::canonicalize(root).map_err(|_| Missing::NotFound)?;
+    if !on_a_drive(Path::new(board)) || !on_a_drive(Path::new(root)) {
+        return Err(Missing::Refused);
+    }
+    let board = fs::canonicalize(literal(Path::new(board))).map_err(|_| Missing::NotFound)?;
+    let root = fs::canonicalize(literal(Path::new(root))).map_err(|_| Missing::NotFound)?;
     if root.starts_with(&board) || repository(&root).is_some_and(|shared| repository(&board) == Some(shared)) {
         Ok(root)
     } else {
@@ -150,7 +203,11 @@ fn real_root(board: &str, root: &str) -> Result<PathBuf, Missing> {
 }
 
 fn confined(root: &Path, path: &Path) -> Result<File, Missing> {
-    let (file, place) = opened(&root.join(path))?;
+    let path = root.join(path);
+    if !on_a_drive(&path) {
+        return Err(Missing::Refused);
+    }
+    let (file, place) = opened(&path)?;
     if !place.starts_with(root) {
         return Err(Missing::Refused);
     }
@@ -162,21 +219,35 @@ fn confined(root: &Path, path: &Path) -> Result<File, Missing> {
 /// chart an agent just drew, an image at that absolute path in a temporary directory.
 fn page_file(board: &str, root: &str, path: &str) -> Result<File, Missing> {
     let relative = path.trim_start_matches('/');
-    if relative.is_empty() || path.contains('\0') || relative.starts_with('~') {
+    // A file of Windows has no backslash in its name, and `\\server\share` would have this machine
+    // sign in to whatever server a page names.
+    if relative.is_empty() || path.contains('\0') || relative.starts_with('~') || cfg!(windows) && path.contains('\\') {
         return Err(Missing::Refused);
     }
     let root = real_root(board, root)?;
-    let found = confined(&root, Path::new(relative)).or_else(|error| confined(&root, Path::new(path)).map_err(|_| error));
-    if found.is_ok() || !image(Path::new(path)) {
+    let found = confined(&root, Path::new(relative));
+    let Some(whole) = whole(path) else { return found };
+    let found = found.or_else(|error| confined(&root, whole).map_err(|_| error));
+    if found.is_ok() || !image(whole) {
         return found;
     }
-    let Ok((file, place)) = opened(Path::new(path)) else { return found };
+    let Ok((file, place)) = opened(whole) else { return found };
     let temporary = [env::temp_dir(), "/tmp".into(), "/var/tmp".into()];
     if !image(&place) || !temporary.iter().any(|dir| fs::canonicalize(dir).is_ok_and(|dir| place.starts_with(dir))) {
         return found;
     }
     let size = file.metadata().map_err(|_| Missing::NotFound)?.len();
     Ok(File::Disk(Arc::new(file), size))
+}
+
+/// The request path `path` as a whole path of this machine. On Windows only one on a drive is:
+/// `//server/share` is another machine's.
+fn whole(path: &str) -> Option<&Path> {
+    if !cfg!(windows) {
+        return Some(Path::new(path));
+    }
+    let path = path.strip_prefix('/').unwrap_or(path);
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic()).then(|| Path::new(path))
 }
 
 fn image(path: &Path) -> bool {
@@ -280,7 +351,7 @@ fn missing(error: PreviewError) -> Missing {
 pub(super) async fn board_file(
     link: &Link, board: &str, root: &str, path: &str, limit: u64, mut admit: impl FnMut(u64) -> bool,
 ) -> Result<File, Missing> {
-    if matches!(link, Link::Relay(_)) {
+    if !link.on_this_machine() {
         let mut bytes = Vec::new();
         let file = HostFile { board, root, path: path.trim_start_matches('/') };
         let copied = copy_host_file(link, file, limit, &mut bytes, |size, _| admit(size), |_, _| {}).await;
@@ -302,6 +373,29 @@ fn megabytes(bytes: u64) -> SharedString {
     format!("{} MB", bytes.div_ceil(1024 * 1024)).into()
 }
 
+/// A new file for a copy of a video, open twice: to serve it and to fill it. It is gone once both
+/// are closed, which the end of this app does too.
+#[cfg(unix)]
+fn scratch(dir: &Path) -> io::Result<(fs::File, fs::File)> {
+    let name = dir.join("video");
+    let _ = fs::remove_file(&name);
+    let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&name)?;
+    fs::remove_file(&name)?;
+    Ok((file.try_clone()?, file))
+}
+
+/// Older Windows, and FAT, keep a removed file's name until its last handle closes, and
+/// until then neither take another file of that name nor let its folder go. So each copy has its own
+/// name, outside the browser's directory, and Windows removes it.
+#[cfg(windows)]
+fn scratch(_: &Path) -> io::Result<(fs::File, fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    let name = env::temp_dir().join(super::composer::submission_id().replace("sub_", "easl-video-"));
+    let file = fs::OpenOptions::new().read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(name)?;
+    Ok((file.try_clone()?, file))
+}
+
 /// The video at `path` of the board in `root`. From an SSH host it is copied first, which `label`
 /// follows, unless the last copy is of that very file.
 pub(super) async fn video_file(
@@ -314,21 +408,17 @@ pub(super) async fn video_file(
         Missing::TooLarge => "Video too large",
         Missing::NoHost => "Video needs --ssh",
     };
-    if !matches!(link, Link::Relay(_)) {
+    if link.on_this_machine() {
         let path = media_file(path).ok_or("Not a file in the board's folder")?.into_owned();
         let root = root.to_owned();
-        return smol::unblock(move || confined(&real_root(&root, &root)?, Path::new(&path))).await
+        // A `file:` URL of Windows leaves a `/` before the drive.
+        return smol::unblock(move || confined(&real_root(&root, &root)?, whole(&path).unwrap_or(Path::new(&path)))).await
             .map_err(|error| say(error).into());
     }
     let from = (link.clone(), board.0.to_owned(), board.1.map(str::to_owned), path.to_owned());
     let last = lease.copied().lock().unwrap().clone().filter(|copied| copied.from == from);
-    let name = lease.dir().join("video");
-    let opened = smol::unblock(move || {
-        let _ = fs::remove_file(&name);
-        let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&name)?;
-        fs::remove_file(&name)?;
-        Ok::<_, io::Error>((file.try_clone()?, file))
-    }).await;
+    let dir = lease.dir().to_owned();
+    let opened = smol::unblock(move || scratch(&dir)).await;
     let (file, to) = opened.map_err(|_| "No room for video")?;
     let mut to = smol::Unblock::new(to);
     let (mut shown, mut size) = (None, 0);
@@ -383,8 +473,13 @@ mod tests {
         // A page may also show an image that an agent drew in a temporary directory, but no other file there.
         fs::write(dir.path().join("chart.png"), "chart").unwrap();
         let page = |path: &str| page_file(root, root, path);
-        assert!(page(dir.path().join("chart.png").to_str().unwrap()).is_ok());
-        for path in [dir.path().join("secret.mp4").to_str().unwrap(), "/etc/passwd", "/../secret.mp4"] {
+        // As the path of a request names it.
+        let request = |name: &str| {
+            let path = dir.path().join(name).to_str().unwrap().to_owned();
+            if cfg!(windows) { format!("/{}", path.replace('\\', "/")) } else { path }
+        };
+        assert!(page(&request("chart.png")).is_ok());
+        for path in [&request("secret.mp4"), "/etc/passwd", "/../secret.mp4"] {
             assert!(page(path).is_err(), "{path}");
         }
         #[cfg(unix)]
@@ -393,6 +488,98 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("secret.mp4"), &disguised).unwrap();
             assert!(page(disguised.to_str().unwrap()).is_err(), "a link's name passed for an image");
         }
+    }
+
+    /// Opening a share would have this machine sign in to whatever server a page names.
+    #[cfg(windows)]
+    #[test]
+    fn a_page_names_no_file_of_another_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert_eq!(whole("//server/share/a.png"), None);
+        for path in ["//server/share/a.png", "/\\\\server\\share\\a.png", "/sub\\..\\a.png", "/??/UNC/server/share/a.png"] {
+            assert!(page_file(root, root, path).is_err(), "{path}");
+        }
+        assert_eq!(whole("/C:/Temp/a.png"), Some(Path::new("C:/Temp/a.png")));
+    }
+
+    /// Windows signs in to the server of a share that it opens, and a tile's path and root are
+    /// whatever its author wrote.
+    #[cfg(windows)]
+    #[test]
+    fn a_tile_opens_only_files_on_this_machines_drives() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp4"), "video").unwrap();
+        let root = dir.path().to_str().unwrap();
+        let real = real_root(root, root).unwrap();
+        // `.invalid` names no server, so nothing goes over the network.
+        let url = media_file("file:////easl.invalid/share/x.mp4").unwrap();
+        let shares = [r"\\easl.invalid\share\x.mp4", "//easl.invalid/share/x.mp4", r"\\?\UNC\easl.invalid\share\x.mp4", r"\\.\pipe\x", &url];
+        for path in shares {
+            assert!(matches!(confined(&real, Path::new(path)), Err(Missing::Refused)), "{path}");
+        }
+        assert!(matches!(real_root(root, r"\\easl.invalid\share"), Err(Missing::Refused)));
+        for path in ["a.mp4", dir.path().join("a.mp4").to_str().unwrap()] {
+            assert!(confined(&real, Path::new(path)).is_ok(), "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_video_on_this_machine_may_be_named_by_its_url() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp4"), "video").unwrap();
+        let root = dir.path().to_str().unwrap();
+        let link = easl_desktop::Relay::local(&dir.path().join("easld.exe"), &dir.path().join("easl.sock")).unwrap();
+        let (lease, _told) = Lease::fake(dir.path());
+        let url = format!("file:///{}", dir.path().join("a.mp4").to_str().unwrap().replace('\\', "/"));
+        let file = smol::block_on(video_file(&Link::Relay(link), ("brd", None), root, &url, &lease, 100, |_| ()));
+        assert!(file.is_ok(), "{url}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let real = real_root(root, root).unwrap();
+        assert!(matches!(confined(&real, Path::new("C:a.mp4")), Err(Missing::Refused)));
+        assert!(matches!(real_root(root, "C:"), Err(Missing::Refused)));
+    }
+
+    /// Windows 11 still takes `NUL` in any folder for the device, and Windows 10 all of these.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_named_as_a_device_is_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let real = real_root(root, root).unwrap();
+        fs::create_dir_all(real.join("sub").join("NUL")).unwrap();
+        for name in ["NUL", "CON", "COM1", "aux.mp4"] {
+            // `real` is verbatim, so this makes a file of that name.
+            fs::write(real.join(name), "file").unwrap();
+            let path = format!("{}/sub/../{name}", root.replace('\\', "/"));
+            for file in [confined(&real, Path::new(&path)), page_file(root, root, &format!("/{path}"))] {
+                let file = file.unwrap_or_else(|_| panic!("{path}"));
+                assert_eq!(file.read(0, file.size()).unwrap(), b"file", "{path}");
+            }
+        }
+        assert!(real_root(root, &format!(r"{root}\sub\NUL")).is_ok(), "a root of that name");
+    }
+
+    /// As where a removed file keeps its name until it is closed: see `scratch`.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_of_a_video_leaves_room_for_the_next_and_lets_the_browsers_directory_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = dir.path().join("browser");
+        fs::create_dir(&browser).unwrap();
+        let first = scratch(&browser).unwrap();
+        let second = scratch(&browser).expect("a second copy while the first is open");
+        let names = [&first, &second].map(|copy| place(&copy.0, Path::new("")).unwrap());
+        fs::remove_dir(&browser).expect("the directory goes while the copies are open");
+        drop((first, second));
+        assert!(names.iter().all(|name| !name.exists()), "{names:?}");
     }
 
     #[cfg(unix)]

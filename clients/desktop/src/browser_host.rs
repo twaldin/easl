@@ -110,8 +110,14 @@ mod browser_permissions;
 use browser_permissions::{Permission as BrowserPermission, Permits};
 const CLIPBOARD: &str = "https://clipboard.easl.invalid";
 
-/// Whether there is a browser to draw pages with.
-pub(super) static INSTALLED: LazyLock<bool> = LazyLock::new(|| web_engine::find_browser().is_ok());
+/// Whether there is a browser to draw the pages of browser tiles with. Windows runs one for HTML
+/// and video tiles alone: its browser tiles need profiles that keep sign-ins, which it has not yet.
+pub(super) fn installed() -> bool {
+    cfg!(unix) && web_engine::find_browser().is_ok()
+}
+
+/// [`installed`], looked up once.
+pub(super) static INSTALLED: LazyLock<bool> = LazyLock::new(installed);
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -2028,7 +2034,6 @@ impl Held {
 fn refusal(fault: Fault) -> Failure {
     match fault {
         Fault::NoBrowser => Failure::unavailable("Chrome or Chromium is not installed on this machine"),
-        Fault::Unsupported => Failure::new("unsupported", "this platform draws no web pages"),
         Fault::Gone => Failure::unavailable("the browser ended"),
         Fault::Slow => Failure::unavailable("the browser does not answer"),
         Fault::Refused(reason) => Failure::unavailable(reason),

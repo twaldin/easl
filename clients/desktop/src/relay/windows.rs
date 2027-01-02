@@ -9,6 +9,12 @@ use std::{
     ptr::{null, null_mut},
     time::Instant,
 };
+#[cfg(feature = "viewer")]
+use std::{
+    ffi::{OsStr, OsString},
+    os::windows::ffi::OsStrExt,
+    path::Path,
+};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, INVALID_HANDLE_VALUE,
@@ -31,6 +37,16 @@ use windows_sys::Win32::{
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
         },
+    },
+};
+#[cfg(feature = "viewer")]
+use windows_sys::Win32::{
+    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation},
+    System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     },
 };
 
@@ -284,6 +300,163 @@ fn check(success: i32) -> io::Result<()> {
     }
 }
 
+/// A program that started in a job of its own: it and its children end when this is dropped, or
+/// when this process ends however it does. Of this process's handles it gets only those it is
+/// given, and no console.
+#[cfg(feature = "viewer")]
+pub struct JobProcess {
+    process: OwnedHandle,
+    scope: Scope,
+}
+
+#[cfg(feature = "viewer")]
+impl JobProcess {
+    /// Starts `program`, which finds `inherit` under the values that they have here. Their copies
+    /// here are closed.
+    pub fn spawn(program: &Path, args: &[OsString], inherit: [OwnedHandle; 2]) -> io::Result<Self> {
+        let scope = Scope::new()?;
+        let application = wide(program.as_os_str())?;
+        let mut line = Vec::new();
+        quote_argument(program.as_os_str(), &mut line)?;
+        for argument in args {
+            line.push(b' '.into());
+            quote_argument(argument, &mut line)?;
+        }
+        line.push(0);
+        let handles = inherit.each_ref().map(|handle| handle.as_raw_handle());
+        for handle in handles {
+            // SAFETY: the handle is owned until this returns.
+            check(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
+        }
+        let job = [scope.job.as_raw_handle()];
+        let attributes = Attributes::new([
+            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles[..]),
+            // In the job from its first instruction, so no child of it can be outside.
+            (PROC_THREAD_ATTRIBUTE_JOB_LIST, &job[..]),
+        ])?;
+        // No standard handles: those of this process are not among the inherited.
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.lpAttributeList = attributes.list();
+        let mut started = PROCESS_INFORMATION::default();
+        // SAFETY: the strings are NUL-terminated and the command line is writable, and the
+        // attribute list and the handles that it names live through the call.
+        check(unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                null(),
+                null(),
+                &startup.StartupInfo,
+                &mut started,
+            )
+        })?;
+        // SAFETY: CreateProcessW transferred both handles to the caller.
+        let (process, _thread) = unsafe {
+            (OwnedHandle::from_raw_handle(started.hProcess), OwnedHandle::from_raw_handle(started.hThread))
+        };
+        Ok(Self { process, scope })
+    }
+
+    /// Whether the program itself has ended.
+    pub fn exited(&self) -> bool {
+        // SAFETY: the owned process handle has SYNCHRONIZE access.
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
+    }
+
+    /// Ends it and its children, and waits for the last of them.
+    pub async fn kill(&mut self) -> io::Result<()> {
+        self.scope.kill_and_drain().await
+    }
+}
+
+/// The attribute list of a new process, which points into the values that it was made with.
+#[cfg(feature = "viewer")]
+struct Attributes<'a> {
+    buffer: Vec<usize>,
+    values: std::marker::PhantomData<&'a [HANDLE]>,
+}
+
+#[cfg(feature = "viewer")]
+impl<'a> Attributes<'a> {
+    fn new(attributes: [(u32, &'a [HANDLE]); 2]) -> io::Result<Self> {
+        let mut size = 0;
+        // SAFETY: a null list asks for the size alone, and fails as it does.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
+        let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: the buffer is aligned and has the size that was asked for.
+        check(unsafe { InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), 2, 0, &mut size) })?;
+        let list = Self { buffer, values: std::marker::PhantomData };
+        for (attribute, value) in attributes {
+            // SAFETY: the list is initialized, and the value lives as long as it.
+            check(unsafe {
+                UpdateProcThreadAttribute(
+                    list.list(),
+                    0,
+                    attribute as usize,
+                    value.as_ptr().cast(),
+                    size_of_val(value),
+                    null_mut(),
+                    null(),
+                )
+            })?;
+        }
+        Ok(list)
+    }
+
+    fn list(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buffer.as_ptr().cast_mut().cast()
+    }
+}
+
+#[cfg(feature = "viewer")]
+impl Drop for Attributes<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `new` initialized the list.
+        unsafe { DeleteProcThreadAttributeList(self.list()) };
+    }
+}
+
+#[cfg(feature = "viewer")]
+fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = value.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Appends `argument` to a command line so that the program reads it back as it is: in quotes, with
+/// the backslashes before a quote doubled.
+#[cfg(feature = "viewer")]
+fn quote_argument(argument: &OsStr, line: &mut Vec<u16>) -> io::Result<()> {
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = b'\\' as u16;
+    line.push(QUOTE);
+    let mut slashes = 0;
+    for unit in argument.encode_wide() {
+        match unit {
+            0 => return Err(io::ErrorKind::InvalidInput.into()),
+            SLASH => slashes += 1,
+            QUOTE => {
+                line.extend(std::iter::repeat_n(SLASH, slashes + 1));
+                slashes = 0;
+            }
+            _ => slashes = 0,
+        }
+        line.push(unit);
+    }
+    line.extend(std::iter::repeat_n(SLASH, slashes));
+    line.push(QUOTE);
+    Ok(())
+}
+
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;
@@ -335,6 +508,42 @@ mod tests {
             if unsafe { RevertToSelf() } == 0 {
                 std::process::abort();
             }
+        }
+    }
+
+    /// A pipe that this process could hand on is not given away: once it is closed here, nobody
+    /// else holds it.
+    #[cfg(feature = "viewer")]
+    #[test]
+    fn a_job_process_gets_only_the_handles_it_is_given_and_ends_with_its_job() {
+        use std::io::Read;
+        let (given, _keep) = io::pipe().unwrap();
+        let (_open, other) = io::pipe().unwrap();
+        let (mut ends, bystander) = io::pipe().unwrap();
+        // SAFETY: the handle is owned.
+        check(unsafe { SetHandleInformation(bystander.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }).unwrap();
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let waits = Path::new(&system).join(r"System32\PING.EXE");
+        let mut process = JobProcess::spawn(&waits, &["-n".into(), "60".into(), "127.0.0.1".into()], [given.into(), other.into()]).unwrap();
+        drop(bystander);
+        assert_eq!(ends.read(&mut [0]).unwrap(), 0);
+        assert!(!process.exited(), "it ran on only because the pipe ended");
+        smol::block_on(process.kill()).unwrap();
+        assert!(process.exited());
+    }
+
+    #[cfg(feature = "viewer")]
+    #[test]
+    fn arguments_are_quoted_as_programs_read_them() {
+        for (argument, quoted) in [
+            (r"--dir=C:\Program Files\a", r#""--dir=C:\Program Files\a""#),
+            (r"ends\", r#""ends\\""#),
+            (r#"say "hi""#, r#""say \"hi\"""#),
+            (r#"\""#, r#""\\\"""#),
+        ] {
+            let mut line = Vec::new();
+            quote_argument(OsStr::new(argument), &mut line).unwrap();
+            assert_eq!(String::from_utf16(&line).unwrap(), quoted, "{argument}");
         }
     }
 

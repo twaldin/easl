@@ -6,7 +6,7 @@ use super::web_engine::{
     Budget, Engine, Event, Fault, Lease, ORIGIN, Page, REDRAWN, RENDERED, RESIZED, Share, TALLEST, View, bordered, input, picture,
     within,
 };
-use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, video_file};
+use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, on_a_drive, video_file};
 use super::web_message::{
     EXCERPT_BYTES, Gesture, Message, PAYLOAD_BYTES, Permit, Place, Reply, Target, allowed_host, excerpt, refused,
     set_state, submit,
@@ -251,7 +251,7 @@ pub(super) struct Source {
 
 impl Source {
     fn read(&self, reply: &Value) -> Option<Object> {
-        Object::parse(reply, &self.root, matches!(self.link, Link::Relay(_)))
+        Object::parse(reply, &self.root, !self.link.on_this_machine())
     }
 }
 
@@ -564,6 +564,8 @@ async fn blob(root: &str, commit: &str, path: &str) -> Result<Vec<u8>, Missing> 
     git.args(["-C", root, "cat-file", "blob", &format!("{commit}:./{path}")])
         .envs([("GIT_OPTIONAL_LOCKS", "0"), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    smol::process::windows::CommandExt::creation_flags(&mut git, windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let read = async {
         let mut git = git.spawn().ok()?;
         let mut bytes = Vec::new();
@@ -1033,7 +1035,8 @@ impl Session {
 
     /// `path` as it was at `commit`, on a board whose files are on this machine.
     async fn committed(&self, root: &str, commit: &str, path: &str) -> Result<Vec<u8>, Missing> {
-        if matches!(self.source.link, Link::Relay(_)) || commit.starts_with('-') {
+        // `git` opens the root, which the tile names.
+        if !self.source.link.on_this_machine() || !on_a_drive(std::path::Path::new(root)) || commit.starts_with('-') {
             return Err(Missing::NotFound);
         }
         blob(root, commit, path).await
@@ -2028,8 +2031,8 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
     Fault::Gone
 }
 
-/// Pages of a browser that is not there. Links to this machine, and browsers, are only on Unix.
-#[cfg(all(test, unix))]
+/// Pages of a browser that is not there.
+#[cfg(test)]
 mod session_tests {
     use super::super::web_engine::{Queued, sent};
     use super::*;
@@ -2063,8 +2066,15 @@ mod session_tests {
         Rig { session, queues, calls, acts: asked, input, inputs }
     }
 
+    #[cfg(unix)]
     fn local() -> Link {
         Link::Socket("/nonexistent/easl.sock".into())
+    }
+
+    #[cfg(windows)]
+    fn local() -> Link {
+        let absent = |name| std::path::Path::new(r"C:\nonexistent").join(name);
+        Link::Relay(easl_desktop::Relay::local(&absent("easld.exe"), &absent("easl.sock")).unwrap())
     }
 
     impl Rig {
@@ -2211,6 +2221,7 @@ mod session_tests {
     }
 
     /// The host's answers, one after the other, of which one with an `error` refuses. Tells what it was asked.
+    #[cfg(unix)]
     fn host(path: &std::path::Path, answers: Vec<Value>) -> Receiver<Value> {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::fs::PermissionsExt;
@@ -2249,6 +2260,7 @@ mod session_tests {
         assert!(matches!(result, Some(((), Some(Ready { failed: false })))));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_still_of_a_page_that_its_tile_shows_no_more_ends_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -2332,6 +2344,7 @@ mod session_tests {
 
     /// What the page hears of each of its messages, with a click before those that have one, and what the host
     /// was asked, which answers with `answers`.
+    #[cfg(unix)]
     fn talk(messages: Vec<(bool, Value)>, answers: Vec<Value>) -> (Vec<Reply>, Vec<Value>) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("s");
@@ -2353,6 +2366,7 @@ mod session_tests {
         })
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_page_reaches_its_agent_and_each_click_wakes_it_once() {
         let (submit, send) = (json!({"type": "state.submit", "keys": ["pick", "note"]}), json!({"type": "send", "payload": {"a": 1}}));
@@ -2384,6 +2398,7 @@ mod session_tests {
         assert_eq!(asked.len(), 4, "a page without a click asked the host");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_older_host_records_a_submission_and_takes_no_message() {
         let unknown = json!({"error": {"code": "invalid_params", "message": "unknown method page.send"}});

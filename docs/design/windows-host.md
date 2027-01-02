@@ -20,7 +20,7 @@ Current limitations and pending integration:
 
 - Remote connections over **SSH Subsystem** serve boards only; Windows-native remote terminals over SSH are not supported.
 - No Windows installer (MSI/NSIS), Authenticode signing, or Windows service integration is included.
-- Windows `easl` CLI and agent hooks, and live browser and HTML tiles, are not included.
+- Windows `easl` CLI and agent hooks, and live browser tiles, are not included.
 
 ## Result
 
@@ -28,7 +28,7 @@ On Windows 11 x64, a user unzips Easl Desktop, opens it, and gets a local board 
 
 Not in this plan:
 
-- Live web pages on Windows (`web_engine.rs`, `SUPPORTED = cfg!(unix)`). They need their own change. Browser and HTML tiles keep today's Windows behavior.
+- Live web pages on Windows. HTML and video tiles got them later: `web_engine_windows.rs` starts the installed Chrome, Chromium, or Edge with its DevTools pipe, in a job that ends it with the app. Browser tiles still need a lasting profile there: a directory that only its user can read, held by one browser at a time, and a browser that closes by itself, so that sign-ins are written. Their uploads, downloads, and forwarded ports are untested on Windows.
 - Connecting to a Windows host from another machine. The SSH attach guard is a POSIX script.
 - Windows on Arm, UNC roots and `\\wsl$` roots. Refuse those roots with a clear error.
 - Sessions that survive a sign-out or a reboot. After a reboot, `easld` restores terminals as it does on Linux.

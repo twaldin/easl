@@ -72,6 +72,8 @@ pub use relay::Relay;
 pub use relay::HostFile;
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use relay::{LinuxProcessGroup, RunningRelay as LinuxSshProbe, spawn_group_leader};
+#[cfg(all(windows, feature = "viewer"))]
+pub use relay::JobProcess;
 
 /// How the viewer reaches the host's API.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -82,6 +84,22 @@ pub enum Link {
     /// A process whose stdin and stdout are the host's socket, such as
     /// `ssh <host> nc -U [-N] <socket>`.
     Relay(Relay),
+}
+
+impl Link {
+    /// Whether the host runs on this machine, so that its boards' files are here. Windows reaches
+    /// its own host through a relay.
+    #[cfg(feature = "viewer")]
+    pub fn on_this_machine(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Socket(_) => true,
+            #[cfg(windows)]
+            Self::Relay(relay) => relay.local_socket().is_some(),
+            #[cfg(not(windows))]
+            Self::Relay(_) => false,
+        }
+    }
 }
 
 /// Which board a [`Follower`] link follows as it starts.

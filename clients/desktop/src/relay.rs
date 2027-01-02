@@ -29,6 +29,8 @@ pub use unix::{Scope as LinuxProcessGroup, spawn_group_leader};
 mod windows;
 #[cfg(windows)]
 use windows::Scope;
+#[cfg(all(windows, feature = "viewer"))]
+pub use windows::JobProcess;
 
 /// The host's socket unless `--host-socket` names another, in the remote `$HOME`.
 const HOST_SOCKET: &str = "~/.local/state/easl/easl.sock";
