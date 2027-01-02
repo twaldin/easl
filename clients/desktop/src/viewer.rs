@@ -750,6 +750,8 @@ fn open_with_config(
             viewer.follow_updates(dir, cx);
         }
         if !cfg!(test) && served {
+            // Before the window reaches for a host.
+            viewer.manage_local(cx).detach();
             viewer.start_browser_host(window, cx);
             viewer.start_agent_calls(viewer.config_dir.clone(), window, cx);
             if let Some(dir) = web_pictures::cache_dir().filter(|_| !launch.no_recent) {
@@ -5469,7 +5471,10 @@ impl Viewer {
                 let shown = this.update(cx, |viewer, cx| match read {
                     // A drag writes when it ends. Do not replace its appearance mid-gesture.
                     Ok(_) if viewer.settings_window.as_ref().is_some_and(|window| window.dragged()) => {}
-                    Ok(read) => viewer.show_settings(read, cx),
+                    Ok(read) => {
+                        viewer.see_kept(&read, cx);
+                        viewer.show_settings(read, cx);
+                    }
                     Err(error) => {
                         viewer.edits.notice = Some(error.into());
                         cx.notify();

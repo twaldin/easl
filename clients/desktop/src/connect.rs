@@ -5,6 +5,7 @@ use crate::answering::Pasted;
 use crate::clipboard;
 use crate::daemon_spawn::{self, Daemon, Installed, PROBE_TIMEOUT};
 use crate::palette::{BOARD, DONE, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, rgb, tint};
+use crate::settings::Settings;
 use super::board_tabs::Last;
 use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextInput, Waiting};
 #[cfg(unix)]
@@ -484,7 +485,14 @@ fn reach_local(socket: &Path, daemon: &Daemon) -> Result<(), String> {
     if Local::default_path().as_deref() == Some(socket) {
         return daemon.start(socket);
     }
+    #[cfg(unix)]
+    let default = Local::default_path().as_deref() == Some(socket);
     if daemon_spawn::ready(socket, PROBE_TIMEOUT) {
+        // One that stayed may be of an older version of the app.
+        #[cfg(unix)]
+        if default {
+            return daemon.start(socket);
+        }
         return Ok(());
     }
     #[cfg(unix)]
@@ -1231,6 +1239,33 @@ impl Viewer {
         .detach();
     }
 
+    /// Lets the local easld stay when the app goes, as settings say, and sees to one that stayed.
+    pub(super) fn manage_local(&self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(socket) = Local::default_path() else { return Task::ready(()) };
+        self.connection.daemon.manage(self.config_dir.clone(), socket);
+        self.tend_local(cx)
+    }
+
+    /// Sees to the local host if `read`, just read from the file, turns `keepServing` on.
+    pub(super) fn see_kept(&self, read: &Settings, cx: &mut Context<Self>) {
+        if self.connection.daemon.saw(read.recovery.is_none() && read.keep_serving) {
+            self.tend_local(cx).detach();
+        }
+    }
+
+    fn tend_local(&self, cx: &mut Context<Self>) -> Task<()> {
+        let daemon = self.connection.daemon.clone();
+        let tended = smol::unblock(move || daemon.tend());
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = tended.await {
+                let _ = this.update(cx, |viewer, cx| {
+                    viewer.edits.notice = Some(error.into());
+                    cx.notify();
+                });
+            }
+        })
+    }
+
     /// Starts the default easld if the host is on it and does not answer: its tab may have come back
     /// behind another host's. The link tries again until it is there.
     pub(super) fn wake_host(&self, cx: &mut Context<Self>) -> Task<()> {
@@ -1333,7 +1368,7 @@ impl Viewer {
                 }
                 let socket = local.path.as_ref()
                     .ok_or("Set an absolute EASL_HOME to start easld.")?;
-                if !local.ready {
+                if !local.ready || local.path == Local::default_path() {
                     daemon.start(socket)?;
                 }
                 let host = HostKey::Local { socket: socket.clone() };
