@@ -6448,6 +6448,7 @@ impl Render for Viewer {
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
                                 .children(self.edits.footer_notice()
                                     .or_else(|| self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)))
+                                    .or_else(|| settings::get().recovery.clone())
                                     .or_else(|| drawer_hint(self.drawer, asks > 0, self.answer_mode()).map(SharedString::from))
                                     .or_else(|| edit_hint(None, self.tool)))),
                     )

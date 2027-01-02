@@ -1,7 +1,7 @@
 use super::app_menu::{commands, scroll_cue};
 use super::settings_window::{Tab, dialog};
 use super::{RETRY_KEY, Viewer, chrome_heading, connect::button, list_row, modal};
-use crate::palette::{ERROR, HAIRLINE, HIGHLIGHT, MUTED, rgb};
+use crate::{palette::{ERROR, HAIRLINE, HIGHLIGHT, MUTED, rgb}, settings};
 use gpui::{
     Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, div, prelude::*,
     px, };
@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    fs,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(test)]
+use std::fs;
 
 const MAC: bool = cfg!(target_os = "macos");
 const PLAIN: Modifiers = Modifiers {
@@ -47,7 +47,7 @@ const THREE: Modifiers = Modifiers {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Binding<K> {
+pub(super) struct Binding<K> {
     key: K,
     modifiers: Modifiers,
 }
@@ -456,15 +456,17 @@ fn key_name(key: &str) -> Cow<'_, str> {
     })
 }
 
-type Overrides = BTreeMap<Action, Option<Binding<String>>>;
+pub(super) type Overrides = BTreeMap<Action, Option<Binding<String>>>;
 
 #[derive(Clone, Default)]
 enum Baseline {
     #[default]
     Absent,
     Present(Arc<Overrides>),
-    Recovery,
+    Recovery(Option<Arc<Overrides>>),
 }
+
+const BYTES: u64 = 1 << 20;
 
 #[derive(Serialize, Deserialize)]
 struct File<T> {
@@ -487,17 +489,7 @@ fn set(overrides: &mut Overrides, action: Action, chord: Option<Binding<String>>
 }
 
 fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
-            Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(metadata) => return Err(metadata),
-            Ok(_) => return Err(err),
-        },
-        Err(err) => return Err(err),
-    };
+    let Some(bytes) = settings::read_config(path, BYTES)? else { return Ok(None) };
     let disk: File<BTreeMap<String, Option<Binding<String>>>> = serde_json::from_slice(&bytes)?;
     let mut overrides = Overrides::new();
     for (id, mut chord) in disk.overrides {
@@ -580,74 +572,96 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
     Ok(Some(overrides))
 }
 
+fn encode(overrides: &Overrides) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(&File {
+        overrides: overrides
+            .iter()
+            .map(|(action, chord)| (action.id(), chord))
+            .collect::<BTreeMap<_, _>>(),
+    })
+}
+
+fn last_good(path: &Path) -> PathBuf {
+    settings::recovery_dir(path).join("shortcuts.json")
+}
+
+fn load_config(path: &Path) -> (Baseline, Option<String>) {
+    let saved = last_good(path);
+    let load = || -> io::Result<Baseline> {
+        if path.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            && saved.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(Baseline::Absent);
+        }
+        let _lock = settings::config_lock(&path.with_extension("lock"))?;
+        match read_config(path)? {
+            None => {
+                settings::forget(&saved)?;
+                Ok(Baseline::Absent)
+            }
+            Some(overrides) => {
+                settings::remember(&saved, BYTES, &encode(&overrides)?)?;
+                Ok(Baseline::Present(Arc::new(overrides)))
+            }
+        }
+    };
+    match load() {
+        Ok(baseline) => (baseline, None),
+        Err(error) => {
+            let overrides = read_config(&saved).ok().flatten().map(Arc::new);
+            let source = if overrides.is_some() { "last good shortcuts" } else { "defaults" };
+            (Baseline::Recovery(overrides), Some(format!("shortcuts.json: {error}. Using {source}.")))
+        }
+    }
+}
+
+enum WriteMode {
+    Edit(Baseline),
+    Restore(Baseline),
+    ResetDesktop,
+}
+
 fn write_bindings(
     path: &Path,
     overrides: &Overrides,
-    baseline: &Baseline,
+    mode: &WriteMode,
     #[cfg(test)] probe: impl Fn(WriteStep),
 ) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .expect("shortcut file lives in a config directory");
-    fs::create_dir_all(dir)?;
-    // Lock a stable sibling: replacing the config changes its inode.
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))?;
     #[cfg(test)]
     probe(WriteStep::Lock);
-    lock.lock()?;
-    let current = {
-        #[cfg(test)]
-        probe(WriteStep::Read);
-        read_config(path)
-    };
-    let unchanged = match baseline {
-        Baseline::Absent => current?.is_none(),
-        Baseline::Present(loaded) => current?.as_ref() == Some(loaded.as_ref()),
-        // A recovery restore may replace a bad file, not a config repaired by another viewer.
-        Baseline::Recovery => !matches!(current, Ok(Some(_))),
+    let _lock = settings::config_lock(&path.with_extension("lock"))?;
+    #[cfg(test)]
+    probe(WriteStep::Read);
+    let current = read_config(path);
+    let unchanged = match mode {
+        WriteMode::ResetDesktop => true,
+        WriteMode::Restore(_) if current.is_err() => true,
+        WriteMode::Edit(baseline) | WriteMode::Restore(baseline) => match (current.as_ref(), baseline) {
+            (Ok(None), Baseline::Absent | Baseline::Recovery(_)) => true,
+            (Ok(Some(current)), Baseline::Present(loaded)) => current == loaded.as_ref(),
+            (Err(_), _) => return current.map(|_| ()),
+            _ => false,
+        },
     };
     if !unchanged {
         return Err(io::Error::other(
             "Another viewer changed these shortcuts. Restart this viewer and try again.",
         ));
     }
-    if matches!(baseline, Baseline::Present(loaded) if loaded.as_ref() == overrides) {
-        return Ok(());
+    let bytes = encode(overrides)?;
+    if !current.as_ref().is_ok_and(|current| current.as_ref() == Some(overrides)) {
+        let replace = || {
+            #[cfg(test)]
+            probe(WriteStep::Replace);
+            crate::viewer::atomic_private_write(path, path.parent().unwrap(), &bytes)
+        };
+        if matches!(mode, WriteMode::Edit(_)) {
+            replace()?;
+        } else {
+            settings::replace_preserving_draft(path, replace)?;
+        }
     }
-    let bytes = serde_json::to_vec_pretty(&File {
-        overrides: overrides
-            .iter()
-            .map(|(action, chord)| (action.id(), chord))
-            .collect::<BTreeMap<_, _>>(),
-    })?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temp = dir.join(format!(".shortcuts.{}.{}.tmp", std::process::id(), stamp));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
-    let result = file.write_all(&bytes).and_then(|_| file.sync_all());
-    drop(file);
-    let result = result.and_then(|_| {
-        #[cfg(test)]
-        probe(WriteStep::Replace);
-        fs::rename(&temp, path)
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+    settings::remember(&last_good(path), BYTES, &bytes)
 }
 
 #[cfg(test)]
@@ -689,18 +703,18 @@ enum Pending {
     Save,
 }
 
-struct Save {
+pub(super) struct Save {
     path: PathBuf,
-    baseline: Baseline,
     overrides: Overrides,
+    mode: WriteMode,
 }
 
 impl Save {
-    fn write(self) -> io::Result<Overrides> {
+    pub(super) fn write(self) -> io::Result<Overrides> {
         write_bindings(
             &self.path,
             &self.overrides,
-            &self.baseline,
+            &self.mode,
             #[cfg(test)]
             |_| {},
         )?;
@@ -724,7 +738,7 @@ impl Shortcuts {
         let pending = path.clone().map(|path| {
             let read = cx
                 .background_executor()
-                .spawn(async move { read_config(&path) });
+                .spawn(async move { load_config(&path) });
             cx.spawn(async move |this, cx| {
                 let result = read.await;
                 let _ = this.update(cx, |viewer, cx| {
@@ -732,7 +746,7 @@ impl Shortcuts {
                     if !viewer.shortcuts.overrides().is_empty() {
                         viewer.refresh_shortcut_menu(cx);
                         cx.notify();
-                    } else if viewer.shortcuts.is_open() {
+                    } else if viewer.shortcuts.is_open() || viewer.settings_window.is_some() {
                         cx.notify();
                     }
                 });
@@ -747,24 +761,16 @@ impl Shortcuts {
         }
     }
 
-    fn finish_load(&mut self, result: io::Result<Option<Overrides>>) {
+    fn finish_load(&mut self, (baseline, error): (Baseline, Option<String>)) {
         self.pending = None;
-        self.baseline = match result {
-            Ok(None) => Baseline::Absent,
-            Ok(Some(overrides)) => Baseline::Present(Arc::new(overrides)),
-            Err(err) => {
-                self.load_error = Some(format!(
-                    "Could not load keyboard shortcuts: {err}. Restore Defaults to replace the file."
-                ));
-                Baseline::Recovery
-            }
-        };
+        self.baseline = baseline;
+        self.load_error = error;
     }
 
     fn overrides(&self) -> &Overrides {
         static DEFAULTS: Overrides = Overrides::new();
         match &self.baseline {
-            Baseline::Present(overrides) => overrides,
+            Baseline::Present(overrides) | Baseline::Recovery(Some(overrides)) => overrides,
             _ => &DEFAULTS,
         }
     }
@@ -847,7 +853,19 @@ impl Shortcuts {
         !matches!(self.page, Page::Closed)
     }
 
-    fn begin_save(&mut self, overrides: Overrides) -> Option<Save> {
+    pub(super) fn can_restore(&self) -> bool {
+        self.path.is_some() && self.pending.is_none()
+    }
+
+    pub(super) fn begin_desktop_reset(&mut self) -> Option<Save> {
+        if !self.can_restore() {
+            return None;
+        }
+        self.error = None;
+        self.begin_save(Overrides::new(), WriteMode::ResetDesktop)
+    }
+
+    fn begin_save(&mut self, overrides: Overrides, mode: WriteMode) -> Option<Save> {
         let Some(path) = self.path.clone() else {
             self.error = Some(
                 "Could not save keyboard shortcuts: no absolute user config directory is set".into(),
@@ -858,12 +876,12 @@ impl Shortcuts {
         self.pending = Some(Pending::Save);
         Some(Save {
             path,
-            baseline: self.baseline.clone(),
             overrides,
+            mode,
         })
     }
 
-    fn finish_save(&mut self, result: io::Result<Overrides>) -> bool {
+    pub(super) fn finish_save(&mut self, result: io::Result<Overrides>) -> bool {
         self.pending = None;
         match result {
             Ok(candidate) => {
@@ -915,7 +933,7 @@ impl Shortcuts {
         }
         let mut candidate = self.overrides().clone();
         set(&mut candidate, action, chord.map(Binding::own));
-        self.begin_save(candidate)
+        self.begin_save(candidate, WriteMode::Edit(self.baseline.clone()))
     }
 
     fn command(&mut self, command: Command) -> Option<Save> {
@@ -942,7 +960,7 @@ impl Shortcuts {
                 self.page = Page::Browse;
                 return self.change(action, action.default_binding());
             }
-            Command::RestoreDefaults => return self.begin_save(Overrides::new()),
+            Command::RestoreDefaults => return self.begin_save(Overrides::new(), WriteMode::Restore(self.baseline.clone())),
             Command::Swap => {
                 if let Page::Conflict(conflict) = &self.page {
                     let mut candidate = self.overrides().clone();
@@ -956,7 +974,7 @@ impl Shortcuts {
                         conflict.action,
                         Some(conflict.chord.clone()),
                     );
-                    return self.begin_save(candidate);
+                    return self.begin_save(candidate, WriteMode::Edit(self.baseline.clone()));
                 }
             }
             Command::Cancel => self.page = Page::Browse,
@@ -1106,8 +1124,6 @@ impl Shortcuts {
                 "Press a shortcut for {}. Escape cancels recording.",
                 action.label()
             ), chrome))
-        } else if self.load_error.is_some() {
-            Some(hint("Using default shortcuts.", chrome))
         } else {
             None
         };

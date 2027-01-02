@@ -1,6 +1,6 @@
 use super::*;
 use std::env;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::{sync::atomic::{AtomicU32, Ordering}, time::{SystemTime, UNIX_EPOCH}};
 
 struct Config(PathBuf);
 
@@ -30,7 +30,7 @@ impl Config {
             pending: Some(Pending::Load),
             ..Shortcuts::default()
         };
-        shortcuts.finish_load(read_config(&self.path()));
+        shortcuts.finish_load(load_config(&self.path()));
         shortcuts.open();
         shortcuts
     }
@@ -798,20 +798,20 @@ fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
     let config = Config::new();
     let mut shortcuts = config.open();
     assert!(command(&mut shortcuts, Command::Clear(Action::NewTerminal)));
-    let restore = shortcuts.command(Command::RestoreDefaults).unwrap();
+    let save = shortcuts.command(Command::Clear(Action::NewNote)).unwrap();
     let result = write_bindings(
-        &restore.path,
-        &restore.overrides,
-        &restore.baseline,
+        &save.path,
+        &save.overrides,
+        &save.mode,
         |step| {
             if matches!(step, WriteStep::Replace) {
-                fs::remove_file(&restore.path).unwrap();
-                fs::create_dir(&restore.path).unwrap();
+                fs::remove_file(&save.path).unwrap();
+                fs::create_dir(&save.path).unwrap();
             }
         },
     );
     assert!(result.is_err());
-    assert!(!shortcuts.finish_save(result.map(|()| restore.overrides)));
+    assert!(!shortcuts.finish_save(result.map(|()| save.overrides)));
     assert!(
         shortcuts
             .error
@@ -819,14 +819,8 @@ fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
             .is_some_and(|error| error.starts_with("Could not save"))
     );
     assert_eq!(shortcuts.lookup(&stroke("t", PRIMARY)), None);
-    let files: std::collections::BTreeSet<_> = fs::read_dir(&config.0)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(
-        files,
-        [config.path(), config.path().with_extension("lock")].into()
-    );
+    assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY)), Some(Action::NewNote));
+    assert!(fs::read_dir(&config.0).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
 }
 
 #[test]
@@ -841,7 +835,7 @@ fn edits_wait_for_load_and_only_one_disk_replace_can_be_pending() {
     };
     shortcuts.open();
     assert!(shortcuts.command(Command::RestoreDefaults).is_none());
-    shortcuts.finish_load(read_config(&config.path()));
+    shortcuts.finish_load(load_config(&config.path()));
 
     let save = shortcuts.command(Command::Clear(Action::NewTerminal)).unwrap();
     assert!(!config.path().exists());
@@ -965,7 +959,7 @@ fn concurrent_saves_hold_the_sibling_lock_from_validation_through_rename() {
             write_bindings(
                 &second_save.path,
                 &second_save.overrides,
-                &second_save.baseline,
+                &second_save.mode,
                 |step| {
                     if matches!(step, WriteStep::Lock) {
                         assert_locked();
@@ -977,7 +971,7 @@ fn concurrent_saves_hold_the_sibling_lock_from_validation_through_rename() {
         let first = write_bindings(
             &first_save.path,
             &first_save.overrides,
-            &first_save.baseline,
+            &first_save.mode,
             move |step| match step {
                 WriteStep::Lock => {}
                 WriteStep::Read => assert_locked(),
@@ -1018,6 +1012,8 @@ fn a_dangling_config_symlink_survives_until_restore_defaults() {
     assert!(fs::symlink_metadata(&path).unwrap().is_file());
     assert_eq!(read_config(&path).unwrap(), Some(Overrides::new()));
     assert!(!target.exists());
+    assert!(fs::read_dir(settings::recovery_dir(&path)).unwrap().flatten()
+        .any(|entry| fs::read_link(entry.path().join("shortcuts.json")).is_ok_and(|link| link == target)));
 }
 
 #[cfg(unix)]
@@ -1045,6 +1041,36 @@ fn recovery_restore_cannot_overwrite_a_config_repaired_by_another_viewer() {
 }
 
 #[test]
+fn invalid_shortcuts_keep_the_last_good_across_reopen_and_reset_even_in_the_original_viewer() {
+    let config = Config::new();
+    let t = stroke("t", PRIMARY);
+    let mut open = config.open();
+    assert!(command(&mut open, Command::Clear(Action::NewTerminal)));
+    fs::write(config.path(), "{invalid").unwrap();
+    let reopened = config.open();
+    assert_eq!(reopened.lookup(&t), None);
+    assert!(reopened.load_error.as_deref().unwrap().contains("last good shortcuts"));
+    assert!(command(&mut open, Command::RestoreDefaults));
+    assert_eq!(open.lookup(&t), Some(Action::NewTerminal));
+    assert_eq!(config.open().lookup(&t), Some(Action::NewTerminal));
+}
+
+#[test]
+fn desktop_reset_preserves_a_shortcut_draft_saved_since_opening_settings() {
+    let config = Config::new();
+    let mut viewer = config.open();
+    let mut editor = config.open();
+    assert!(command(&mut editor, Command::Clear(Action::NewTerminal)));
+    let draft = fs::read(config.path()).unwrap();
+
+    let reset = viewer.begin_desktop_reset();
+    finish(&mut viewer, reset);
+    assert_eq!(config.open().lookup(&stroke("t", PRIMARY)), Some(Action::NewTerminal));
+    assert!(fs::read_dir(settings::recovery_dir(&config.path())).unwrap().flatten()
+        .any(|entry| fs::read(entry.path().join("shortcuts.json")).is_ok_and(|saved| saved == draft)));
+}
+
+#[test]
 fn invalid_files_are_preserved_until_explicit_restore() {
     let duplicate = serde_json::to_vec(&serde_json::json!({
         "overrides": { "newNote": null, "newTerminal": binding("p", PRIMARY) }
@@ -1069,6 +1095,8 @@ fn invalid_files_are_preserved_until_explicit_restore() {
         shortcuts.finish_save(restore.write());
         assert!(shortcuts.load_error.is_none());
         assert_eq!(read_config(&config.path()).unwrap(), Some(Overrides::new()));
+        assert!(fs::read_dir(settings::recovery_dir(&config.path())).unwrap().flatten()
+            .any(|entry| fs::read(entry.path().join("shortcuts.json")).as_deref().is_ok_and(|draft| draft == bytes)));
         assert!(command(&mut shortcuts, Command::Clear(Action::NewNote)));
         assert_eq!(config.open().lookup(&stroke("n", PRIMARY)), None);
     }
