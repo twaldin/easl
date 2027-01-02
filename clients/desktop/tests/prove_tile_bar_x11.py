@@ -318,6 +318,8 @@ def journey(box, viewer, easld, receipt, save):
             bar.window.xdo("key", "ctrl+i")
             time.sleep(.5)
             bar.window.xdo("key", "ctrl+a", "BackSpace", "Escape")
+            press("Left", "Left")
+            bar.shows("back on the first tile", 12, current=0)
             case("keys", held_reached=reached)
 
             report("obj_working", "working")
