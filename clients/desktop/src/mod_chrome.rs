@@ -1,7 +1,7 @@
 //! Native board chrome for the runtime's declarative panels. Only an explicit button activation dispatches a Press.
-use super::{ChromeTextSize, Frame, Tool, Viewer, app_menu, pixels, shortcuts_config::Action, style, xy};
-use crate::palette::{ACCENT, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, rgb};
-use easl_desktop::mods::{Generation, Item, Mod, Panel, Part, Place, Press, Tone};
+use super::{Availability, ChromeTextSize, Frame, Tool, Viewer, app_menu, pixels, shortcuts_config::Action, style, xy};
+use crate::palette::{ACCENT, DONE, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, STALE, rgb};
+use easl_desktop::{WorkState, mods::{Generation, Item, Mod, Panel, Part, Place, Press, Tone}};
 use gpui::{
     App, AvailableSpace, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Div, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, SharedString, Window,
@@ -476,13 +476,14 @@ struct Ui<'a, 'cx> {
     tool: Tool,
     writable: bool,
     painted: &'a Rc<RefCell<Painted>>,
+    viewer: &'a Viewer,
     cx: &'a Context<'cx, Viewer>,
 }
 
 impl<'a, 'cx> Ui<'a, 'cx> {
     fn new(viewer: &'a Viewer, cx: &'a Context<'cx, Viewer>) -> Self {
         Self { chrome: viewer.chrome_text(), tool: viewer.tool, writable: viewer.writable_scene().is_some(),
-            painted: &viewer.mod_chrome.painted, cx }
+            painted: &viewer.mod_chrome.painted, viewer, cx }
     }
 
     fn rail(&self, mods: &[Mod], place: Place, index: usize, width: Pixels) -> impl IntoElement + use<> {
@@ -555,6 +556,36 @@ impl<'a, 'cx> Ui<'a, 'cx> {
             Item::Row { items } => self.items(entry, items, true, button).into_any_element(),
             Item::Column { items } => self.items(entry, items, false, button).into_any_element(),
             Item::Rule => div().w_full().h(px(1.)).flex_none().bg(rgb(HAIRLINE)).into_any_element(),
+            Item::Agents { prefix, limit } => self.agents(prefix.as_deref(), *limit).into_any_element(),
+        }))
+    }
+
+    fn agents(&self, prefix: Option<&str>, limit: u8) -> Div {
+        let muted = |label: &'static str| div().text_color(rgb(MUTED)).child(label);
+        if !matches!(self.viewer.availability, Availability::Live) || self.viewer.board_tabs.reconnecting() {
+            return muted("Board offline");
+        }
+        let Some(tab) = self.viewer.board_tabs.work().find(|tab| tab.shown) else {
+            return muted("No board");
+        };
+        let mut rows = tab.agents.iter().filter(|agent| prefix.is_none_or(|prefix| agent.title.starts_with(prefix)))
+            .take(usize::from(limit)).peekable();
+        if rows.peek().is_none() {
+            return muted("No matching agents");
+        }
+        div().w_full().min_w_0().flex().flex_col().gap_1().children(rows.map(|agent| {
+            let (state, color) = match agent.state {
+                WorkState::NeedsYou => ("Needs you", STALE),
+                WorkState::Failed => ("Failed", ERROR),
+                WorkState::Working => ("Working", ACCENT),
+                WorkState::Waiting => ("Waiting", MUTED),
+                WorkState::Ready => ("Ready", DONE),
+                WorkState::Done => ("Done", DONE),
+                WorkState::Idle => ("Idle", MUTED),
+            };
+            div().flex().gap_2().justify_between().min_w_0()
+                .child(div().min_w_0().truncate().child(agent.title.clone()))
+                .child(div().flex_none().text_color(rgb(color)).child(state))
         }))
     }
 
