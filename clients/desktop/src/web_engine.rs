@@ -957,11 +957,58 @@ const WATCH: &str = r#"(() => {
     const used = scrolls(event.composedPath(), event.deltaX, event.deltaY);
     setTimeout(() => say('wheel', used || event.defaultPrevented));
   }, { capture: true, passive: true });
+  const deep = (root) => {
+    let at = root.activeElement;
+    while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+    return at;
+  };
+  const takesKeys = () => {
+    if (document.querySelector('dialog:modal, :popover-open') !== null) return true;
+    const at = deep(document);
+    if (!at || at === document.body || at === document.documentElement) return false;
+    return Boolean(at.isContentEditable)
+      || at.matches('textarea, select, input:not([type=button], [type=submit], [type=reset], [type=checkbox], [type=radio], [type=file], [type=image], [type=color], [type=range])');
+  };
+  let typing = false;
+  let gesture = -Infinity;
+  const tellTyping = () => setTimeout(() => {
+    const now = takesKeys();
+    if (now || typing) {
+      typing = now;
+      say('typing', now);
+    }
+  });
+  for (const type of ['mousedown', 'click']) {
+    addEventListener(type, (event) => {
+      if (!event.isTrusted) return;
+      gesture = performance.now();
+      tellTyping();
+    }, true);
+  }
   addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || !event.isTrusted) return;
+    if (!event.isTrusted) return;
+    gesture = performance.now();
+    if (event.key !== 'Escape') return;
     const open = document.querySelector('dialog:modal, :popover-open') !== null;
     setTimeout(() => say('escape', open || event.defaultPrevented));
   }, true);
+  addEventListener('focusin', () => {
+    if (performance.now() - gesture < 500 && takesKeys()) {
+      typing = true;
+      say('typing', true);
+    }
+  }, true);
+  for (const type of ['focusout', 'close', 'toggle']) {
+    addEventListener(type, () => {
+      setTimeout(() => {
+        if (typing && !takesKeys()) {
+          typing = false;
+          say('typing', false);
+        }
+      });
+    }, true);
+  }
+  addEventListener('blur', () => { typing = false; });
   addEventListener('click', (event) => {
     if (!event.isTrusted || event.detail > 1) return;
     const link = event.composedPath().find((el) => el instanceof Element
@@ -2451,6 +2498,76 @@ mod tests {
             answer("open('https://example.invalid/w'); open(); out.click()").await.expect("its window stopped the page");
             assert_eq!(answer(settled).await.unwrap(), "out/tile");
             assert_eq!(told, [r#"["link","https://example.invalid/x"]"#], "only the user's own click counts");
+            drop(page);
+            engine.stop().await;
+        });
+    }
+
+    #[test]
+    #[ignore = "needs Chrome"]
+    fn html_watch_reports_typing_only_for_editable_focus_and_clears_on_prose_click() {
+        let engine = Engine::default();
+        smol::block_on(async {
+            let view = View::new([400., 300.], None);
+            let page = Page::open(engine.lease(1.).await.unwrap(), view, Vec::new(), false).await.unwrap();
+            let html = "<body style='margin:0'>\
+                <p id='prose' style='margin:0;height:60px'>Work by outcome, not by text.</p>\
+                <input id='field' type='text' style='display:block;width:200px;height:40px'>\
+                <button id='btn' style='display:block;width:120px;height:40px'>Click</button>\
+                </body>";
+            serve(&page, html).await;
+            let click_at = |y: i32| {
+                page.post("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+                for action in ["mousePressed", "mouseReleased"] {
+                    page.post("Input.dispatchMouseEvent", json!({"type": action, "x": 40, "y": y, "button": "left", "clickCount": 1}));
+                }
+            };
+            let drain = async |page: &Page| {
+                let mut told = Vec::new();
+                let _ = future::or(
+                    page.evaluate("new Promise((done) => setTimeout(done, 150))"),
+                    async {
+                        while let Some(event) = page.event().await {
+                            if event.method == "Runtime.bindingCalled"
+                                && let Some(params) = event.params::<Value>()
+                                && let Some(payload) = params["payload"].as_str()
+                            {
+                                told.push(payload.to_owned());
+                            }
+                        }
+                        Err(Fault::Gone)
+                    },
+                ).await;
+                told
+            };
+
+            // 1. Click plain prose -> no typing signal.
+            click_at(20);
+            assert!(drain(&page).await.is_empty(), "plain prose click should not trigger typing");
+
+            // 2. Click button -> no typing signal.
+            click_at(120);
+            assert!(drain(&page).await.is_empty(), "plain button click should not trigger typing");
+
+            // 3. Click text input -> typing: true.
+            click_at(80);
+            let msgs = drain(&page).await;
+            assert!(msgs.iter().any(|m| m == r#"["typing",true]"#), "input click should report typing=true: {msgs:?}");
+
+            // 4. Click back on plain prose -> typing: false.
+            click_at(20);
+            let msgs = drain(&page).await;
+            assert!(msgs.iter().any(|m| m == r#"["typing",false]"#), "prose click after input should report typing=false: {msgs:?}");
+
+            // 5. After blur (simulating Escape), clicking the same input again still reports typing: true.
+            click_at(80);
+            let _ = drain(&page).await;
+            page.post("Emulation.setFocusEmulationEnabled", json!({"enabled": false}));
+            let _ = drain(&page).await;
+            click_at(80);
+            let msgs = drain(&page).await;
+            assert!(msgs.iter().any(|m| m == r#"["typing",true]"#), "re-clicking input after blur should report typing=true: {msgs:?}");
+
             drop(page);
             engine.stop().await;
         });

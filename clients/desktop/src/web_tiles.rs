@@ -196,6 +196,8 @@ struct Live {
     start: Option<Sender<Start>>,
     /// Whether the user has clicked or typed in it.
     used: bool,
+    /// Whether an editable field or modal dialog in the page holds keyboard focus.
+    input_focused: bool,
     /// Whether the pointer rested on it since the view last moved. Another one ends for it then.
     pointed: bool,
     /// Whether it is in view, when it was last, and what looks again when it has been away for too long.
@@ -1004,6 +1006,10 @@ impl WebTiles {
         self.live.iter().any(|live| live.ticket == ticket && live.loading)
     }
 
+    pub(super) fn input_focused(&self, ticket: u64) -> bool {
+        self.live.iter().any(|live| live.ticket == ticket && live.input_focused)
+    }
+
     /// Takes the page of `ticket`, which has gone.
     fn ended(&mut self, ticket: u64) -> Option<Live> {
         [&mut self.live, &mut self.ending].into_iter().find_map(|pages| {
@@ -1490,11 +1496,12 @@ impl Viewer {
             return false;
         }
         let id = object.id.clone();
+        let video = object.kind == Kind::Video;
         if let Some(live) = self.running(&id) {
             live.used = true;
             return false;
         }
-        self.enter_page(&id, window, cx)
+        self.enter_page(&id, video, window, cx)
     }
 
     /// Enter in the selected page or video tile.
@@ -1507,23 +1514,27 @@ impl Viewer {
         let id = object.id.clone();
         if let Some(live) = self.running(&id) {
             live.used = true;
+            live.input_focused = false;
             let ticket = live.ticket;
             self.browsers.type_in(ticket);
             return true;
         }
-        self.enter_page(&id, window, cx)
+        self.enter_page(&id, true, window, cx)
     }
 
-    /// Runs the page of the tile `id` for the user to use, selects the tile and gives it the keyboard.
-    fn enter_page(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Runs the page of the tile `id` for the user to use, selects the tile and gives it the keyboard if `focus`.
+    fn enter_page(&mut self, id: &str, focus: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.room_for(None, self.viewport(window)) || !self.open_page(id, window, cx) {
             return false;
         }
         self.selection.select(id);
         let live = self.web.live.last_mut().expect("it was opened");
         live.used = true;
+        live.input_focused = false;
         let ticket = live.ticket;
-        self.browsers.type_in(ticket);
+        if focus {
+            self.browsers.type_in(ticket);
+        }
         cx.spawn(async move |viewer, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = viewer.update(cx, |viewer, cx| {
@@ -1666,7 +1677,7 @@ impl Viewer {
         self.web.absent = None;
         self.web.live.push(Live {
             id: id.clone(), ticket, place, rev, size, zoom, density: window.scale_factor().into(), control, label: bare.then(|| "Loading…".into()),
-            video, loading: true, runs: None, start: Some(start), used: false, pointed: false, shown: true, last: Instant::now(), rest: None,
+            video, loading: true, runs: None, start: Some(start), used: false, input_focused: false, pointed: false, shown: true, last: Instant::now(), rest: None,
         });
         let (engine, display) = (self.web.engine.clone(), window.scale_factor());
         let (leave, left) = channel::bounded(1);
@@ -1733,12 +1744,30 @@ impl Viewer {
                 && (matches!(act, Act::Label(_) | Act::Drawn { .. }) || self.selection.single() == Some(&live.id))
                 && self.web.link.as_ref().zip(self.scene.as_ref()).is_some_and(|(link, scene)| live.place.is(link, scene))
         };
+        let blocked = self.drawer || self.composer.focused() || self.dialogs().into_iter().any(|open| open);
         let Some(live) = self.web.live.iter_mut().find(here) else { return };
         match act {
             Act::Leave => {
+                live.input_focused = false;
                 if self.browsers.typing_ticket(self.selection.single()) == Some(ticket) {
                     self.browsers.blur();
                     self.leave_page();
+                    cx.notify();
+                }
+            }
+            Act::Typing(true) => {
+                if !blocked {
+                    live.input_focused = true;
+                    if self.browsers.typing_ticket(self.selection.single()) != Some(ticket) {
+                        self.browsers.type_in(ticket);
+                        cx.notify();
+                    }
+                }
+            }
+            Act::Typing(false) => {
+                live.input_focused = false;
+                if self.browsers.typing_ticket(self.selection.single()) == Some(ticket) {
+                    self.browsers.blur();
                     cx.notify();
                 }
             }
@@ -1842,7 +1871,7 @@ mod tests {
     fn live(ticket: u64, place: Place, size: [f64; 2]) -> Live {
         Live {
             id: "obj_page".into(), ticket, place, rev: 1, size, zoom: 1., density: 1., control: channel::bounded(1).0, label: Some("Loading…".into()),
-            video: false, loading: true, runs: None, start: None, used: true, pointed: false, shown: true, last: Instant::now(), rest: None,
+            video: false, loading: true, runs: None, start: None, used: true, input_focused: false, pointed: false, shown: true, last: Instant::now(), rest: None,
         }
     }
 
@@ -2727,6 +2756,108 @@ mod tests {
                     let page = viewer.web.live.iter().find(|live| live.ticket == ticket).unwrap();
                     assert_eq!(page.place.look, crate::palette::look());
                 }
+            }).unwrap();
+        });
+    }
+
+    /// Clicking plain non-input content inside an HTML tile selects the tile and delivers the click
+    /// without trapping board shortcuts; only an input/modal focus signal takes keyboard typing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_html_tile_keeps_board_shortcuts_until_input_focuses() {
+        use super::super::browser_tiles::LOCAL;
+        use super::super::tests::with_keyboard_board;
+        let tiles = json!([
+            {"id": "obj_html", "type": "html", "rev": 1, "z": 0, "props": {"title": "Home", "html": "<p>Work by outcome</p>"},
+             "frame": {"x": 40, "y": 40, "w": 420, "h": 300}},
+            {"id": "obj_other", "type": "note", "rev": 1, "z": 1, "props": {"title": "Other", "markdown": "Hi"},
+             "frame": {"x": 480, "y": 40, "w": 1600, "h": 1200}},
+        ]);
+        with_keyboard_board(tiles, |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.web.link = Some(Link::Socket("/nonexistent/easl.sock".into()));
+                viewer.camera = Default::default();
+                viewer.sync_web(window);
+                let object = viewer.scene.as_ref().unwrap().object("obj_html").unwrap();
+                let opening = viewer.browsers.occupy(LOCAL, object);
+                let ticket = opening.ticket;
+                let picture = Picture {
+                    image: Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(420, 260))])),
+                    size: [420., 260.],
+                    painted: channel::bounded(1).0,
+                };
+                viewer.browsers.show_early(LOCAL, picture);
+                viewer.web.live.push(Live {
+                    id: "obj_html".into(),
+                    loading: false,
+                    ..live(ticket, viewer.web.place.clone().unwrap(), body_size(object))
+                });
+
+                let click = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: gpui::point(px(160.), px(160.)),
+                    modifiers: gpui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                assert!(viewer.browser_press(&click));
+                assert_eq!(viewer.selection.single(), Some("obj_html"));
+                assert!(!viewer.browsers.typing(Some("obj_html")), "non-input HTML click must not enter typing mode");
+
+                // / opens Find immediately without Escape.
+                fn press_key(viewer: &mut Viewer, stroke: &'static str, window: &mut Window, cx: &mut Context<Viewer>) {
+                    let keystroke = gpui::Keystroke::parse(stroke).unwrap();
+                    let event = gpui::KeyDownEvent {
+                        native_key_code: None,
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    viewer.key_down(&event, window, cx);
+                    viewer.key_up(&gpui::KeyUpEvent { keystroke, native_key_code: None }, window, cx);
+                }
+                press_key(viewer, "/", window, cx);
+                assert!(viewer.find.is_some(), "/ must open Find after clicking non-input HTML");
+                press_key(viewer, "escape", window, cx);
+                assert!(viewer.find.is_none());
+
+                // Ctrl+F opens Find Tiles immediately without Escape.
+                press_key(viewer, "ctrl-f", window, cx);
+                assert!(viewer.find.is_some(), "Ctrl+F must open Find after clicking non-input HTML");
+                press_key(viewer, "escape", window, cx);
+                assert!(viewer.find.is_none());
+
+                // Ctrl+9 zooms to fit immediately without Escape.
+                let zoom_before = viewer.camera.zoom();
+                press_key(viewer, "ctrl-9", window, cx);
+                assert!(viewer.camera.zoom() < zoom_before, "Ctrl+9 must zoom out to Overview after clicking non-input HTML");
+
+                // When an input inside the HTML tile focuses, typing mode engages.
+                viewer.web_act(ticket, Act::Typing(true), window, cx);
+                assert!(viewer.browsers.typing(Some("obj_html")));
+                assert!(viewer.web.input_focused(ticket));
+                // Clicking again while input_focused stays in typing mode until the page blurs.
+                viewer.camera = Default::default();
+                assert!(viewer.browser_press(&click));
+                assert!(viewer.browsers.typing(Some("obj_html")));
+                // When the page reports focus left editable controls, typing mode clears.
+                viewer.web_act(ticket, Act::Typing(false), window, cx);
+                assert!(!viewer.browsers.typing(Some("obj_html")));
+                assert!(!viewer.web.input_focused(ticket));
+
+                // Late Typing(true) while Find is open must not steal focus.
+                viewer.open_find(window, cx);
+                viewer.web_act(ticket, Act::Typing(true), window, cx);
+                assert!(!viewer.browsers.typing(Some("obj_html")));
+                assert!(!viewer.web.input_focused(ticket));
+                viewer.find = None;
+
+                // Explicit Enter enters typing mode; a subsequent plain click drops it cleanly.
+                assert!(viewer.web_enter(window, cx));
+                assert!(viewer.browsers.typing(Some("obj_html")));
+                assert!(!viewer.web.input_focused(ticket));
+                assert!(viewer.browser_press(&click));
+                assert!(!viewer.browsers.typing(Some("obj_html")));
             }).unwrap();
         });
     }
