@@ -255,7 +255,7 @@ pub async fn copy_host_file(
     const NO_HEADER: TransportError = TransportError::InvalidReply("no host file header");
     let result = relay.run(|stream| async {
         let deadline = || Instant::now() + RELAY_SUBSCRIBE_TIMEOUT;
-        let mut stream = BufReader::with_capacity(256 * 1024, stream);
+        let mut stream = BufReader::new(stream);
         let mut line = Vec::new();
         before_deadline(deadline(), "read host file", async {
             (&mut stream).take(256).read_until(b'\n', &mut line).await.map_err(io_error("read host file"))
@@ -273,16 +273,17 @@ pub async fn copy_host_file(
         if size > limit {
             return Ok(());
         }
+        // Not `fill_buf`: it asks twice, and a pipe of Windows that has ended is not ready the second time.
+        let mut chunk = vec![0; 256 * 1024];
         loop {
             let read = before_deadline(deadline(), "read host file", async {
-                let bytes = stream.fill_buf().await.map_err(io_error("read host file"))?;
-                to.write_all(bytes).await.map_err(io_error("write host file"))?;
-                Ok(bytes.len())
+                let read = stream.read(&mut chunk).await.map_err(io_error("read host file"))?;
+                to.write_all(&chunk[..read]).await.map_err(io_error("write host file"))?;
+                Ok(read)
             }).await?;
             if read == 0 {
                 return to.flush().await.map_err(io_error("write host file"));
             }
-            stream.consume(read);
             copied += read as u64;
             progress(copied, size);
         }
