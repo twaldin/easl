@@ -1,10 +1,13 @@
 //! Native board chrome for the runtime's declarative panels. Only an explicit button activation dispatches a Press.
-use super::{Availability, ChromeTextSize, Frame, Tool, Viewer, app_menu, pixels, shortcuts_config::Action, style, xy};
+use super::{
+    Availability, ChromeTextSize, Frame, Tool, Viewer, app_menu, board_tabs::BoardKey, pixels,
+    shortcuts_config::Action, style, xy,
+};
 use crate::palette::{ACCENT, DONE, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, STALE, rgb};
-use easl_desktop::{WorkState, mods::{Generation, Item, Mod, Panel, Part, Place, Press, Tone}};
+use easl_desktop::{BoardObject, Scene, WorkState, mods::{Generation, Item, Mod, Panel, Part, Place, Press, Tone}};
 use gpui::{
     App, AvailableSpace, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Div, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, SharedString, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, SharedString, Stateful, Window,
     canvas, div, point, prelude::*, px, size,
 };
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, sync::Arc};
@@ -64,6 +67,24 @@ pub(super) struct ModChrome {
     painted: Rc<RefCell<Painted>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct BoardScope {
+    board: BoardKey,
+    link: u64,
+    epoch: u64,
+    opening: Option<String>,
+}
+
+#[derive(Clone)]
+enum Target {
+    Press(usize),
+    Agent {
+        list: usize,
+        scope: Rc<BoardScope>,
+        terminal: SharedString,
+    },
+}
+
 /// The exact button rendered by this generation, shared by mouse and keyboard activation.
 #[derive(Clone)]
 struct Button {
@@ -71,22 +92,48 @@ struct Button {
     generation: Generation,
     panels: Arc<[Panel]>,
     panel: usize,
-    index: usize,
+    target: Target,
 }
 
 impl Button {
     fn same(&self, other: &Self) -> bool {
         self.generation == other.generation && self.name == other.name
             && Arc::ptr_eq(&self.panels, &other.panels)
-            && self.panel == other.panel && self.index == other.index
+            && self.panel == other.panel
+            && match (&self.target, &other.target) {
+                (Target::Press(a), Target::Press(b)) => a == b,
+                (
+                    Target::Agent { list: a_list, scope: a_scope, terminal: a_id },
+                    Target::Agent { list: b_list, scope: b_scope, terminal: b_id },
+                ) => a_list == b_list && a_scope == b_scope && a_id == b_id,
+                _ => false,
+            }
+    }
+
+    fn matches_scope(&self, viewer: &Viewer) -> bool {
+        match &self.target {
+            Target::Press(_) => true,
+            Target::Agent { scope, .. } => viewer.matches_mod_board(scope),
+        }
     }
 
     fn press(&self, viewer: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) {
-        let mut index = self.index;
-        let press = button_at(&self.panels[self.panel].items, &mut index)
-            .expect("button came from this panel");
-        viewer.press_mod(&self.name, self.generation, press, window, cx);
+        match &self.target {
+            Target::Press(index) => {
+                let mut index = *index;
+                let press = button_at(&self.panels[self.panel].items, &mut index)
+                    .expect("button came from this panel");
+                viewer.press_mod(&self.name, self.generation, press, window, cx);
+            }
+            Target::Agent { scope, terminal, .. } => {
+                viewer.jump_mod_agent(&self.name, self.generation, &self.panels, scope, terminal, window, cx);
+            }
+        }
     }
+}
+
+fn live_local_terminal<'a>(scene: &'a Scene, id: &str) -> Option<&'a BoardObject> {
+    scene.terminal(id).filter(|object| !object.archived() && object.drawable_frame().is_some())
 }
 
 #[derive(Default)]
@@ -218,9 +265,66 @@ impl Viewer {
         Layout::new(room, occupied, self.chrome_text().px(1.).into())
     }
 
+    fn live_mod_board(&self) -> Option<(&BoardKey, &Scene)> {
+        if !matches!(self.availability, Availability::Live) || self.board_tabs.reconnecting() {
+            return None;
+        }
+        let board = self.board_tabs.active_key()?;
+        let scene = self.scene.as_ref().filter(|scene| !scene.closed && scene.board == board.board())?;
+        Some((board, scene))
+    }
+
+    fn matches_mod_board(&self, scope: &BoardScope) -> bool {
+        self.live_mod_board().is_some_and(|(board, scene)| {
+            board == &scope.board && self.link == scope.link && scene.epoch == scope.epoch && scene.opening == scope.opening
+        })
+    }
+
+    fn jump_mod_agent(
+        &mut self,
+        name: &Arc<str>,
+        generation: Generation,
+        panels: &Arc<[Panel]>,
+        scope: &BoardScope,
+        terminal: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mod_current = self.shown_mods(cx).iter().any(|owner| {
+            owner.on && owner.name == *name && owner.generation == generation && Arc::ptr_eq(&owner.panels, panels)
+        });
+        if !mod_current || !self.matches_mod_board(scope) {
+            self.exit_mod_keys(cx);
+            return;
+        }
+        if !self.mod_chrome_visible()
+            || self.dialogs().into_iter().any(|open| open)
+            || self.drag.is_some()
+            || self.code_input.finding()
+            || self.filters_changes()
+            || self.code_input.dragging()
+            || !self.availability.records_navigation()
+        {
+            return;
+        }
+        let Some(scene) = self.scene.as_ref() else { return };
+        if live_local_terminal(scene, terminal).is_none() {
+            return;
+        }
+        // Leave composer/answer text focus just like Work and callout navigation, only after stale guards pass.
+        self.release_composer();
+        self.answering.release();
+        self.exit_mod_keys(cx);
+        self.go_to_tile(None, terminal, window, cx);
+        cx.notify();
+    }
+
     pub(super) fn prepare_mod_chrome(&mut self, room: Frame, cx: &App) -> Layout {
         let shown = self.shown_mods(cx);
         self.mod_chrome.sync(shown);
+        if self.mod_chrome.key.as_ref().is_some_and(|key| !key.matches_scope(self)) {
+            self.mod_chrome.key = None;
+        }
         let layout = self.mod_layout(room);
         self.mod_chrome.layout = Some(layout);
         if !self.mod_chrome_visible() {
@@ -507,7 +611,8 @@ impl<'a, 'cx> Ui<'a, 'cx> {
         let panel = entry.panel();
         let floating = grip.is_some();
         let mut button = 0;
-        let items = self.items(entry, &panel.items, false, &mut button);
+        let mut agents = 0;
+        let items = self.items(entry, &panel.items, false, &mut button, &mut agents);
         // A reload under a held pointer or key must not activate the new occupant of an old button ID.
         let generation = Arc::as_ptr(&entry.owner.panels).cast::<Panel>() as usize;
         let mut body = div().id("mod-body").min_h_0().min_w_0().p(px(style::INSET))
@@ -540,7 +645,7 @@ impl<'a, 'cx> Ui<'a, 'cx> {
             }))
     }
 
-    fn items(&self, entry: PanelRef<'_>, items: &[Item], row: bool, button: &mut usize) -> Div {
+    fn items(&self, entry: PanelRef<'_>, items: &[Item], row: bool, button: &mut usize, agents: &mut usize) -> Div {
         let group = div().flex().min_w_0().max_w_full().gap(px(style::INSET));
         let group = if row { group.flex_wrap().items_center() } else { group.flex_col().items_start() };
         group.children(items.iter().map(|item| match item {
@@ -553,14 +658,18 @@ impl<'a, 'cx> Ui<'a, 'cx> {
                 *button += 1;
                 self.button(entry, index, label.clone(), *icon, *on, press).into_any_element()
             }
-            Item::Row { items } => self.items(entry, items, true, button).into_any_element(),
-            Item::Column { items } => self.items(entry, items, false, button).into_any_element(),
+            Item::Row { items } => self.items(entry, items, true, button, agents).into_any_element(),
+            Item::Column { items } => self.items(entry, items, false, button, agents).into_any_element(),
             Item::Rule => div().w_full().h(px(1.)).flex_none().bg(rgb(HAIRLINE)).into_any_element(),
-            Item::Agents { prefix, limit } => self.agents(prefix.as_deref(), *limit).into_any_element(),
+            Item::Agents { prefix, limit } => {
+                let list = *agents;
+                *agents += 1;
+                self.agents(entry, list, prefix.as_deref(), *limit).into_any_element()
+            }
         }))
     }
 
-    fn agents(&self, prefix: Option<&str>, limit: u8) -> Div {
+    fn agents(&self, entry: PanelRef<'_>, list: usize, prefix: Option<&str>, limit: u8) -> Div {
         let muted = |label: &'static str| div().text_color(rgb(MUTED)).child(label);
         if !matches!(self.viewer.availability, Availability::Live) || self.viewer.board_tabs.reconnecting() {
             return muted("Board offline");
@@ -573,6 +682,9 @@ impl<'a, 'cx> Ui<'a, 'cx> {
         if rows.peek().is_none() {
             return muted("No matching agents");
         }
+        let scope = self.viewer.live_mod_board().filter(|(board, _)| *board == tab.key).map(|(board, scene)| {
+            (Rc::new(BoardScope { board: board.clone(), link: self.viewer.link, epoch: scene.epoch, opening: scene.opening.clone() }), scene)
+        });
         div().w_full().min_w_0().flex().flex_col().gap_1().children(rows.map(|agent| {
             let (state, color) = match agent.state {
                 WorkState::NeedsYou => ("Needs you", STALE),
@@ -583,9 +695,34 @@ impl<'a, 'cx> Ui<'a, 'cx> {
                 WorkState::Done => ("Done", DONE),
                 WorkState::Idle => ("Idle", MUTED),
             };
-            div().flex().gap_2().justify_between().min_w_0()
+            let row = div().w_full().min_w_0().h(self.chrome.px(24.)).px(px(6.))
+                .flex().items_center().gap_2().justify_between().rounded(style::control())
                 .child(div().min_w_0().truncate().child(agent.title.clone()))
-                .child(div().flex_none().text_color(rgb(color)).child(state))
+                .child(div().flex_none().text_color(rgb(color)).child(state));
+            let Some((scope, terminal)) = scope.as_ref().and_then(|(scope, scene)| {
+                let id = agent.object.as_ref()?;
+                live_local_terminal(scene, id).map(|_| (scope, id.clone()))
+            }) else {
+                return row.into_any_element();
+            };
+            let id = SharedString::from(format!(
+                "mod-agent\0{list}\0{}\0{}\0{}\0{}\0{terminal}",
+                scope.link,
+                scope.epoch,
+                scope.board.viewport_id(),
+                scope.opening.as_deref().unwrap_or(""),
+            ));
+            let label = SharedString::from(format!("{}, {state}", agent.title));
+            let button = row.id(id).cursor_pointer()
+                .hover(|row| row.bg(rgb(HIGHLIGHT))).active(|row| row.opacity(0.7));
+            let target = Button {
+                name: entry.owner.name.clone(),
+                generation: entry.owner.generation,
+                panels: entry.owner.panels.clone(),
+                panel: entry.index,
+                target: Target::Agent { list, scope: scope.clone(), terminal },
+            };
+            self.wire_button(button, label, target).into_any_element()
         }))
     }
 
@@ -605,11 +742,20 @@ impl<'a, 'cx> Ui<'a, 'cx> {
                 .hover(|button| button.bg(rgb(HIGHLIGHT))).active(|button| button.opacity(0.7))
                 .child(div().truncate().min_w_0().child(label.clone()))
         };
-        let target = Button { name: entry.owner.name.clone(), generation: entry.owner.generation,
-            panels: entry.owner.panels.clone(), panel: entry.index, index };
+        let target = Button {
+            name: entry.owner.name.clone(),
+            generation: entry.owner.generation,
+            panels: entry.owner.panels.clone(),
+            panel: entry.index,
+            target: Target::Press(index),
+        };
+        self.wire_button(button, label, target)
+    }
+
+    fn wire_button(&self, button: Stateful<Div>, label: SharedString, target: Button) -> impl IntoElement + use<> {
         let recorded = target.clone();
         let painted = self.painted.clone();
-        button.role(Role::Button).aria_label(label.clone()).tooltip(style::tip(label, Some("F6".into()), chrome))
+        button.role(Role::Button).aria_label(label.clone()).tooltip(style::tip(label, Some("F6".into()), self.chrome))
             .child(canvas(|bounds, window, _| {
                 let mask = window.content_mask().bounds;
                 let edge = bounds.bottom_right();
@@ -796,6 +942,337 @@ mod tests {
                 done.try_send(played).unwrap();
                 cx.update(|cx| cx.quit());
             }).detach();
+        });
+        result.try_recv().unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agents_rows_jump_to_exact_terminal_and_guard_stale_board_and_mod() {
+        use super::super::{
+            BODY_ZOOM, Launch, Source, board_tabs::BoardTabs, open,
+            tests::{keyboard_scene, viewer_pointer},
+        };
+        use easl_desktop::{Follower, Link};
+        use gpui::{AnyWindowHandle, Keystroke, KeyUpEvent, PlatformInput, WindowHandle};
+        use serde_json::json;
+        use std::{fs, path::PathBuf, time::Duration};
+
+        async fn wait_mod(
+            cx: &mut gpui::AsyncApp,
+            handle: WindowHandle<Viewer>,
+            ready: impl Fn(&[Mod]) -> bool,
+        ) -> Option<Generation> {
+            smol::future::or(
+                async {
+                    loop {
+                        let got = handle
+                            .update(cx, |viewer, _, cx| {
+                                let mods = viewer.shown_mods(cx);
+                                ready(&mods).then(|| mods.first().map(|owner| owner.generation)).flatten()
+                            })
+                            .unwrap();
+                        if got.is_some() {
+                            return got;
+                        }
+                        smol::Timer::after(Duration::from_millis(5)).await;
+                    }
+                },
+                async {
+                    smol::Timer::after(Duration::from_secs(3)).await;
+                    None
+                },
+            )
+            .await
+        }
+
+        let config = tempfile::tempdir().unwrap();
+        let mods = config.path().join(easl_desktop::mods::FOLDER);
+        fs::create_dir(&mods).unwrap();
+        fs::write(
+            mods.join("herder.js"),
+            r#"export default {
+                api: 1,
+                view: () => [{ place: "left", title: "Agents", items: [{ type: "agents", prefix: "codex-" }] }],
+            };"#,
+        )
+        .unwrap();
+
+        let (done, result) = smol::channel::bounded(1);
+        gpui_platform::headless().run(move |cx| {
+            let handle = cx
+                .open_window(gpui::WindowOptions::default(), |window, cx| {
+                    open(
+                        Launch {
+                            source: Source::Reply(Default::default()),
+                            board: Some("brd_agents".into()),
+                            no_recent: true,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+
+            let link = Link::Socket(PathBuf::from("/tmp/mod-agents-test.sock"));
+            let board_b = BoardKey::new(link.clone(), "brd_other".into());
+            let board_a_objects = json!([
+                {
+                    "id": "obj_codex_1", "type": "terminal", "rev": 1, "z": 0,
+                    "frame": {"x": 0, "y": 0, "w": 360, "h": 240},
+                    "props": {"name": "codex-1", "agent": {"kind": "codex"}, "lifecycle": {"state": "working"}}
+                },
+                {
+                    "id": "obj_codex_10", "type": "terminal", "rev": 1, "z": 1,
+                    "frame": {"x": 2400, "y": 1200, "w": 360, "h": 240},
+                    "props": {"name": "codex-10", "agent": {"kind": "codex"}, "lifecycle": {"state": "blocked"}}
+                },
+                {
+                    "id": "obj_other", "type": "terminal", "rev": 1, "z": 2,
+                    "frame": {"x": 0, "y": 600, "w": 360, "h": 240},
+                    "props": {"name": "other-1", "agent": {"kind": "claude"}, "lifecycle": {"state": "idle"}}
+                }
+            ]);
+            let board_b_objects = json!([
+                {
+                    "id": "obj_keep_b", "type": "note", "rev": 1, "z": 0,
+                    "frame": {"x": 0, "y": 0, "w": 160, "h": 100}, "props": {}
+                },
+                {
+                    "id": "obj_codex_10", "type": "terminal", "rev": 1, "z": 1,
+                    "frame": {"x": 1600, "y": 800, "w": 360, "h": 240},
+                    "props": {"name": "codex-10", "agent": {"kind": "codex"}, "lifecycle": {"state": "working"}}
+                }
+            ]);
+
+            let link_for_init = link.clone();
+            handle
+                .update(cx, |viewer, window, cx| {
+                    viewer.updates = None;
+                    viewer.board_tabs = BoardTabs::new(None);
+                    viewer.live = Some(Follower::new(link_for_init));
+                    viewer.scene = None;
+                    let mut scene = keyboard_scene("brd_agents", Some("open_a"), board_a_objects.clone());
+                    scene.epoch = 1;
+                    viewer.install(scene, viewer.viewport(window));
+                    viewer.availability = Availability::Live;
+                    viewer.mods_subscription = Some(viewer.start_mods(config.path().to_owned(), cx));
+                })
+                .unwrap();
+
+            cx.spawn(async move |cx| {
+                let window: AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+                };
+                let key = |cx: &mut gpui::AsyncApp, key| {
+                    window
+                        .update(cx, |_, window, cx| {
+                            window.draw(cx).clear(cx);
+                            let keystroke = Keystroke::parse(key).unwrap();
+                            let result = window.dispatch_event(
+                                PlatformInput::KeyDown(KeyDownEvent {
+                                    keystroke: keystroke.clone(),
+                                    is_held: false,
+                                    native_key_code: None,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::KeyUp(KeyUpEvent { keystroke, native_key_code: None }),
+                                cx,
+                            );
+                            result.propagate
+                        })
+                        .unwrap()
+                };
+                let painted_agent = |cx: &mut gpui::AsyncApp, terminal_id: &str| {
+                    draw(cx);
+                    handle
+                        .update(cx, |viewer, _, _| {
+                            viewer
+                                .mod_chrome
+                                .painted
+                                .borrow()
+                                .buttons
+                                .iter()
+                                .find_map(|(button, bounds)| match &button.target {
+                                    Target::Agent { terminal, .. } if terminal.as_ref() == terminal_id => {
+                                        let c = bounds.center();
+                                        Some((button.clone(), [f64::from(c.x), f64::from(c.y)]))
+                                    }
+                                    _ => None,
+                                })
+                        })
+                        .unwrap()
+                };
+                let framed = |cx: &mut gpui::AsyncApp, terminal_id: &str| {
+                    handle
+                        .update(cx, |viewer, window, _| {
+                            let object = viewer.scene.as_ref()?.object(terminal_id)?;
+                            let screen = viewer.camera.screen_frame(object.frame);
+                            let viewport = viewer.viewport(window);
+                            let selected = viewer.selection.single() == Some(terminal_id);
+                            let visible = screen.intersects(viewport);
+                            let zoomed = viewer.camera.zoom() >= BODY_ZOOM;
+                            Some(selected && visible && zoomed)
+                        })
+                        .unwrap()
+                        .unwrap_or(false)
+                };
+
+                let played = async {
+                    wait_mod(cx, handle, |mods| {
+                        mods.first().is_some_and(|owner| owner.on && !owner.panels.is_empty())
+                    })
+                    .await
+                    .ok_or("herder mod did not load")?;
+
+                    let (row_1, pt_1) = painted_agent(cx, "obj_codex_1").ok_or("codex-1 row not painted")?;
+                    let (row_10, pt_10) = painted_agent(cx, "obj_codex_10").ok_or("codex-10 row not painted")?;
+                    if painted_agent(cx, "obj_other").is_some() {
+                        return Err("prefix filter leaked non-matching agent");
+                    }
+
+                    // Pointer activation jumps to each exact terminal by ID despite similar names.
+                    cx.update(|cx| viewer_pointer(handle, cx, pt_10, true));
+                    framed(cx, "obj_codex_10").then_some(()).ok_or("mouse click missed codex-10")?;
+                    let center_10 = handle
+                        .update(cx, |viewer, _, _| viewer.camera.screen_frame(Frame { x: 0., y: 0., w: 1., h: 1. }))
+                        .unwrap();
+
+                    cx.update(|cx| viewer_pointer(handle, cx, pt_1, true));
+                    framed(cx, "obj_codex_1").then_some(()).ok_or("mouse click missed codex-1")?;
+                    let center_1 = handle
+                        .update(cx, |viewer, _, _| viewer.camera.screen_frame(Frame { x: 0., y: 0., w: 1., h: 1. }))
+                        .unwrap();
+                    if (center_1.x - center_10.x).abs() < 1. && (center_1.y - center_10.y).abs() < 1. {
+                        return Err("camera did not move between codex-10 and codex-1");
+                    }
+
+                    // F6 keyboard activation cycles painted agent rows and jumps with Enter and Space.
+                    key(cx, "f6");
+                    draw(cx);
+                    key(cx, "down");
+                    draw(cx);
+                    let ringed = handle
+                        .update(cx, |viewer, _, _| {
+                            let painted = viewer.mod_chrome.painted.borrow();
+                            painted.highlighted.map(|i| match &painted.buttons[i].0.target {
+                                Target::Agent { terminal, .. } => terminal.to_string(),
+                                Target::Press(_) => String::new(),
+                            })
+                        })
+                        .unwrap();
+                    (ringed.as_deref() == Some("obj_codex_10"))
+                        .then_some(())
+                        .ok_or("F6 + Down did not ring codex-10")?;
+                    (!key(cx, "enter")).then_some(()).ok_or("Enter was not consumed by ringed agent row")?;
+                    framed(cx, "obj_codex_10").then_some(()).ok_or("F6 Enter missed codex-10")?;
+                    handle
+                        .update(cx, |viewer, _, _| viewer.mod_chrome.key.is_none())
+                        .unwrap()
+                        .then_some(())
+                        .ok_or("F6 ring stayed active after jumping to terminal")?;
+
+                    key(cx, "f6");
+                    draw(cx);
+                    (!key(cx, "space")).then_some(()).ok_or("Space was not consumed by ringed agent row")?;
+                    framed(cx, "obj_codex_1").then_some(()).ok_or("F6 Space missed codex-1")?;
+
+                    // Stale epoch guard: same board ID reopened with a newer epoch rejects old row.
+                    handle
+                        .update(cx, |viewer, window, cx| {
+                            viewer.scene.as_mut().unwrap().epoch = 2;
+                            row_10.press(viewer, window, cx);
+                            viewer.selection.single() == Some("obj_codex_1")
+                        })
+                        .unwrap()
+                        .then_some(())
+                        .ok_or("stale epoch row navigated")?;
+
+                    // Stale opening token guard.
+                    handle
+                        .update(cx, |viewer, window, cx| {
+                            let scene = viewer.scene.as_mut().unwrap();
+                            scene.epoch = 1;
+                            scene.opening = Some("open_a_new".into());
+                            row_10.press(viewer, window, cx);
+                            viewer.selection.single() == Some("obj_codex_1")
+                        })
+                        .unwrap()
+                        .then_some(())
+                        .ok_or("stale opening row navigated")?;
+
+                    // Stale active-board / tab guard: switching to board B with same terminal ID never jumps or switches tab.
+                    handle
+                        .update(cx, |viewer, window, cx| {
+                            viewer.scene = None;
+                            let mut scene_b = keyboard_scene("brd_other", Some("open_b"), board_b_objects);
+                            scene_b.epoch = 1;
+                            viewer.install(scene_b, viewer.viewport(window));
+                            viewer.selection.select("obj_keep_b");
+                            row_10.press(viewer, window, cx);
+                            viewer.board_tabs.active_key() == Some(&board_b)
+                                && viewer.selection.single() == Some("obj_keep_b")
+                        })
+                        .unwrap()
+                        .then_some(())
+                        .ok_or("stale board row jumped on another tab")?;
+
+                    // Restore board A, verify F6 ring clears on epoch change and stale mod generation is rejected.
+                    handle
+                        .update(cx, |viewer, window, _| {
+                            viewer.scene = None;
+                            let mut scene_a = keyboard_scene("brd_agents", Some("open_a"), board_a_objects.clone());
+                            scene_a.epoch = 1;
+                            viewer.install(scene_a, viewer.viewport(window));
+                            viewer.selection.select("obj_codex_1");
+                        })
+                        .unwrap();
+                    key(cx, "f6");
+                    draw(cx);
+                    handle
+                        .update(cx, |viewer, _, _| viewer.scene.as_mut().unwrap().epoch = 3)
+                        .unwrap();
+                    draw(cx);
+                    handle
+                        .update(cx, |viewer, _, _| viewer.mod_chrome.key.is_none())
+                        .unwrap()
+                        .then_some(())
+                        .ok_or("F6 key did not clear after epoch change")?;
+
+                    // Stale mod generation guard: turning off the mod rejects a previously rendered row.
+                    handle
+                        .update(cx, |viewer, _, cx| {
+                            viewer.scene.as_mut().unwrap().epoch = 1;
+                            viewer.ask_mods(
+                                easl_desktop::mods::Ask::Turn { name: "herder".into(), on: false },
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                    wait_mod(cx, handle, |mods| mods.first().is_some_and(|owner| !owner.on))
+                        .await
+                        .ok_or("mod did not turn off")?;
+                    handle
+                        .update(cx, |viewer, window, cx| {
+                            row_1.press(viewer, window, cx);
+                            row_10.press(viewer, window, cx);
+                            viewer.selection.single() == Some("obj_codex_1")
+                        })
+                        .unwrap()
+                        .then_some(())
+                        .ok_or("stale mod generation row navigated after turn-off")
+                }
+                .await;
+
+                drop(config);
+                done.try_send(played).unwrap();
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         });
         result.try_recv().unwrap().unwrap();
     }
