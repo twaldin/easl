@@ -172,6 +172,8 @@ pub struct BoardObject {
     /// The agent that reports in this terminal.
     #[cfg(feature = "viewer")]
     pub agent_report: Option<Box<AgentReport>>,
+    #[cfg(feature = "viewer")]
+    owner_viewer: bool,
     /// When a terminal or a question last changed: seconds since 1970.
     #[cfg(feature = "viewer")]
     pub updated: Option<i64>,
@@ -325,6 +327,12 @@ impl BoardObject {
     #[cfg(feature = "viewer")]
     pub fn runs_agent(&self) -> bool {
         self.terminal_lifecycle.is_some() && self.agent_report.is_some()
+    }
+
+    /// The supervisor's viewer is still managed between owner launches.
+    #[cfg(feature = "viewer")]
+    pub fn managed_attach(&self) -> bool {
+        self.owner_viewer || self.agent_report.as_ref().is_some_and(|report| report.kind.as_ref() == "omp-managed")
     }
 
     /// Its agent takes mentions beside a prompt, through what easl runs in it.
@@ -854,6 +862,12 @@ impl<'de> Deserialize<'de> for BoardObject {
         let group = (kind == Kind::Group)
             .then(|| props.group().map(Box::new))
             .flatten();
+        #[cfg(feature = "viewer")]
+        let owner_viewer = kind == Kind::Terminal && parse::<[String; 4]>(props.command)
+            .is_some_and(|[program, owner, mode, _]| {
+                program.rsplit(['/', '\\']).next() == Some("tstack-v2")
+                    && owner == "owner" && matches!(mode.as_str(), "attach" | "terminal")
+            });
         Ok(Self {
             id,
             kind,
@@ -902,6 +916,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             code_commit,
             #[cfg(feature = "viewer")]
             agent_report,
+            #[cfg(feature = "viewer")]
+            owner_viewer,
             #[cfg(feature = "viewer")]
             updated,
             #[cfg(feature = "viewer")]
