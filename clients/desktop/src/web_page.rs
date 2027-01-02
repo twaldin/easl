@@ -284,6 +284,8 @@ enum Write {
 pub(super) enum Act {
     /// The page left Esc to the board.
     Leave,
+    /// Whether an input or modal inside the page takes keyboard typing now.
+    Typing(bool),
     /// A web page, in the user's own browser if it is to open `elsewhere`, or an object of this board.
     Link { url: String, elsewhere: bool },
     GoTo(Target, Sender<Reply>),
@@ -1228,6 +1230,7 @@ impl Session {
                     match kind.as_str() {
                         "wheel" => return Some(Told::Wheel { used }),
                         "escape" => return Some(Told::Escape { used }),
+                        "typing" => return Some(Told::Typing(used)),
                         kind => self.follow(value.as_str()?, kind == "elsewhere"),
                     }
                     return None;
@@ -1296,6 +1299,8 @@ enum Told {
     /// Whether the page used the last wheel event, or the Esc, itself.
     Wheel { used: bool },
     Escape { used: bool },
+    /// Whether an editable field or modal dialog in the page took or left keyboard focus.
+    Typing(bool),
     Frame(Event),
     Crashed,
 }
@@ -1857,6 +1862,7 @@ async fn run(
                 }
             }
             Some(Told::Escape { used: false }) => session.act(Act::Leave),
+            Some(Told::Typing(on)) if session.video.is_none() => session.act(Act::Typing(on)),
             Some(Told::Frame(frame)) => {
                 let _ = frames.try_send(frame);
             }
@@ -1921,6 +1927,9 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         }
         if event["kind"] == "scroll" {
             wheel.sent(event);
+        }
+        if session.video.is_none() && matches!(gesture, Some(Gesture::Click)) {
+            page.post("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
         }
         for key in ["x", "y", "deltaX", "deltaY"] {
             if let Some(at) = params[key].as_f64() {
@@ -2147,6 +2156,20 @@ mod session_tests {
         rig.session.follow("https://example.com/a", false);
         rig.session.act(Act::Leave);
         assert!(rig.acts.is_empty());
+    }
+
+    #[test]
+    fn easl_watch_typing_binding_parses_to_told_typing() {
+        let (rig, tasks) = (rig(local()), Executor::new());
+        for on in [true, false] {
+            rig.session.page.feed(
+                "Runtime.bindingCalled",
+                json!({"name": "easlWatch", "executionContextId": 2, "payload": json!(["typing", on]).to_string()}),
+            );
+            let event = smol::block_on(rig.session.page.event()).unwrap();
+            let told = rig.session.event(event, &tasks);
+            assert!(matches!(told, Some(Told::Typing(flag)) if flag == on), "expected Told::Typing({on})");
+        }
     }
 
     #[test]

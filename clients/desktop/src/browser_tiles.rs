@@ -2234,10 +2234,16 @@ impl Viewer {
         let Some(job) = self.browsers.active(target.ticket) else {
             return true;
         };
+        let html = self.browsers.is_local(target.ticket)
+            && self.scene.as_ref().and_then(|scene| scene.object(&job.id)).is_some_and(|object| object.kind == Kind::Html);
         if self.browsers.typing != Some(target.ticket) {
             self.selection.select(&job.id);
             self.browsers.blur();
-            self.browsers.type_in(target.ticket);
+            if !html {
+                self.browsers.type_in(target.ticket);
+            }
+        } else if html && !self.web.input_focused(target.ticket) {
+            self.browsers.blur();
         }
         self.browsers.clear_notice(target.ticket);
         self.drag = None;

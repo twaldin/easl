@@ -2,6 +2,16 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.32
+
+**Added**
+- HTML and video tiles run live on Windows.
+- Open closed boards from the picker over SSH and relays, and keep serving local boards after quitting Desktop.
+
+**Fixed**
+- Clicking non-input content inside an HTML tile keeps board shortcuts (`/`, `Ctrl+F`, `Ctrl+9`) working immediately without pressing Escape first; clicking an editable field or opening a modal dialog still gives the tile keyboard typing.
+- Tile-bar gestures stay on their starting control, and clicks or typing wait for a browser page that is still loading.
+
 ## desktop-v0.3.31
 
 **Fixed**
