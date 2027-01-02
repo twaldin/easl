@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prove on private X11 and easld that the tile bar steps through a board: a click, past both ends, a scroll that one
-Back undoes, into a group and out of it, the color of an agent that needs the user, and the card over a hovered tick.
+Back undoes, Hyper+arrows pressed, held, and from the Prompt, into a group and out of it, the color of an agent that
+needs the user, and the card over a hovered tick.
 It reads the ticks from the screen, and saves a capture of each state."""
 import argparse
 from contextlib import ExitStack
@@ -198,7 +199,29 @@ class Bar:
         self.window.capture().save(self.box.out / f"{name}.png")
 
 
-def journey(box, viewer, easld, receipt, save):
+def make_keylogger(path, log_file, ready_file):
+    path.write_text(f"""#!/usr/bin/env python3
+import os, sys, tty, termios
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+os.write(1, b"\\x1b[>2uKEYLOG_READY\\r\\n")
+with open({str(ready_file)!r}, "w") as f:
+    f.write("ready\\n")
+try:
+    with open({str(log_file)!r}, "ab", buffering=0) as log:
+        while True:
+            b = os.read(fd, 64)
+            if not b:
+                break
+            log.write(b)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+""", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def journey(box, viewer, easld, receipt, save, *, zmx):
     for key in ("PATH", "LD_LIBRARY_PATH", "TESSDATA_PREFIX", "EASL_CAPTURE_VIEWER_LIB_DIR"):
         if key in os.environ:
             box.env[key] = os.environ[key]
@@ -272,6 +295,104 @@ def journey(box, viewer, easld, receipt, save):
             bar.window.xdo("key", "ctrl+bracketleft")
             bar.shows("one Back goes where the scrolling began", 12, current=0)
             case("scroll_then_back")
+
+            def press(*keys):
+                bar.window.xdo("key", "--delay", 40, *(f"ctrl+alt+shift+super+{key}" for key in keys))
+
+            press("Right")
+            bar.shows("Hyper+Right goes to the next tile", 12, current=1)
+            press("Left", "Left")
+            bar.shows("Hyper+Left goes round to the last", 12, current=11)
+            press("Right")
+            bar.shows("Hyper+Right goes round to the first", 12, current=0)
+            whole = bar.window.capture().tobytes()
+            press("Down")
+            bar.shows("Hyper+Down stays on the tile", 12, current=0)
+            bar.wait("Hyper+Down zooms", lambda: require(bar.window.capture().tobytes() != whole, "nothing moved"))
+            bar.shot("zoomed-out")
+
+            def hold(seconds):
+                bar.window.xdo("keydown", "ctrl", "keydown", "alt", "keydown", "shift", "keydown", "super",
+                               "keydown", "Right", "sleep", seconds, "keyup", "Right",
+                               "keyup", "super", "keyup", "shift", "keyup", "alt", "keyup", "ctrl")
+
+            def moved():
+                raised = [index for index, tick in enumerate(bar.read()) if tick[2]]
+                require(len(raised) == 1 and raised[0] >= 3, f"a held key went to {raised}")
+                return raised[0]
+
+            hold(1.5)
+            reached = bar.wait("a held Hyper+Right goes on", moved)
+            bar.window.xdo("key", "ctrl+bracketleft")
+            bar.shows("one Back goes where the key went down", 12, current=0)
+
+            # Separate wheel scroll right after a keyboard tap or hold must keep the keyboard stop on Back.
+            press("Right")
+            bar.shows("keyboard stop before wheel", 12, current=1)
+            bar.move(bar.read()[5][0], bar.middle())
+            bar.window.xdo("click", "--repeat", 3, "--delay", 60, 5)
+            bar.away()
+            bar.shows("wheel after keyboard tap goes on", 12, current=4)
+            bar.window.xdo("key", "ctrl+bracketleft")
+            bar.shows("Back after wheel lands on the keyboard stop", 12, current=1)
+            bar.window.xdo("key", "ctrl+bracketleft")
+            bar.shows("second Back returns before the keyboard tap", 12, current=0)
+
+            hold(1.5)
+            held_stop = bar.wait("held Hyper+Right before wheel", moved)
+            bar.move(bar.read()[5][0], bar.middle())
+            bar.window.xdo("click", "--repeat", 2, "--delay", 60, 5)
+            bar.away()
+            bar.shows("wheel after held key goes on", 12, current=(held_stop + 2) % 12)
+            bar.window.xdo("key", "ctrl+bracketleft")
+            bar.shows("Back after wheel lands on the held-key stop", 12, current=held_stop)
+            bar.window.xdo("key", "ctrl+bracketleft")
+            bar.shows("second Back returns before the held run", 12, current=0)
+
+            # Holding Hyper+Right from an open note editor must keep repeating (not latch on leave_text).
+            bar.window.xdo("key", "e")
+            time.sleep(.25)
+            hold(1.5)
+            note_reached = bar.wait("a held Hyper+Right from a note editor goes on", moved)
+            bar.window.xdo("key", "ctrl+bracketleft")
+            bar.shows("one Back from note-editor hold returns to tile 0", 12, current=0)
+
+            # Releasing modifiers before Right on the board must not pan away from the landed tile.
+            press("Right")
+            bar.shows("clean Hyper+Right target", 12, current=1)
+            time.sleep(.35)
+            clean_tile1 = bar.window.capture().tobytes()
+            bar.pick(0)
+            bar.shows("reset before mod-release Right", 12, current=0)
+            time.sleep(.35)
+            bar.window.xdo("keydown", "ctrl", "keydown", "alt", "keydown", "shift", "keydown", "super",
+                           "keydown", "Right", "sleep", 0.2,
+                           "keyup", "super", "keyup", "shift", "keyup", "alt", "keyup", "ctrl",
+                           "sleep", 0.85, "keyup", "Right")
+            bar.shows("mod-release Right stays on tile 1", 12, current=1)
+            bar.wait("mod-release Right did not pan board",
+                     lambda: require(bar.window.capture().tobytes() == clean_tile1, "bare Right panned the board"))
+            bar.pick(0)
+            bar.shows("back on tile 0 before repeat-off check", 12, current=0)
+
+            save_json(config / "settings.json", dict(settings, tileKeyRepeat="off"))
+            time.sleep(1)
+            hold(1.5)
+            bar.shows("a held key takes one step with the repeat off", 12, current=1)
+            save_json(config / "settings.json", settings)
+            bar.window.xdo("key", "ctrl+i")
+            time.sleep(.5)
+            bar.window.xdo("type", "--delay", 25, "kept")
+            press("Right")
+            bar.shows("Hyper+Right acts from the Prompt", 12, current=2)
+            bar.shot("from-the-prompt")
+            # Text in it would keep the Prompt from hiding below.
+            bar.window.xdo("key", "ctrl+i")
+            time.sleep(.5)
+            bar.window.xdo("key", "ctrl+a", "BackSpace", "Escape")
+            press("Left", "Left")
+            bar.shows("back on the first tile", 12, current=0)
+            case("keys", held_reached=reached, held_wheel_stop=held_stop, note_editor_held_reached=note_reached)
 
             report("obj_working", "working")
             report("obj_done", "working")
@@ -400,22 +521,126 @@ def journey(box, viewer, easld, receipt, save):
         case("off")
         quit(bar)
 
+    # Prove on a live zmx PTY that releasing modifiers before Up on Hyper+Up never leaks escapes into the terminal.
+    save_json(config / "settings.json", settings)
+    pty_root = box.scratch / "live_pty"
+    pty_root.mkdir()
+    pty_sock = box.home / "pty.sock"
+    pty_zmx = box.home / "zmx"
+    pty_zmx.mkdir(mode=0o700, exist_ok=True)
+    bin_dir = box.home / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "zmx").symlink_to(zmx)
+    pty_log = box.scratch / "pty_stdin.bin"
+    pty_ready = box.scratch / "pty_ready.txt"
+    logger = box.scratch / "keylogger.py"
+    make_keylogger(logger, pty_log, pty_ready)
+    pty_board = seed(box.home, pty_root, [])
+    zmx_env = dict(box.env, ZMX_DIR=str(pty_zmx), EASL_HOME=str(box.home), SHELL="/bin/sh")
+
+    def cleanup_zmx(daemon):
+        with interrupts:
+            box.stop(daemon)
+            for sock in sorted(pty_zmx.glob("canvas-*")):
+                if sock.is_socket():
+                    box.run(zmx, "kill", sock.name, "--force", env=zmx_env)
+
+    with ExitStack() as pty_stack:
+        daemon, dlog = pty_stack.enter_context(box.child(
+            "pty-easld", easld, "--home", box.home, "--socket", pty_sock, "--own-terminals", "--zmx", zmx,
+            env=zmx_env,
+        ))
+        pty_stack.callback(cleanup_zmx, daemon)
+        until("pty easld ready", daemon, lambda: require(
+            pty_sock.is_socket() and "easld: serving " in dlog.read_text(), "pty daemon not ready"
+        ))
+        rpc(pty_sock, "board.open", root=str(pty_root))
+        rpc(pty_sock, "object.create", board=pty_board, type="note", overlap="allow",
+            frame=dict(x=0, y=0, w=800, h=500), props=dict(title="Note 0", markdown="# Note 0"))
+        rpc(pty_sock, "object.create", board=pty_board, type="terminal", overlap="allow",
+            frame=dict(x=1000, y=0, w=800, h=500),
+            props=dict(title="Live PTY", cwd=str(pty_root), command=["/usr/bin/python3", "-u", str(logger)]))
+        until("pty keylogger ready", daemon, lambda: require(pty_ready.exists(), "pty keylogger not ready"))
+
+        display, env = software_display(box, pty_stack)
+        env = dict(env, EASL_DESKTOP_CONFIG_DIR=str(config),
+                   PATH=os.pathsep.join((str(bin_dir), str(zmx.parent), env.get("PATH", ""))), SHELL="/bin/sh")
+        process, vlog = pty_stack.enter_context(box.child(
+            "viewer-pty", viewer, "--socket", pty_sock, "--board", pty_board, "--no-recent", env=env,
+        ))
+        bar = Bar(box, Window(box, display, process))
+        bar.wait("pty board loaded", lambda: require("board.get loaded " in vlog.read_text(), "pty board not loaded"))
+        bar.away()
+
+        def read_pty():
+            return pty_log.read_bytes() if pty_log.exists() else b""
+
+        try:
+            bar.shows("pty board has two tiles", 2)
+            bar.pick(1)
+            bar.shows("selected live PTY tile", 2, current=1)
+            time.sleep(.4)
+            bar.window.xdo("mousemove", "--window", bar.window.id,
+                           bar.window.width // 2, bar.window.canvas_height // 2, "click", 1)
+            time.sleep(.4)
+            mark = len(read_pty())
+            bar.window.xdo("key", "a")
+            until("live PTY received probe 'a'", process, lambda: require(
+                b"a" in read_pty()[mark:], f"live PTY missed 'a': {read_pty()[mark:]!r}"
+            ))
+            for mode in ("medium", "off"):
+                save_json(config / "settings.json", dict(settings, tileKeyRepeat=mode))
+                time.sleep(.8)
+                bar.window.xdo("key", "ctrl+alt+shift+super+Down")
+                time.sleep(.25)
+                mark = len(read_pty())
+                bar.window.xdo("keydown", "ctrl", "keydown", "alt", "keydown", "shift", "keydown", "super",
+                               "keydown", "Up", "sleep", 0.7,
+                               "keyup", "super", "keyup", "shift", "keyup", "alt", "keyup", "ctrl",
+                               "sleep", 0.45, "keyup", "Up")
+                time.sleep(.3)
+                leaked = read_pty()[mark:]
+                require(leaked == b"", f"modifiers released before Up leaked into live PTY ({mode}): {leaked!r}")
+            # Clean Hyper+Up press+release must also send no Kitty release escape to the live PTY.
+            bar.window.xdo("key", "ctrl+alt+shift+super+Down")
+            time.sleep(.25)
+            mark = len(read_pty())
+            bar.window.xdo("key", "--delay", 20, "ctrl+alt+shift+super+Up")
+            time.sleep(.3)
+            leaked_clean = read_pty()[mark:]
+            require(leaked_clean == b"", f"clean Hyper+Up leaked into Kitty release-mode PTY: {leaked_clean!r}")
+            # Fresh Up press + release still reaches the Kitty release-mode PTY afterward.
+            mark = len(read_pty())
+            bar.window.xdo("key", "Up")
+            until("fresh Up press+release reached Kitty PTY", process, lambda: require(
+                b"\x1b[A" in read_pty()[mark:] and b"\x1b[1;1:3A" in read_pty()[mark:],
+                f"fresh Up missed Kitty PTY: {read_pty()[mark:]!r}",
+            ))
+            case("pty_modifier_release_no_leak")
+        except AssertionError:
+            bar.shot("failed-pty")
+            raise
+        bar.pick(0)
+        bar.shows("left live PTY before quit", 2, current=0)
+        bar.window.quit()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("viewer", "easld", "out", "scratch-parent"):
+    for name in ("viewer", "easld", "zmx", "out", "scratch-parent"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
                         browser_only=False)
     args = parser.parse_args()
-    for name in ("viewer", "easld", "out", "scratch_parent"):
+    for name in ("viewer", "easld", "zmx", "out", "scratch_parent"):
         if not getattr(args, name).is_absolute():
             parser.error(f"--{name.replace('_', '-')} must be absolute")
     for signum in SIGNALS:
         signal.signal(signum, interrupts.handle)
     try:
         isolate()
-        record(args, journey, "the tile bar on private X11", dict(ok=False, cases={}), "receipt.json")
+        record(args, lambda *proof: journey(*proof, zmx=args.zmx.resolve(strict=True)),
+               "the tile bar on private X11", dict(ok=False, cases={}), "receipt.json")
     finally:
         interrupts.commit()
 
