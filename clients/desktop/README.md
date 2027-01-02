@@ -389,6 +389,8 @@ Tab goes to the next tile in reading order, and Shift+Tab to the one before it, 
 
 **Tile bar** in Settings, on the Board page, puts a bar above the Prompt with one tick for each tile, group by group and then the rest, each in rows from the top. Click a tick or the arrows beside them, or scroll over the bar, to go to a tile as a slide: the arrows go round at both ends, and one Back undoes a run of scrolling. A tick has the color of what its tile needs from you, or of a working agent, and a card over it shows the tile when you hover it. In a group you entered, the bar lists only its tiles, after the group's name, which leaves the group.
 
+**View ▸ Previous Tile** and **Next Tile** take the same steps by key, also from inside a tile and with the bar off. **Zoom In to Preset** and **Zoom Out to Preset** show the selected tile at the next of 25, 50, 75, 100, 125, 150, 200, 300, and 400%; levels over 100% need **Zoom >100%**.
+
 **View ▸ Allow Diagonal Board Scrolling** is off by default. Board scrolling follows the dominant axis unless you turn it on. Scrollable tiles get the gesture first and keep its momentum. Space-drag always pans freely in both directions. This choice carries across launches.
 
 **View ▸ Text Size ▸ Increase Chrome Text Size** steps through 100%, 115%, 130%, and 150%. **Decrease Chrome Text Size** steps back; **Reset Chrome Text Size** returns to 100%. The size carries across launches and does not change board zoom or tile content size.
@@ -413,6 +415,8 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
 | File | New HTML Tile | Shift+Primary+H |
 | View | Step Left, Step Down, Step Up, Step Right | Ctrl+Alt+←, ↓, ↑, → or Ctrl+Alt+H, J, K, L; Cmd+Option on macOS |
+| View | Previous Tile, Next Tile | Ctrl+Alt+Shift+Super+←, → (Win on Windows, Cmd on macOS) |
+| View | Zoom In to Preset, Zoom Out to Preset | Ctrl+Alt+Shift+Super+↑, ↓ (Win on Windows, Cmd on macOS) |
 | View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
 | View | Increase, Decrease, Reset Chrome Text Size | Cmd+Option+=, Cmd+Option+−, Cmd+Option+0 on macOS; unbound on Linux and Windows |
 | Object | Zoom Content In, Zoom Content Out, Reset Content Zoom | Ctrl+Cmd+=, Ctrl+Cmd+−, Ctrl+Cmd+0 on macOS; Ctrl+Alt+=, Ctrl+Alt+−, Ctrl+Alt+0 on Linux and Windows, where Super or Win instead of Alt also works |

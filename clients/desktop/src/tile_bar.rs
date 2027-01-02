@@ -326,7 +326,7 @@ impl Viewer {
 
     /// Goes `steps` tiles on. By `scrolling`, steps close together are one Back, and one that comes
     /// round to the current tile does nothing.
-    fn step_tile_bar(&mut self, steps: i64, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn step_tile_bar(&mut self, steps: i64, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, stays)) = self.picked_tile(|current, count| after(current, steps, count)) else { return };
         if !(scrolling && stays) {
             self.go_to_tick(id, scrolling, window, cx);
@@ -509,7 +509,7 @@ fn strip(marks: Vec<(Option<u32>, bool)>, raised: [Option<usize>; 2], scale: f32
 mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
-    use super::super::{nav_history::Step, tests::with_keyboard_board};
+    use super::super::{nav_history::Step, tests::{press_viewer_key, with_keyboard_board}};
     use serde_json::{Value, json};
 
     fn scene(objects: Value) -> Scene {
@@ -689,6 +689,37 @@ mod tests {
                 viewer.step_tile_bar(1, true, window, cx);
                 viewer.navigate(Step::Back, window, cx);
                 assert_eq!(selected(viewer).as_deref(), Some("obj_1"));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyper_arrows_step_through_every_tile_and_zoom_the_one_shown() {
+        let mut tiles: Vec<Value> = (0..3).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        tiles[1]["type"] = "terminal".into();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let [left, right, up, down] = [
+                    "ctrl-alt-shift-super-left", "ctrl-alt-shift-super-right", "ctrl-alt-shift-super-up", "ctrl-alt-shift-super-down",
+                ];
+                for (key, id) in [(right, "obj_0"), (right, "obj_1"), (right, "obj_2"), (right, "obj_0"), (left, "obj_2")] {
+                    press_viewer_key(viewer, window, cx, key);
+                    assert_eq!(viewer.selection.single(), Some(id));
+                }
+                viewer.selection.select("obj_1");
+                viewer.terminals.focus("obj_1".into());
+                press_viewer_key(viewer, window, cx, right);
+                assert_eq!(viewer.selection.single(), Some("obj_2"));
+                assert_eq!(viewer.terminals.typing(), None);
+
+                viewer.camera.set_expanded_zoom(true, [0., 0.]);
+                viewer.camera.zoom_to(0.6, [0., 0.]);
+                for (key, percent) in [(up, 75.), (up, 100.), (up, 125.), (down, 100.), (down, 75.), (down, 50.), (down, 25.), (down, 25.)] {
+                    press_viewer_key(viewer, window, cx, key);
+                    assert_eq!((viewer.camera.zoom() * 100.).round(), percent);
+                    assert_eq!(viewer.selection.single(), Some("obj_2"));
+                }
             }).unwrap();
         });
     }

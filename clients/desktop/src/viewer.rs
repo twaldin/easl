@@ -5359,6 +5359,20 @@ impl Viewer {
         }
     }
 
+    /// Shows the selection, or else what is in the middle of `viewport`, at the next of a few round levels.
+    pub(super) fn zoom_to_preset(&mut self, larger: bool, viewport: Frame) {
+        const PERCENT: [f64; 9] = [25., 50., 75., 100., 125., 150., 200., 300., 400.];
+        let now = (self.camera.zoom() * 100.).round();
+        let next = if larger {
+            PERCENT.into_iter().find(|&level| level > now)
+        } else {
+            PERCENT.into_iter().rev().find(|&level| level < now)
+        };
+        if let Some(level) = next {
+            self.zoom_level(level / 100., viewport);
+        }
+    }
+
     /// Zooms to the next level: about what shows of the selection, which so stays in view, or else about
     /// the middle of `viewport`.
     pub(super) fn zoom_step(&mut self, larger: bool, viewport: Frame, cx: &mut Context<Self>) {
