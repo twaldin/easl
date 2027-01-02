@@ -488,7 +488,8 @@ fn reach_local(socket: &Path, daemon: &Daemon) -> Result<(), String> {
     #[cfg(unix)]
     let default = Local::default_path().as_deref() == Some(socket);
     if daemon_spawn::ready(socket, PROBE_TIMEOUT) {
-        // One that stayed may be of an older version of the app.
+        // One that stayed may be of an older version of the app, and this may come before the
+        // `tend` of the app's start: `start` sees to it then.
         #[cfg(unix)]
         if default {
             return daemon.start(socket);

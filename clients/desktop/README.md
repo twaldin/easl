@@ -276,7 +276,7 @@ On Linux and macOS, **Serve after quit**, on the **Board** page of **Easl ▸ Se
 
 The next start uses the host that stayed. After an update, or when the app or its `easld` has moved, it saves the boards and starts the new `easld` in its place. The app does this only to a host that it started. One that you started stays as it is.
 
-Only an app with the same config directory stops or replaces that host. Another copy on the same boards, such as one with its own `EASL_DESKTOP_CONFIG_DIR`, uses it and leaves it running. So does an app that cannot read its `settings.json`.
+Only an app with the same config directory stops or replaces that host. Another copy on the same boards, such as one with its own `EASL_DESKTOP_CONFIG_DIR`, uses it and leaves it running. So does an app that cannot read its `settings.json`, and a window started with `--socket` or `--no-recent`. A host that such a window starts stops with it. While the app runs, it does not stop or replace the host that stayed: turning the setting off takes effect when you quit, and an update when you next start the app.
 
 To stop the host, turn **Serve after quit** off and quit Easl Desktop. The host writes what goes wrong to `desktop-host.log` beside its socket.
 

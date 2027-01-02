@@ -59,6 +59,9 @@ struct Owner {
     managed: OnceLock<Managed>,
     /// `keepServing` as the app last read it.
     seen: AtomicBool,
+    /// Set once this run has seen to a host that stayed: see [`Daemon::retire`].
+    #[cfg(unix)]
+    looked: AtomicBool,
 }
 
 struct Managed {
@@ -236,9 +239,14 @@ impl Daemon {
         Kept::find(socket).filter(|kept| kept.config == config)
     }
 
-    /// Ends a host that stayed, if the setting is off or this app would start another program.
+    /// Ends a host that stayed, if the setting is off or this app would start another program. Only
+    /// as the app starts: whichever of [`Self::tend`] and a launch comes first looks, once. Later
+    /// the app leaves it until it quits, also when the setting or easld's file has changed since.
     #[cfg(unix)]
     fn retire(&self, socket: &Path, keep: Option<bool>, command: &Result<Command, String>) -> bool {
+        if self.0.looked.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         let (Some(keep), Some(kept)) = (keep, self.kept(socket)) else { return false };
         if keep && command.as_ref().map_or(true, |command| kept::program(command) == kept.program) {
             return false;
@@ -265,9 +273,13 @@ impl Daemon {
         let keep = self.keeps();
         let retired = self.retire(&managed.socket, keep, &command);
         // One that ends with the app starts again as one that stays.
-        let tied = keep == Some(true) && owned.take().map(terminate).is_some();
-        if keep == Some(true) && (retired || tied) {
-            self.launch_locked(&mut owned, &managed.socket, command, timeout, true)?;
+        if keep == Some(true) && (retired || owned.is_some()) {
+            // Not before there is a program to start in its place.
+            let command = command?;
+            if let Some(child) = owned.take() {
+                terminate(child);
+            }
+            self.launch_locked(&mut owned, &managed.socket, Ok(command), timeout, true)?;
         }
         Ok(())
     }
@@ -480,7 +492,7 @@ fn end(pid: libc::pid_t, mut runs: impl FnMut() -> bool) {
 mod tests {
     use super::*;
     use std::{
-        os::unix::{fs::PermissionsExt, net::UnixListener},
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt, net::UnixListener},
         sync::atomic::AtomicU32,
     };
 
@@ -841,6 +853,62 @@ mod tests {
         app(&home, false).stop();
     }
 
+    #[test]
+    fn a_host_that_stayed_is_not_ended_while_the_app_runs() {
+        let home = Home::new();
+        let daemon = app(&home, true);
+        launch(&daemon, &home, "v1");
+        let host = serving(&home).unwrap();
+        // Turned off, then back to a tab of this computer.
+        app(&home, false);
+        launch(&daemon, &home, "v1");
+        assert_eq!(serving(&home), Some(host));
+        // Updated behind the app's back, and turned on again.
+        app(&home, true);
+        launch(&daemon, &home, "v2");
+        daemon.tend_with(Ok(easld(&home, "v2")), START_TIMEOUT).unwrap();
+        assert!(!saved(&home, host));
+        assert_eq!(serving(&home), Some(host));
+        app(&home, false);
+        daemon.stop();
+        assert!(saved(&home, host));
+    }
+
+    #[test]
+    fn turning_the_setting_on_without_an_easld_leaves_the_apps_host() {
+        let home = Home::new();
+        let daemon = app(&home, false);
+        launch(&daemon, &home, "v1");
+        app(&home, true);
+        assert!(daemon.tend_with(Err("missing".into()), START_TIMEOUT).is_err());
+        assert!(ready(&home.0.join("easl.sock"), PROBE_TIMEOUT));
+        daemon.stop();
+    }
+
+    #[test]
+    fn a_host_that_ends_before_it_is_recorded_is_not_an_error_of_the_record() {
+        let home = Home::new();
+        let mut child = shell("exit 0").spawn().unwrap();
+        child.wait().unwrap();
+        kept::record(&home.0, child.id(), &home.0, "easld").unwrap();
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_record_is_private_takes_any_path_and_counts_only_for_a_private_socket() {
+        let home = Home::new();
+        let socket = home.0.join("easl.sock");
+        let _listener = listen(&socket);
+        let config = Path::new(OsStr::from_bytes(b"/tmp/new\nline\xff"));
+        let pid = std::process::id();
+        kept::record(&home.0, pid, config, "easld").unwrap();
+        assert_eq!(Kept::find(&socket).unwrap().config, config);
+        let mode = fs::metadata(home.0.join(format!("desktop-host.{pid}"))).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(Kept::find(&socket).is_none());
+    }
+
     /// A run of the app whose settings are in `config`, as it is on the real launch path.
     fn run_with(home: &Home, config: Option<PathBuf>) -> Daemon {
         let daemon = Daemon::default();
@@ -899,8 +967,8 @@ mod tests {
         let mut own = command.spawn().unwrap();
         wait_for_file(&socket);
         // A record that an ended host with the same ID left behind.
-        let record = format!("1 2\n{}\nold", home.0.join("config").display());
-        fs::write(home.0.join(format!("desktop-host.{}", own.id())), record).unwrap();
+        let record = serde_json::json!({"born": "1 2", "config": home.0.join("config").into_os_string(), "program": "old"});
+        fs::write(home.0.join(format!("desktop-host.{}", own.id())), record.to_string()).unwrap();
         for keep in [true, false] {
             let daemon = app(&home, keep);
             daemon.tend_with(Ok(easld(&home, "v2")), START_TIMEOUT).unwrap();

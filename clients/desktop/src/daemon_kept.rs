@@ -3,17 +3,28 @@
 //! The socket names the process that serves it. `desktop-host.<pid>` beside the socket says when a
 //! process that the app started with that ID began, for which config directory, and from which file.
 //! An easld that someone else started has no record, also if it took the ID of one that ended.
+use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsString,
     fs, io,
     os::{
         fd::AsRawFd,
-        unix::{fs::MetadataExt, net::UnixStream},
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     process::Command,
 };
 
 const RECORD: &str = "desktop-host.";
+
+/// What `desktop-host.<pid>` holds, as JSON.
+#[derive(Serialize, Deserialize)]
+struct Record {
+    born: String,
+    /// Not a `PathBuf`, which serde writes only if it is UTF-8.
+    config: OsString,
+    program: String,
+}
 
 pub(super) struct Kept {
     pub(super) pid: libc::pid_t,
@@ -28,13 +39,12 @@ pub(super) struct Kept {
 impl Kept {
     /// The host that answers at `socket`, if the app started it to stay.
     pub(super) fn find(socket: &Path) -> Option<Self> {
-        let pid = peer(&UnixStream::connect(socket).ok()?)?;
+        // Bounded, as the caller holds the lock that quit waits for.
+        let stream = smol::block_on(easl_desktop::open_local_socket(socket, super::PROBE_TIMEOUT)).ok()?;
+        let pid = peer(&stream)?;
         let record = socket.with_file_name(format!("{RECORD}{pid}"));
-        let text = fs::read_to_string(&record).ok()?;
-        let mut lines = text.splitn(3, '\n');
-        let (when, config, program) = (lines.next()?, lines.next()?, lines.next()?);
-        (born(pid).as_deref() == Some(when))
-            .then(|| Self { pid, born: when.into(), config: config.into(), program: program.into(), record })
+        let Record { born: when, config, program } = serde_json::from_slice(&fs::read(&record).ok()?).ok()?;
+        (born(pid).as_ref() == Some(&when)).then(|| Self { pid, born: when, config: config.into(), program, record })
     }
 
     /// Ends it, and returns once it has saved its boards and gone.
@@ -53,8 +63,12 @@ pub(super) fn record(home: &Path, pid: u32, config: &Path, program: &str) -> io:
             let _ = fs::remove_file(entry.path());
         }
     }
-    let born = born(pid as libc::pid_t).ok_or_else(|| io::Error::other("it has already ended"))?;
-    fs::write(home.join(format!("{RECORD}{pid}")), format!("{born}\n{}\n{program}", config.display()))
+    // One that has already ended needs none: who started it sees how it ended.
+    let Some(born) = born(pid as libc::pid_t) else { return Ok(()) };
+    let record = Record { born, config: config.into(), program: program.into() };
+    let file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
+        .open(home.join(format!("{RECORD}{pid}")))?;
+    Ok(serde_json::to_writer(file, &record)?)
 }
 
 /// The file that `command` runs, as it is now. An update or a moved app changes it. easld tells
@@ -69,7 +83,7 @@ pub(super) fn program(command: &Command) -> String {
 
 /// The process that listens at the other end of `stream`.
 #[cfg(target_os = "macos")]
-fn peer(stream: &UnixStream) -> Option<libc::pid_t> {
+fn peer(stream: &impl AsRawFd) -> Option<libc::pid_t> {
     let mut pid: libc::pid_t = 0;
     let mut size = size_of_val(&pid) as libc::socklen_t;
     // SAFETY: the option is one pid_t, and `size` says that `pid` holds one.
@@ -80,7 +94,7 @@ fn peer(stream: &UnixStream) -> Option<libc::pid_t> {
 }
 
 #[cfg(target_os = "linux")]
-fn peer(stream: &UnixStream) -> Option<libc::pid_t> {
+fn peer(stream: &impl AsRawFd) -> Option<libc::pid_t> {
     let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut size = size_of_val(&peer) as libc::socklen_t;
     // SAFETY: the option is one ucred, and `size` says that `peer` holds one.

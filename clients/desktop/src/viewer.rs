@@ -750,8 +750,10 @@ fn open_with_config(
             viewer.follow_updates(dir, cx);
         }
         if !cfg!(test) && served {
-            // Before the window reaches for a host.
-            viewer.manage_local(cx).detach();
+            if launch.tends_local() {
+                // Before the window reaches for a host.
+                viewer.manage_local(cx).detach();
+            }
             viewer.start_browser_host(window, cx);
             viewer.start_agent_calls(viewer.config_dir.clone(), window, cx);
             if let Some(dir) = web_pictures::cache_dir().filter(|_| !launch.no_recent) {
