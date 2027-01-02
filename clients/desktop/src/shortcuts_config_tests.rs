@@ -1041,6 +1041,27 @@ fn recovery_restore_cannot_overwrite_a_config_repaired_by_another_viewer() {
 }
 
 #[test]
+fn valid_shortcuts_load_and_keep_saving_without_writable_recovery() {
+    let config = Config::new();
+    let path = config.path();
+    let lock = path.with_extension("lock");
+    fs::write(&path, r#"{"overrides":{"newTerminal":null}}"#).unwrap();
+    fs::write(settings::recovery_dir(&path), b"unavailable").unwrap();
+    fs::create_dir(&lock).unwrap();
+
+    let mut shortcuts = config.open();
+    assert!(shortcuts.load_error.is_none());
+    assert_eq!(shortcuts.lookup(&stroke("t", PRIMARY)), None);
+
+    fs::remove_dir(lock).unwrap();
+    assert!(command(&mut shortcuts, Command::Clear(Action::NewNote)));
+    assert!(command(&mut shortcuts, Command::Reset(Action::NewTerminal)));
+    let reopened = config.open();
+    assert_eq!(reopened.lookup(&stroke("t", PRIMARY)), Some(Action::NewTerminal));
+    assert_eq!(reopened.lookup(&stroke("n", PRIMARY)), None);
+}
+
+#[test]
 fn invalid_shortcuts_keep_the_last_good_across_reopen_and_reset_even_in_the_original_viewer() {
     let config = Config::new();
     let t = stroke("t", PRIMARY);

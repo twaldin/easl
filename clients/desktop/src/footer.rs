@@ -22,6 +22,12 @@ impl Viewer {
         settings::get().footer == Footer::Slim
     }
 
+    pub(super) fn footer_notice(&self) -> Option<SharedString> {
+        self.edits.footer_notice()
+            .or_else(|| self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)))
+            .or_else(|| settings::get().recovery.clone())
+    }
+
     /// The footer for a board whose link says `label` in `color`, at `zoom` as the reader sees it.
     pub(super) fn footer_row(&self, (label, color): (&'static str, u32), width: Pixels, zoom: String, cx: &Context<Self>) -> Div {
         let chrome = self.chrome_text();
@@ -36,7 +42,7 @@ impl Viewer {
                     viewer.toggle_app_menu(window, cx);
                 }))
         });
-        let said = || self.edits.footer_notice().or_else(|| edit_hint(self.edits.notice.as_ref(), self.tool)).map(|notice| (notice, MUTED));
+        let said = || self.footer_notice().or_else(|| edit_hint(None, self.tool)).map(|notice| (notice, MUTED));
         let notice = if label == "Live" {
             said()
         } else if label == READ_ONLY && let Some(said) = said() {

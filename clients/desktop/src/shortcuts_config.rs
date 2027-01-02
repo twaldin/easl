@@ -593,14 +593,21 @@ fn load_config(path: &Path) -> (Baseline, Option<String>) {
         {
             return Ok(Baseline::Absent);
         }
-        let _lock = settings::config_lock(&path.with_extension("lock"))?;
+        let lock = path.with_extension("lock");
+        let guard = settings::recovery_result(&lock, settings::config_lock(&lock));
         match read_config(path)? {
             None => {
-                settings::forget(&saved)?;
+                if guard.is_some() {
+                    let _ = settings::recovery_result(&saved, settings::forget(&saved));
+                }
                 Ok(Baseline::Absent)
             }
             Some(overrides) => {
-                settings::remember(&saved, BYTES, &encode(&overrides)?)?;
+                if guard.is_some() {
+                    let result = encode(&overrides).map_err(io::Error::from)
+                        .and_then(|bytes| settings::remember(&saved, BYTES, &bytes));
+                    let _ = settings::recovery_result(&saved, result);
+                }
                 Ok(Baseline::Present(Arc::new(overrides)))
             }
         }
@@ -661,7 +668,9 @@ fn write_bindings(
             settings::replace_preserving_draft(path, replace)?;
         }
     }
-    settings::remember(&last_good(path), BYTES, &bytes)
+    let saved = last_good(path);
+    let _ = settings::recovery_result(&saved, settings::remember(&saved, BYTES, &bytes));
+    Ok(())
 }
 
 #[cfg(test)]

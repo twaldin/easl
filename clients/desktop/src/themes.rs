@@ -43,10 +43,14 @@ pub(crate) fn read(dir: &Path) -> Vec<Named> {
     let mut own: Vec<Named> = fs::read_dir(dir.join(FOLDER)).into_iter().flatten().flatten().filter_map(|entry| {
         let path = entry.path();
         let name = path.file_stem()?.to_str()?;
-        if path.extension()? != "json" || entry.metadata().ok()?.len() > BYTES {
+        if path.extension()? != "json" {
             return None;
         }
-        Some(Named::new(name, &fs::read(&path).ok()?))
+        match crate::settings::read_config(&path, BYTES) {
+            Ok(Some(bytes)) => Some(Named::new(name, &bytes)),
+            Ok(None) => None,
+            Err(error) => Some(Named { name: SharedString::new(name), theme: Err(error.to_string()) }),
+        }
     }).collect();
     own.sort_by(|a, b| a.name.cmp(&b.name));
     let bundled = BUNDLED.iter().filter(|(name, _)| own.iter().all(|theme| theme.name != *name));

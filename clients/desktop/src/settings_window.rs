@@ -422,7 +422,7 @@ impl SettingsWindow {
             })).px_2(),
         };
         let reset = self.tab == Tab::Theme && viewer.config_dir.is_some() && self.fonts.is_none();
-        let status = self.reset_status.clone().or_else(|| settings::get().recovery.clone());
+        let status = settings::get().recovery.clone().or_else(|| self.reset_status.clone());
         let body = div().flex().flex_col().gap_2()
             .child(div().relative().flex_1().min_h_0()
                 .child(div().id("settings-body").size_full().pr_2().overflow_y_scroll().track_scroll(&self.scroll).child(body))
@@ -756,7 +756,9 @@ impl Viewer {
         window.keys = false;
         window.typed = None;
         window.cursor = at(window.tab.rows(), &row);
-        if let Ok(settings) = settings::with(changes.clone()) {
+        if settings::get().recovery.is_some() {
+            window.drag = Some((row, changes));
+        } else if let Ok(settings) = settings::with(changes.clone()) {
             window.drag = Some((row, changes));
             settings::install(settings, true);
             settings::dress_window(cx);
@@ -807,6 +809,8 @@ impl Viewer {
             window.drag = None;
             window.reset_status = Some("Resetting…".into());
         }
+        self.setting_write_revision += 1;
+        let revision = self.setting_write_revision;
         let previous = self.setting_write.take();
         self.setting_write = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
@@ -821,19 +825,21 @@ impl Viewer {
                 if viewer.shortcuts.finish_save(shortcuts) {
                     viewer.refresh_shortcut_menu(cx);
                 }
-                let appearance_error = match appearance {
-                    Ok(settings) => {
-                        viewer.show_settings(settings, cx);
-                        None
-                    }
-                    Err(error) => Some(format!("Could not reset appearance: {error}")),
-                };
-                if let Some(window) = &mut viewer.settings_window {
-                    window.reset_status = None;
-                    match (appearance_error, shortcut_error) {
-                        (Some(appearance), Some(shortcuts)) => window.failed(format!("{appearance} {shortcuts}")),
-                        (Some(error), None) | (None, Some(error)) => window.failed(error),
-                        (None, None) => window.reset_status = Some("Defaults restored. Drafts kept in .easl-recovery.".into()),
+                if viewer.setting_write_revision == revision {
+                    let appearance_error = match appearance {
+                        Ok(settings) => {
+                            viewer.show_settings(settings, cx);
+                            None
+                        }
+                        Err(error) => Some(format!("Could not reset appearance: {error}")),
+                    };
+                    if let Some(window) = &mut viewer.settings_window {
+                        window.reset_status = None;
+                        match (appearance_error, shortcut_error) {
+                            (Some(appearance), Some(shortcuts)) => window.failed(format!("{appearance} {shortcuts}")),
+                            (Some(error), None) | (None, Some(error)) => window.failed(error),
+                            (None, None) => window.reset_status = Some("Defaults restored.".into()),
+                        }
                     }
                 }
                 cx.notify();
@@ -843,37 +849,52 @@ impl Viewer {
     }
 
     fn change_settings(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
-        match settings::with(changes.clone()) {
-            Ok(settings) => self.show_settings(settings, cx),
-            Err(error) => {
-                if let Some(window) = &mut self.settings_window {
-                    window.failed(error);
+        if let Some(window) = &mut self.settings_window {
+            window.error = None;
+            window.reset_status = None;
+        }
+        // The file may have been repaired since we last read it, even without a watcher.
+        if settings::get().recovery.is_none() {
+            match settings::with(changes.clone()) {
+                Ok(settings) => self.show_settings(settings, cx),
+                Err(error) => {
+                    if let Some(window) = &mut self.settings_window {
+                        window.failed(error);
+                    }
+                    return cx.notify();
                 }
-                return cx.notify();
             }
         }
         let Some(dir) = self.config_dir.clone() else { return };
+        self.setting_write_revision += 1;
+        let revision = self.setting_write_revision;
         let previous = self.setting_write.take();
         self.setting_write = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let (written, accepted) = smol::unblock(move || {
-                let written = settings::write(&dir, changes);
-                let accepted = written.is_err().then(|| settings::load(&dir, &crate::ghostty::Places::here()).ok()).flatten();
-                (written, accepted)
+            let (accepted, error) = smol::unblock(move || match settings::write(&dir, changes) {
+                Ok(settings) => (Some(settings), None),
+                Err(error) => {
+                    let recovered = settings::load(&dir, &crate::ghostty::Places::here()).ok()
+                        .filter(|settings| settings.recovery.is_some());
+                    if recovered.is_some() { (recovered, None) } else { (None, Some(error)) }
+                }
             }).await;
             let _ = this.update(cx, |viewer, cx| {
-                if let Err(error) = written {
-                    if let Some(settings) = accepted
-                        && !viewer.settings_window.as_ref().is_some_and(SettingsWindow::dragged)
-                    {
-                        viewer.show_settings(settings, cx);
-                    }
-                    if let Some(window) = &mut viewer.settings_window {
-                        window.failed(error);
-                        cx.notify();
-                    }
+                if viewer.setting_write_revision != revision {
+                    return;
+                }
+                if let Some(settings) = accepted
+                    && !viewer.settings_window.as_ref().is_some_and(SettingsWindow::dragged)
+                {
+                    viewer.show_settings(settings, cx);
+                }
+                if let Some(error) = error
+                    && let Some(window) = &mut viewer.settings_window
+                {
+                    window.failed(error);
+                    cx.notify();
                 }
             });
         }));

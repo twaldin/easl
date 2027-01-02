@@ -394,6 +394,7 @@ pub(crate) struct Viewer {
     preference_write: Option<smol::Task<()>>,
     settings_window: Option<settings_window::SettingsWindow>,
     setting_write: Option<Task<()>>,
+    setting_write_revision: u64,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
@@ -805,6 +806,7 @@ impl Viewer {
             preference_write: None,
             settings_window: None,
             setting_write: None,
+            setting_write_revision: 0,
             config_dir,
             ink: InkTiles::default(),
             generation: 0,
@@ -6446,9 +6448,7 @@ impl Render for Viewer {
                         div().flex().items_center().gap_2().text_size(chrome.px(11.))
                             .children(self.menu_strip(window_width, cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
-                                .children(self.edits.footer_notice()
-                                    .or_else(|| self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)))
-                                    .or_else(|| settings::get().recovery.clone())
+                                .children(self.footer_notice()
                                     .or_else(|| drawer_hint(self.drawer, asks > 0, self.answer_mode()).map(SharedString::from))
                                     .or_else(|| edit_hint(None, self.tool)))),
                     )
