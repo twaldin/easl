@@ -432,7 +432,7 @@ impl Viewer {
                 let viewer = viewer.read(cx);
                 // Use the same row as callouts, including when they have to go below the toolbar.
                 let pill_height = f64::from(chrome.px(26.));
-                let (pill_top, _) = viewer.beside_toolbar(board, 12., pill_height, 120.);
+                let (pill_top, _) = viewer.beside_toolbar(board, 12., pill_height, f64::from(chrome.px(super::drawing_toolbar::CALLOUT_SIDE_MIN)));
                 let [top, bottom] = viewer.composer_insets(None, board);
                 let Some(room) = float_room(board, (pill_top + pill_height).max(board.y + top), bottom, chrome)
                     else { return Vec::new() };
