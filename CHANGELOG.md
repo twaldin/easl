@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.34
+
+**Fixed**
+- Returning to a live HTML or video tile after leaving it on macOS restores its emulated viewport size before resuming frames or capturing its still, preventing the tile body from shrinking into a letterboxed band below the title bar.
+
 ## desktop-v0.3.33
 
 **Fixed**
