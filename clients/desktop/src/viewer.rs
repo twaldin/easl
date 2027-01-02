@@ -526,11 +526,28 @@ impl StepKeys {
         self.tile_steps.len() != count
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    fn set_last_x11_code_for_test(&mut self, code: u8) {
+        if let Some(last) = self.tile_steps.last_mut() {
+            last.x11_code = Some(code);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn prune_x11_tile_steps(&mut self, is_down: impl Fn(u8) -> bool) -> bool {
-        let count = self.tile_steps.len();
-        self.tile_steps.retain(|entry| entry.x11_code.is_none_or(&is_down));
-        self.tile_steps.len() != count
+        let mut pruned = false;
+        let mut i = 0;
+        while i < self.tile_steps.len() {
+            if self.tile_steps[i].x11_code.is_some_and(|code| !is_down(code)) {
+                // Keep one-shot key-up suppression until GPUI delivers the release or a fresh press arrives.
+                let held = self.tile_steps.swap_remove(i);
+                self.capture(held.key_up);
+                pruned = true;
+            } else {
+                i += 1;
+            }
+        }
+        pruned
     }
 
     fn owned(id: StepKeyId<'_>) -> StepKeyId<'static> {
@@ -3676,32 +3693,7 @@ impl Viewer {
             }
             return;
         };
-        // A physical key that began a tile-step or preset-zoom chord owns its repeats until key-up,
-        // so lifting modifiers early never leaks bare or partial arrows into a focused surface.
-        if held && let Some((action, from_text)) = self.step_keys.tile_step(&key_id) {
-            cx.stop_propagation();
-            let dialog_open = self.dialogs().into_iter().any(|open| open);
-            let chord_matches = !dialog_open
-                && self.confirmation.is_none()
-                && self.browsers.dialog().is_none()
-                && self.keyboard.is_focused(window)
-                && if from_text {
-                    self.app_shortcut(&event.keystroke) == Some(action)
-                        && self.shortcuts.is_default(action)
-                } else {
-                    (self.app_shortcut(&event.keystroke) == Some(action)
-                        || self.shortcuts.lookup_from_terminal(&event.keystroke) == Some(action))
-                        && !self.composer.focused()
-                        && self.edits.texts.open.is_none()
-                        && !self.code_input.finding()
-                        && !self.filters_changes()
-                        && matches!(self.answering.keys(), Keys::Browse)
-                };
-            if chord_matches {
-                self.step_key(action, true, window, cx);
-            } else {
-                self.demote_tile_step_key(event, &key_id);
-            }
+        if held && self.repeat_tile_step_key(event, &key_id, self.keyboard.is_focused(window), window, cx) {
             return;
         }
         // Mod buttons keep the viewer's focus and pass every key through held(), including X11.
@@ -3737,15 +3729,7 @@ impl Viewer {
             return window.remove_window();
         }
         // Their own chords type nothing, so they also act from a text. One that the user set might.
-        if !dialog_open
-            && self.keyboard.is_focused(window)
-            && let Some(action) = self.app_shortcut(key).filter(|action| action.goes_through_tiles())
-            && self.shortcuts.is_default(action)
-        {
-            cx.stop_propagation();
-            if !held {
-                self.begin_tile_step_key(event, key_id, action, true, window, cx);
-            }
+        if self.default_tile_step_key(event, held, key_id.clone(), self.keyboard.is_focused(window), window, cx) {
             return;
         }
         if !dialog_open && !composing && self.question_text_key(event, cx) {
@@ -3933,6 +3917,12 @@ impl Viewer {
                     return;
                 }
             }
+            // Rebound tile-step chords must not steal physical editing shortcuts or AltGr text from a focused tile.
+            let action = action.filter(|action| {
+                !action.goes_through_tiles()
+                    || (matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+                        && !self.tile_editing_shortcut(key, window))
+            });
             let zoom = matches!(action, Some(Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom));
             // From a terminal only what acts there got this far.
             let tile_command = zoom || action == Some(Action::LeaveTile)
@@ -3984,6 +3974,78 @@ impl Viewer {
         }
     }
 
+    /// Owns repeats of a physical key that began a tile-step or preset-zoom chord until key-up,
+    /// so lifting modifiers early never leaks bare or partial keys into a focused surface.
+    fn repeat_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        key_id: &StepKeyId<'_>,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((action, from_text)) = self.step_keys.tile_step(key_id) else {
+            return false;
+        };
+        cx.stop_propagation();
+        let dialog_open = self.dialogs().into_iter().any(|open| open);
+        let chord_matches = !dialog_open
+            && self.confirmation.is_none()
+            && self.browsers.dialog().is_none()
+            && focused
+            && if from_text {
+                self.app_shortcut(&event.keystroke) == Some(action)
+                    && self.shortcuts.is_default(action)
+            } else {
+                (self.app_shortcut(&event.keystroke) == Some(action)
+                    || self.shortcuts.lookup_from_terminal(&event.keystroke) == Some(action))
+                    && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+                    && !self.tile_editing_shortcut(&event.keystroke, window)
+                    && !self.composer.focused()
+                    && self.edits.texts.open.is_none()
+                    && !self.code_input.finding()
+                    && !self.filters_changes()
+                    && matches!(self.answering.keys(), Keys::Browse)
+            };
+        if chord_matches {
+            self.step_key(action, true, window, cx);
+        } else {
+            self.demote_tile_step_key(event, key_id);
+        }
+        true
+    }
+
+    /// Runs a default Hyper+arrow tile/preset-zoom shortcut from any focused board, text, or link surface.
+    fn default_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        held: bool,
+        key_id: StepKeyId<'static>,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.dialogs().into_iter().any(|open| open)
+            || self.confirmation.is_some()
+            || self.browsers.dialog().is_some()
+            || !focused
+        {
+            return false;
+        }
+        let Some(action) = self
+            .app_shortcut(&event.keystroke)
+            .filter(|action| action.goes_through_tiles())
+            .filter(|&action| self.shortcuts.is_default(action))
+        else {
+            return false;
+        };
+        cx.stop_propagation();
+        if !held {
+            self.begin_tile_step_key(event, key_id, action, true, window, cx);
+        }
+        true
+    }
+
     fn begin_tile_step_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -3993,6 +4055,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_glide();
         self.step_key(action, false, window, cx);
         // Leaving a note editor latches its closing key; keep an owned repeating chord unlatched.
         self.answering.lift();

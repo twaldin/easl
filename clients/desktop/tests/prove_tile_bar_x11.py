@@ -205,7 +205,7 @@ import os, sys, tty, termios
 fd = sys.stdin.fileno()
 old = termios.tcgetattr(fd)
 tty.setraw(fd)
-os.write(1, b"KEYLOG_READY\\r\\n")
+os.write(1, b"\\x1b[>2uKEYLOG_READY\\r\\n")
 with open({str(ready_file)!r}, "w") as f:
     f.write("ready\\n")
 try:
@@ -601,11 +601,20 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 time.sleep(.3)
                 leaked = read_pty()[mark:]
                 require(leaked == b"", f"modifiers released before Up leaked into live PTY ({mode}): {leaked!r}")
-            # Fresh Up press still reaches the live PTY afterward.
+            # Clean Hyper+Up press+release must also send no Kitty release escape to the live PTY.
+            bar.window.xdo("key", "ctrl+alt+shift+super+Down")
+            time.sleep(.25)
+            mark = len(read_pty())
+            bar.window.xdo("key", "--delay", 20, "ctrl+alt+shift+super+Up")
+            time.sleep(.3)
+            leaked_clean = read_pty()[mark:]
+            require(leaked_clean == b"", f"clean Hyper+Up leaked into Kitty release-mode PTY: {leaked_clean!r}")
+            # Fresh Up press + release still reaches the Kitty release-mode PTY afterward.
             mark = len(read_pty())
             bar.window.xdo("key", "Up")
-            until("fresh Up reached live PTY", process, lambda: require(
-                b"\x1b[A" in read_pty()[mark:], f"fresh Up missed live PTY: {read_pty()[mark:]!r}"
+            until("fresh Up press+release reached Kitty PTY", process, lambda: require(
+                b"\x1b[A" in read_pty()[mark:] and b"\x1b[1;1:3A" in read_pty()[mark:],
+                f"fresh Up missed Kitty PTY: {read_pty()[mark:]!r}",
             ))
             case("pty_modifier_release_no_leak")
         except AssertionError:

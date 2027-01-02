@@ -998,4 +998,158 @@ mod tests {
             }).unwrap();
         });
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rebound_tile_step_never_steals_altgr_or_ctrl_x_from_focused_terminal() {
+        use gpui::{KeyDownEvent, Keystroke, Modifiers};
+
+        let mut tiles: Vec<Value> = (0..3).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        tiles[1]["type"] = "terminal".into();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let (input, _stopped) = super::super::terminal_view::tests::record_terminal(viewer, "obj_1");
+                viewer.selection.select("obj_1");
+                viewer.terminals.focus("obj_1".into());
+
+                viewer.shortcuts.rebind_for_test(Action::NextTile, &Keystroke::parse("ctrl-alt-q").unwrap());
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
+                    keystroke: Keystroke {
+                        modifiers: Modifiers { control: true, alt: true, ..Default::default() },
+                        key: "q".into(),
+                        key_char: Some("@".into()),
+                    },
+                    is_held: false,
+                    prefer_character_input: true,
+                }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_1"));
+                assert_eq!(input.try_recv().unwrap(), b"@");
+
+                viewer.shortcuts.rebind_for_test(Action::NextTile, &Keystroke::parse("ctrl-x").unwrap());
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
+                    keystroke: Keystroke::parse("ctrl-x").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_1"));
+                assert_eq!(input.try_recv().unwrap(), b"\x18");
+
+                // Ctrl+Shift+C is a terminal editing shortcut that lookup_from_terminal allows; tile_editing_shortcut must keep it with the terminal.
+                viewer.shortcuts.rebind_for_test(Action::NextTile, &Keystroke::parse("ctrl-shift-c").unwrap());
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: None,
+                    keystroke: Keystroke::parse("ctrl-shift-c").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_1"));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_pruned_release_ends_back_run_but_suppresses_kitty_key_up_once() {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+
+        let mut tiles: Vec<Value> = (0..3).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        tiles[1]["type"] = "terminal".into();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                // Kitty keyboard protocol flag 2 (EVENTS): terminal reports key releases.
+                let (input, _stopped) = super::super::terminal_view::tests::record_terminal_with_modes(viewer, "obj_1", b"\x1b[>2u");
+                viewer.selection.select("obj_1");
+                viewer.terminals.focus("obj_1".into());
+                viewer.camera.zoom_to(0.5, [0., 0.]);
+
+                let hyper_up = Keystroke::parse("ctrl-alt-shift-super-up").unwrap();
+                let bare_up = Keystroke::parse("up").unwrap();
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: None, keystroke: hyper_up, is_held: false, prefer_character_input: false,
+                }, window, cx);
+                assert_eq!((viewer.camera.zoom() * 100.).round(), 75.);
+                // Simulate the private X11 connection draining Release(111) during ModifiersChanged before GPUI's KeyUp.
+                viewer.step_keys.set_last_x11_code_for_test(111);
+                assert!(viewer.step_keys.prune_x11_tile_steps(|code| code != 111));
+                viewer.tile_bar.end_key_run();
+
+                // GPUI's delayed KeyUp must still be consumed once and must not reach the Kitty release-mode PTY.
+                viewer.key_up(&KeyUpEvent { native_key_code: None, keystroke: bare_up.clone() }, window, cx);
+                assert!(input.try_recv().is_none(), "unsolicited Kitty release leaked to PTY");
+
+                // A fresh Up press + release afterwards reaches the Kitty PTY normally.
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: None, keystroke: bare_up.clone(), is_held: false, prefer_character_input: false,
+                }, window, cx);
+                viewer.key_up(&KeyUpEvent { native_key_code: None, keystroke: bare_up }, window, cx);
+                assert_eq!(input.try_recv().unwrap(), b"\x1b[A");
+                assert_eq!(input.try_recv().unwrap(), b"\x1b[1;1:3A");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_hyper_arrows_act_from_focused_markdown_link_without_changing_link_keys() {
+        use gpui::{AnyWindowHandle, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+        let mut tiles: Vec<Value> = (0..3).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        tiles[0]["props"]["markdown"] = json!("See [target](easl:object/obj_2).");
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            let window: AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+            let press = |cx: &mut gpui::App, chord: &'static str| {
+                let keystroke = Keystroke::parse(chord).unwrap();
+                window.update(cx, |_, window, cx| {
+                    window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                        native_key_code: None, keystroke: keystroke.clone(), is_held: false, prefer_character_input: false,
+                    }), cx);
+                    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent {
+                        native_key_code: None, keystroke,
+                    }), cx);
+                }).unwrap();
+            };
+
+            handle.update(cx, |viewer, _, _| {
+                viewer.selection.select("obj_0");
+            }).unwrap();
+            draw(cx);
+            // Tab focuses the Markdown link inside obj_0.
+            press(cx, "tab");
+            handle.update(cx, |viewer, window, _| {
+                assert!(!viewer.keyboard.is_focused(window), "Tab should focus the Markdown link");
+                viewer.camera.zoom_to(1., [0., 0.]);
+            }).unwrap();
+
+            // Hyper+Down zooms while keeping focus on the link.
+            press(cx, "ctrl-alt-shift-super-down");
+            handle.update(cx, |viewer, window, _| {
+                assert_eq!((viewer.camera.zoom() * 100.).round(), 75.);
+                assert!(!viewer.keyboard.is_focused(window));
+            }).unwrap();
+
+            // Hyper+Right steps to obj_1 and returns focus to the board.
+            press(cx, "ctrl-alt-shift-super-right");
+            handle.update(cx, |viewer, window, cx| {
+                assert_eq!(viewer.selection.single(), Some("obj_1"));
+                assert!(viewer.keyboard.is_focused(window));
+                viewer.go_to_tick("obj_0".into(), StepOrigin::Click, window, cx);
+                viewer.finish_glide();
+            }).unwrap();
+            draw(cx);
+
+            // Escape still leaves link focus, and Enter still activates the link.
+            press(cx, "tab");
+            handle.update(cx, |viewer, window, _| assert!(!viewer.keyboard.is_focused(window))).unwrap();
+            press(cx, "escape");
+            handle.update(cx, |viewer, window, _| assert!(viewer.keyboard.is_focused(window))).unwrap();
+
+            press(cx, "tab");
+            handle.update(cx, |viewer, window, _| assert!(!viewer.keyboard.is_focused(window))).unwrap();
+            press(cx, "enter");
+            handle.update(cx, |viewer, _, _| assert_eq!(viewer.selection.single(), Some("obj_2"))).unwrap();
+        });
+    }
 }

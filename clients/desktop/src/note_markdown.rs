@@ -2053,7 +2053,13 @@ fn paint_link(
             let url = link.url.clone();
             move |viewer, event: &KeyDownEvent, window, cx| {
                 cx.stop_propagation();
-                let Some((held, _)) = viewer.held(event) else { return };
+                let Some((held, key_id)) = viewer.held(event) else { return };
+                if held && viewer.repeat_tile_step_key(event, &key_id, true, window, cx) {
+                    return;
+                }
+                if viewer.default_tile_step_key(event, held, key_id, true, window, cx) {
+                    return;
+                }
                 let key = &event.keystroke;
                 if viewer.answering.held(key, held) || viewer.board_tab(key, false, window, cx)
                     || key.modifiers.modified()
