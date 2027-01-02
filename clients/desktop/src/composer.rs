@@ -62,6 +62,7 @@ const MENTION_HOST_TOO_OLD: &str = "Update easl on the board's host to write men
 const MENTION_CONTEXT_TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
 const MENTION_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_PASTE_PENDING: &str = "Mentions are being pasted into the terminal.";
+const COMMAND_MENTIONS: &str = "Commands and shell escapes take no mentions. Remove the mentions to send; the draft was kept.";
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -2043,9 +2044,15 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
-        if !self.tokens.is_empty() && self.targets.iter().all(|id| self.asks(id).is_some()) {
-            self.notice = Some("An answer takes no mentions. The draft was kept.".into());
-            return Err(());
+        if !self.tokens.is_empty() {
+            if self.targets.iter().all(|id| self.asks(id).is_some()) {
+                self.notice = Some("An answer takes no mentions. The draft was kept.".into());
+                return Err(());
+            }
+            if self.managed_command(self.input.text(), self.targets.iter()) {
+                self.notice = Some(COMMAND_MENTIONS.into());
+                return Err(());
+            }
         }
         let draft = self.take_draft();
         let draft = Saved {
@@ -2142,6 +2149,13 @@ impl Composer {
         self.ready_to_send()?;
         let submitted = Rc::clone(self.status[&self.board].retry.as_ref().expect("retry ledger"));
         let mut ledger = submitted.borrow_mut();
+        if !ledger.draft.tokens.is_empty() && self.managed_command(
+            &ledger.draft.text,
+            ledger.targets.iter().filter(|(_, state)| matches!(state, TargetState::Refused { .. })).map(|(id, _)| id),
+        ) {
+            self.notice = Some(COMMAND_MENTIONS.into());
+            return Err(());
+        }
         let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (_, state))| {
             if matches!(state, TargetState::Refused { .. }) {
                 *state = TargetState::Pending;
@@ -3094,12 +3108,23 @@ impl Composer {
         }
     }
 
+    fn managed_command<'a>(&self, text: &str, mut targets: impl Iterator<Item = &'a String>) -> bool {
+        text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == MARK).starts_with(['/', '!', '$'])
+            && targets.any(|id| self.asks(id).is_none() && self.items.iter().any(|item| item.id == *id && item.managed_omp))
+    }
+
     fn dispatch_calls(&mut self, epoch: Option<&str>) -> Vec<Call> {
-        let Some(approved) = self.approved.take() else {
+        let Some(approved) = &self.approved else {
             return Vec::new();
         };
         let ledger = self.submitted.as_ref().expect("approved draft").borrow();
         let saved = &ledger.draft;
+        if !saved.tokens.is_empty() && self.managed_command(&saved.text, approved.targets.iter().map(|&index| &ledger.targets[index].0)) {
+            drop(ledger);
+            self.fail_before_dispatch(COMMAND_MENTIONS);
+            return Vec::new();
+        }
+        let approved = self.approved.take().expect("approved targets");
         let text = numbered(&saved.text);
         let mut calls = Vec::with_capacity(approved.targets.len());
         for index in approved.targets {
@@ -3108,10 +3133,7 @@ impl Composer {
             let item = self.items.iter().find(|item| item.id == *target);
             // An agent that waits takes the text as its answer, alone.
             let answers = self.asks(target).is_some();
-            // An inline mention block would turn a command into prose before the host checks it.
-            let managed_command = item.is_some_and(|item| item.managed_omp)
-                && text.trim_start().starts_with(['/', '!', '$']);
-            let writes = item.is_some_and(|item| !item.takes_mentions) && !answers && !managed_command;
+            let writes = !saved.tokens.is_empty() && item.is_some_and(|item| !item.takes_mentions) && !answers;
             let staged = saved
                 .tokens
                 .iter()

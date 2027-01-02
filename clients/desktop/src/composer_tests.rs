@@ -691,44 +691,84 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
     assert_eq!(again[0].params["text"], within.params["text"], "another text would be another prompt");
 }
 
+fn managed_composer(terminal_input: Option<bool>) -> Composer {
+    let mut agent = json!({"kind": "omp-managed"});
+    if let Some(enabled) = terminal_input {
+        agent["terminalInput"] = json!(enabled);
+    }
+    let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": [
+        {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
+         "frame": {"x": 0, "y": 0, "w": 120, "h": 80}, "props": {"title": "Audit log"}},
+        {"id": "obj_owner", "type": "terminal", "rev": 1, "z": 1,
+         "frame": {"x": 0, "y": 100, "w": 120, "h": 80},
+         "props": {"agent": agent, "lifecycle": {"state": "idle"}}},
+    ]});
+    let scene = super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+    let mut composer = Composer::at(CLOCK);
+    composer.open();
+    composer.sync_scene(&scene, Some("obj_owner"), None);
+    composer
+}
+
 #[test]
-fn managed_omp_only_drains_opted_in_prose_and_never_turns_commands_into_prose() {
-    for (terminal_input, text, inline) in [
-        (None, "review", true),
-        (Some(false), "review", true),
-        (Some(true), "review", false),
-        (Some(false), "/model", false),
-        (Some(false), "!ls", false),
-        (Some(false), "$ ls", false),
-    ] {
-        let mut agent = json!({"kind": "omp-managed"});
-        if let Some(enabled) = terminal_input {
-            agent["terminalInput"] = json!(enabled);
-        }
-        let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": [
-            {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
-             "frame": {"x": 0, "y": 0, "w": 120, "h": 80}, "props": {"title": "Audit log"}},
-            {"id": "obj_owner", "type": "terminal", "rev": 1, "z": 1,
-             "frame": {"x": 0, "y": 100, "w": 120, "h": 80},
-             "props": {"agent": agent, "lifecycle": {"state": "idle"}}},
-        ]});
-        let scene = super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
-        let mut composer = Composer::at(CLOCK);
-        composer.open();
-        composer.sync_scene(&scene, Some("obj_owner"), None);
-        composer.commit_text(None, &format!("{text} @au"));
+fn managed_omp_only_drains_opted_in_prose() {
+    for terminal_input in [None, Some(false), Some(true)] {
+        let mut composer = managed_composer(terminal_input);
+        composer.commit_text(None, "review @au");
         composer.press(&key("enter"));
         let (_, calls) = send_ready(&mut composer);
         let [call] = &calls[..] else { panic!("one prompt for the owner") };
-        assert_eq!(call.params["text"], format!("{text} [1]"));
-        if inline {
+        assert_eq!(call.params["text"], "review [1]");
+        if terminal_input == Some(true) {
+            assert!(call.written.is_empty());
+            assert_eq!(call.params["staged"][0]["target"]["object"], "obj_note");
+        } else {
             assert!(call.params.get("staged").is_none());
             assert_eq!(call.written[0].mention.tile(), "obj_note");
-        } else {
-            assert!(call.written.is_empty(), "do not prepend a mention block to {text}");
-            assert_eq!(call.params["staged"][0]["target"]["object"], "obj_note");
         }
     }
+}
+
+#[test]
+fn managed_commands_keep_the_draft_until_mentions_are_removed_then_send_raw_text() {
+    for terminal_input in [Some(false), Some(true)] {
+        for command in ["/Home", "/Home Wi-Fi", "!ls", "$ ls"] {
+            let mut composer = managed_composer(terminal_input);
+            composer.commit_text(None, &format!("{command} @au"));
+            composer.press(&key("enter"));
+            let draft = composer.text().to_owned();
+            assert!(matches!(composer.press(&key("cmd-enter")), Pressed::Handled));
+            assert!(composer.notice().unwrap().contains("Remove the mentions to send"));
+            assert_eq!(composer.text(), draft);
+            assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
+
+            composer.remove_mention(0);
+            let (_, calls) = send_ready(&mut composer);
+            let [call] = &calls[..] else { panic!("one prompt for the owner") };
+            assert_eq!(call.params["text"], command);
+            assert!(call.params.get("staged").is_none() && call.written.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_target_that_becomes_managed_before_dispatch_keeps_a_command_and_its_mentions() {
+    let mut composer = managed_composer(Some(true));
+    let target = composer.items.iter_mut().find(|item| item.id == "obj_owner").unwrap();
+    target.managed_omp = false;
+    composer.commit_text(None, "/model @au");
+    composer.press(&key("enter"));
+    let draft = composer.text().to_owned();
+    let (ticket, calls) = send(&mut composer);
+    assert_eq!(calls[0].kind, CallKind::Epoch);
+
+    composer.items.iter_mut().find(|item| item.id == "obj_owner").unwrap().managed_omp = true;
+    let calls = composer.land(ticket, CallKind::Epoch, Ok(json!({"promptEpoch": "epoch-1"})));
+    assert!(calls.is_empty());
+    assert_eq!(composer.text(), draft);
+    assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
+    assert!(composer.retry().is_err());
+    assert_eq!(composer.text(), draft);
 }
 
 #[test]
