@@ -651,15 +651,16 @@ async function applyMoves(client: CanvasClient, board: string, moves: MessageMov
     return true;
   } catch (error) {
     if (error instanceof CanvasError && error.code === "conflict") return false;
-    if (ops.length <= 1) throw error;
-    // Large batches of long notes can exceed easld's single-reply line limit; apply one op at a time.
+    if (!(error instanceof CanvasError && error.code === "too_large") || ops.length <= 1) throw error;
+    // Large batches of long notes can exceed easld's single-reply line limit (atomic rollback);
+    // replay one op per batch so board scoping and layout.translate stay intact.
     for (const op of ops) {
+      const singleOp: BatchOp =
+        op.method === "object.update"
+          ? { method: "object.update", params: { overlap: "allow", ...op.params } }
+          : op;
       try {
-        if (op.method === "layout.translate") {
-          await client.api.layout.translate({ board, ...op.params });
-        } else if (op.method === "object.update") {
-          await client.api.object.update({ board, overlap: "allow", ...op.params });
-        }
+        await client.api.object.batch({ board, ops: [singleOp] });
       } catch (stepError) {
         if (stepError instanceof CanvasError && stepError.code === "conflict") return false;
         throw stepError;
@@ -755,7 +756,11 @@ export async function messages(args: string[]): Promise<unknown> {
           break;
         }
         const latestGroup = latest.objects.find((o) => o.id === group.id);
-        if (!latestGroup || !hasAnyOverlapWithGroup(latest.objects, latestGroup)) {
+        if (!latestGroup) {
+          settleWarning = "Post was created, but the Messages group was removed before layout verification completed.";
+          break;
+        }
+        if (!hasAnyOverlapWithGroup(latest.objects, latestGroup)) {
           layoutSettled = true;
           break;
         }
@@ -764,7 +769,7 @@ export async function messages(args: string[]): Promise<unknown> {
         if (!settle || settle.moves.length === 0) break;
         await applyMoves(client, board, settle.moves);
       }
-      if (!layoutSettled) {
+      if (!layoutSettled && !settleWarning) {
         settleWarning = "Post was created, but Messages layout could not be settled clear of overlaps after retries.";
       }
     } catch (error) {
