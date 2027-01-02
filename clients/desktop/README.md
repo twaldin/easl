@@ -338,7 +338,7 @@ If a board is unreadable or needs a newer format, `easld` refuses to open it. Th
 
 **Easl ▸ Settings…** (Primary+,) sets the theme, fonts, text size, terminal, and prompt bar. Tab moves between its pages, Up and Down between settings, Left and Right between choices. Changes apply at once.
 
-Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/Application Support/EaslDesktop` on macOS, `%APPDATA%\EaslDesktop` on Windows. **settings.json** in the Settings window opens it. On Linux the app follows the file while it runs; elsewhere it reads the file at launch. A file with an error changes nothing, and the footer names the error. Every key is optional:
+Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/Application Support/EaslDesktop` on macOS, `%APPDATA%\EaslDesktop` on Windows. **settings.json** in the Settings window opens it. Changes to this file or a named theme take effect while the app is open. A file with an error changes nothing, and the footer names the error. Every key is optional:
 
 ```json
 {
@@ -356,6 +356,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
     "colors": ["#1b1b1b", "#cd3131"]
   },
   "promptBar": "auto",
+  "promptAppearance": { "maxWidth": 640, "corners": 6 },
   "tileBar": false,
   "footer": "slim",
   "updates": true
@@ -364,17 +365,19 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
 
 `theme` is `graphite`, `black`, `paper`, `hardcore`, `ink`, `ember`, `custom`, or the name of a theme file, as under [Themes](#themes). `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`; without it, the theme has its own. `colors` replaces single colors of any theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the Prompt while it has text or the keys, or `always`. `tileBar`, `false` unless set, shows the tile bar. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
 
+Set `promptAppearance.maxWidth` to cap the Prompt's width (320–1200, default 760) and `promptAppearance.corners` to set its radius (0–32). Omit `corners` to follow the theme. These settings do not change tile appearance or the Prompt's draft.
+
 #### Desktop configuration guide
 
 A normal launch writes `agent-guide/AGENTS.md` and the matching board API types (`generated.ts`) in the Desktop config directory. Use the guide on the machine running Desktop, including when a board is hosted over SSH. An absolute `EASL_DESKTOP_CONFIG_DIR` overrides the default. These two generated files are app-owned; your settings and project files are not. Help, version, and read-only snapshot commands do not install the guide.
 
 ### Mods
 
-A JavaScript file in `mods/` next to `settings.json` can add a native panel. Panels float, dock to an edge, or sit above the prompt. Easl writes `mods/AGENTS.md` and `mods/easl.d.ts` with an example and this version's contract. It reads mods on launch, when you return to its window, and after file edits on Linux.
+A JavaScript file in `mods/` next to `settings.json` can add a native panel. Panels float, dock to an edge, or sit above the prompt. Easl writes `mods/AGENTS.md` and `mods/easl.d.ts` with an example and this version's contract. Save a draft to update it while Easl is open, without switching away from the window.
 
 Approve the declared permissions in **Settings… ▸ Mods**. Mod code returns panel data. It cannot read keystrokes or use files, the network, or programs directly. Buttons can call approved Easl commands, approved board methods, or run an exact command on the board's computer. Run works with local boards and Unix hosts over SSH, not custom relays or SSH subsystem connections.
 
-A broken edit keeps the last accepted panel, including after restart. **Revoke access** removes a mod's approvals. **Reset mods** turns all mods off without deleting their files. To use visible mod buttons from the board, press **F6**, use the arrows to move the ring, and press Enter or Space. Escape or F6 returns to the board; Tab still moves between tiles.
+A broken edit keeps the last accepted panel, including after restart. **Revoke access** removes a mod's approvals. **Reset desktop configuration** turns mods off without deleting their files. To bring back a mod after the reset, choose **Turn on**. To use visible mod buttons from the board, press **F6**, use the arrows to move the ring, and press Enter or Space. Escape or F6 returns to the board; Tab still moves between tiles.
 
 ### Navigate
 
@@ -809,7 +812,7 @@ A custom theme is under `custom` in `settings.json`:
 
 `contrast` goes from 0 to 100 and `corners` from 0 to 16. `colors` replaces single colors of this theme. To keep a theme under a name, put what `custom` holds in `themes/NAME.json` beside `settings.json`; it then shows with the others. In a custom or named theme, terminals have the theme's background and text color. Their 16 colors stay those of your Ghostty config, unless the theme sets them.
 
-If an edit is invalid, Desktop uses the last good settings, active theme or shortcuts, including after restart if a backup was saved. **Settings… ▸ Theme ▸ Reset appearance & shortcuts** restores the default appearance and keys without resetting terminal preferences or connections. Replaced files are kept in `.easl-recovery` beside the config files.
+If an edit is invalid, Desktop uses the last good settings, active theme or shortcuts, including after restart if a backup was saved. In **Settings…**, choose **Reset desktop configuration** on either **Theme** or **Mods**. This restores the default appearance and shortcuts and turns mods off without resetting terminal preferences or connections. Desktop keeps replaced config files in `.easl-recovery` and leaves named theme and mod files untouched.
 
 ## Build and package locally
 

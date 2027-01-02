@@ -374,7 +374,8 @@ impl Viewer {
         let board = self.mod_chrome.layout?.board;
         let h = self.mod_prompt_height(board)?;
         let ui = Ui::new(self, cx);
-        let width = pixels(board.w - 24.).min(ui.chrome.px(760.)) - px(2.);
+        let max = ui.chrome.px(f32::from(crate::settings::get().prompt_appearance.max_width));
+        let width = pixels(board.w - 24.).min(max) - px(2.);
         let row = div().flex_none().h(h).border_b_1().border_color(rgb(HAIRLINE)).occlude()
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(ui.rail(&self.mod_chrome.mods, Place::Prompt, 5, width));

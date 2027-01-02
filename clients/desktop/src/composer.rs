@@ -2190,9 +2190,12 @@ impl Composer {
         cx: &Context<super::Viewer>,
     ) -> Div {
         let chrome = viewer.chrome_text();
-        let mut panel = floating(div())
+        let appearance = crate::settings::get().prompt_appearance;
+        let surface = floating(div());
+        let surface = if let Some(corners) = appearance.corners { surface.rounded(chrome.px(f32::from(corners))) } else { surface };
+        let mut panel = surface
             .w_full()
-            .max_w(chrome.px(760.))
+            .max_w(chrome.px(f32::from(appearance.max_width)))
             .when(self.focused, |panel| {
                 panel.border_color(rgb(FOCUS_RING)).max_h((canvas_height - px(24.)).max(px(0.)))
             })
@@ -2283,7 +2286,12 @@ impl Composer {
             .text_size(chrome.px(12.))
             .font_weight(FontWeight::MEDIUM)
             .child(div().flex_none().text_color(rgb(MUTED)).child(lead))
-            .children(targets.iter().filter_map(|id| pill(id, false)))
+            .children((!targets.is_empty()).then(|| {
+                div().id("composer-targets").flex().min_w_0().items_center().gap(px(6.))
+                    .overflow_x_scroll().restrict_scroll_to_axis()
+                    .children(targets.iter().filter_map(|id| pill(id, false).map(|pill| pill.flex_none())))
+                    .children(typing.and_then(|id| pill(id, true)).map(|pill| pill.flex_none()))
+            }))
             .children((count > 0 && (count > 1 || targets.is_empty())).then(|| {
                 div()
                     .id("composer-add-target")
@@ -2297,7 +2305,6 @@ impl Composer {
                         move |viewer, event, window, cx| viewer.list_prompt_targets(None, choose, event, window, cx)
                     }))
             }))
-            .children(typing.and_then(|id| pill(id, true)))
             .child(div().flex_1())
             .children((mentions > 0).then(|| {
                 div()

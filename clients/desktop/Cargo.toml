@@ -12,7 +12,7 @@ publish = false
 default = ["viewer"]
 session = ["dep:portable-pty", "dep:vt100"]
 mods = ["dep:wasmi"]
-viewer = ["session", "mods", "dep:base64", "dep:gpui", "dep:gpui_platform", "dep:gpui_wgpu", "dep:futures-channel", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:semver", "dep:wayland-backend", "dep:wayland-client", "dep:wayland-protocols", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:windows", "dep:windows-registry"]
+viewer = ["session", "mods", "dep:base64", "dep:gpui", "dep:gpui_platform", "dep:gpui_wgpu", "dep:futures-channel", "dep:image", "dep:notify", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:semver", "dep:wayland-backend", "dep:wayland-client", "dep:wayland-protocols", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:windows", "dep:windows-registry"]
 
 [[bin]]
 name = "easl-desktop"
@@ -37,6 +37,7 @@ gpui = { git = "https://github.com/twaldin/zed", rev = "4d9e4ed656e6fc48f3373c4c
 gpui_platform = { git = "https://github.com/twaldin/zed", rev = "4d9e4ed656e6fc48f3373c4c71b5aa004c9e6b18", default-features = false, optional = true }
 base64 = { version = "0.23.1", optional = true }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"], optional = true }
+notify = { version = "8.2", optional = true }
 oxideav-h264 = { version = "=0.2.1", optional = true }
 sha2 = { version = "0.10", optional = true }
 # Where a character as a reader sees it, an extended grapheme cluster, starts and ends, which the

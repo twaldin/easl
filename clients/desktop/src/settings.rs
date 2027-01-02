@@ -12,7 +12,7 @@ use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, PoisonError, RwLock},
@@ -23,7 +23,7 @@ const BYTES: u64 = 1 << 20;
 const RECOVERY: &str = ".easl-recovery";
 const LAST_GOOD: &str = "settings.json";
 const SNAPSHOT_BYTES: u64 = BYTES + (1 << 17);
-const APPEARANCE: &[&str] = &["theme", "custom", "accent", "colors", "uiFont", "monoFont", "workPanel", "promptBar", "footer", "tileBar"];
+const APPEARANCE: &[&str] = &["theme", "custom", "accent", "colors", "uiFont", "monoFont", "workPanel", "promptBar", "promptAppearance", "footer", "tileBar"];
 
 #[cfg(target_os = "macos")]
 pub(crate) const MONO: &str = "Menlo";
@@ -52,6 +52,7 @@ pub(crate) struct Settings {
     pub(crate) mono_font: Option<SharedString>,
     pub(crate) terminal: Terminal,
     pub(crate) prompt_bar: PromptBar,
+    pub(crate) prompt_appearance: PromptAppearance,
     /// One tick per tile above the prompt bar, which steps through the board like slides.
     pub(crate) tile_bar: bool,
     pub(crate) work_panel: WorkPanel,
@@ -356,6 +357,17 @@ pub(crate) enum PromptBar {
     Always,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct PromptAppearance {
+    pub(crate) max_width: u16,
+    pub(crate) corners: Option<u8>,
+}
+
+impl Default for PromptAppearance {
+    fn default() -> Self { Self { max_width: 760, corners: None } }
+}
+
 /// The work panel as its user arranged it. The app writes these itself.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -456,6 +468,12 @@ fn parse(bytes: &[u8], themes: Arc<Vec<Named>>, ghostty: impl FnOnce() -> Arc<[G
     settings.themes = themes;
     if let Some(custom) = &settings.custom {
         custom.checked().map_err(|error| format!("custom.{error}"))?;
+    }
+    if !(320..=1200).contains(&settings.prompt_appearance.max_width) {
+        return Err("promptAppearance.maxWidth is not from 320 to 1200".into());
+    }
+    if settings.prompt_appearance.corners.is_some_and(|corners| corners > 32) {
+        return Err("promptAppearance.corners is not from 0 to 32".into());
     }
     settings.dress()?;
     let terminal = &settings.terminal;
@@ -636,12 +654,9 @@ pub(crate) fn load(dir: &Path, places: &Places) -> Result<Settings, String> {
         let ghostty = || Arc::new(ghostty::read(places));
         let draft = read_config(&file, BYTES).map_err(|error| error.to_string());
         let error = match draft {
-            Ok(None) => {
-                if guard.is_some() {
-                    let _ = recovery_result(&last_good, forget(&last_good));
-                }
-                return parse(b"{}", themes, ghostty);
-            }
+            // Editors can move the old file away before writing a replacement. Do not lose
+            // recovery during that gap; a valid save or an explicit reset replaces the backup.
+            Ok(None) => return parse(b"{}", themes, ghostty),
             Ok(Some(bytes)) => match parse(&bytes, themes.clone(), ghostty) {
                 Ok(settings) => {
                     if guard.is_some() {
@@ -818,61 +833,98 @@ pub(crate) fn ensure_file(dir: &Path) -> io::Result<PathBuf> {
     Ok(file)
 }
 
-/// Sends each time a file in `dir` or its folder of themes is replaced, written or removed, until the receiver goes. It
-/// sleeps in the kernel between changes.
-#[cfg(target_os = "linux")]
-pub(crate) fn watch(dir: PathBuf) -> smol::channel::Receiver<()> {
-    use std::os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::ffi::OsStrExt};
-    let (changed, changes) = smol::channel::bounded(1);
-    let _ = std::thread::Builder::new().name("easl-settings".into()).spawn(move || {
-        let _ = fs::create_dir_all(&dir);
-        let [Ok(name), Ok(themes)] = [dir.clone(), dir.join(themes::FOLDER)].map(|dir| std::ffi::CString::new(dir.as_os_str().as_bytes())) else {
-            return;
-        };
-        // SAFETY: a new descriptor that nothing else owns, or -1.
-        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-        if fd < 0 {
-            return;
-        }
-        // SAFETY: `fd` is open and owned by this thread alone.
-        let inotify = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mask = libc::IN_CREATE | libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM | libc::IN_DELETE;
-        // SAFETY: `name` is a C string that outlives the call.
-        if unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), name.as_ptr(), mask) } < 0 {
-            return;
-        }
-        let mut events = [0_u8; 4096];
-        loop {
-            // The folder of themes may be made while the app runs. A folder that is watched stays so.
-            // SAFETY: `themes` is a C string that outlives the call.
-            unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), themes.as_ptr(), mask) };
-            // SAFETY: the buffer is writable for its whole length.
-            let n = unsafe { libc::read(inotify.as_raw_fd(), events.as_mut_ptr().cast(), events.len()) };
-            if n <= 0 || changed.is_closed() {
-                return;
-            }
-            if config_events(&events[..n as usize]) {
-                let _ = changed.try_send(());
-            }
-        }
-    });
-    changes
+#[derive(Clone, Copy)]
+pub(crate) enum WatchFiles { Settings, Mods }
+
+#[derive(Default)]
+struct WatchTargets {
+    themes: Option<PathBuf>,
+    files: BTreeSet<PathBuf>,
 }
 
-#[cfg(target_os = "linux")]
-fn config_events(mut events: &[u8]) -> bool {
-    while let Some((header, rest)) = events.split_at_checked(size_of::<libc::inotify_event>()) {
-        let len = u32::from_ne_bytes(header[12..16].try_into().unwrap()) as usize;
-        let Some((name, next)) = rest.split_at_checked(len) else { break };
-        // Neither a lock nor a temporary file from an attempted write is a configuration edit.
-        let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
-        let temporary = name.starts_with(b".") && (name.ends_with(b".new") || name.ends_with(b".tmp"));
-        if !temporary && !name.ends_with(b".lock") {
-            return true;
+pub(crate) struct ConfigWatch {
+    native: notify::RecommendedWatcher,
+    root: PathBuf,
+    targets: Arc<RwLock<WatchTargets>>,
+    extra: BTreeSet<PathBuf>,
+}
+
+/// Watch a linked file's directory, not its inode: atomic saves replace the inode.
+fn linked_file(path: &Path) -> Option<PathBuf> {
+    let target = path.parent()?.join(fs::read_link(path).ok()?);
+    target.canonicalize().ok().or_else(|| Some(target.parent()?.canonicalize().ok()?.join(target.file_name()?)))
+}
+
+impl ConfigWatch {
+    /// Re-resolve links after a change, without walking unrelated configuration directories.
+    /// Runs off the UI thread, before reading the new configuration.
+    pub(crate) fn refresh(&mut self) {
+        use notify::{RecursiveMode, Watcher};
+        let themes = self.root.join(themes::FOLDER).canonicalize().ok().filter(|path| path.is_dir());
+        let files: BTreeSet<_> = linked_file(&self.root.join(FILE)).into_iter().chain(
+            themes.iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    (path.extension()? == "json").then(|| linked_file(&path)).flatten()
+                }),
+        ).collect();
+        let desired: BTreeSet<_> = themes.iter().map(PathBuf::as_path).chain(files.iter().filter_map(|file| file.parent()))
+            .filter(|&dir| dir != self.root.as_path()).map(Path::to_path_buf).collect();
+        *self.targets.write().unwrap_or_else(PoisonError::into_inner) = WatchTargets { themes, files };
+        self.extra.retain(|former| {
+            if desired.contains(former) { return true; }
+            let _ = self.native.unwatch(former);
+            false
+        });
+        for dir in desired {
+            if !self.extra.contains(&dir) && self.native.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                self.extra.insert(dir);
+            }
         }
-        events = next;
     }
-    false
+}
+
+/// Keep the watcher with its receiver for as long as the window needs changes. No polling.
+pub(crate) async fn watch(dir: PathBuf, files: WatchFiles) -> Option<(ConfigWatch, smol::channel::Receiver<()>)> {
+    use notify::{Config, Event, RecursiveMode, Watcher};
+    smol::unblock(move || {
+        fs::create_dir_all(&dir).ok()?;
+        let root = dir.canonicalize().ok()?;
+        let (changed, changes) = smol::channel::bounded(1);
+        let targets = Arc::new(RwLock::new(WatchTargets::default()));
+        let (event_root, event_targets) = (root.clone(), targets.clone());
+        let mut native = notify::RecommendedWatcher::new(move |event: notify::Result<Event>| {
+            if event.is_ok_and(|event| config_changed(&event_root, files, &event_targets.read().unwrap_or_else(PoisonError::into_inner), &event)) {
+                let _ = changed.try_send(());
+            }
+        }, Config::default().with_follow_symlinks(false)).ok()?;
+        native.watch(&root, RecursiveMode::NonRecursive).ok()?;
+        let mut watch = ConfigWatch { native, root, targets, extra: BTreeSet::new() };
+        if matches!(files, WatchFiles::Settings) { watch.refresh(); }
+        Some((watch, changes))
+    }).await
+}
+
+fn config_changed(root: &Path, files: WatchFiles, targets: &WatchTargets, event: &notify::Event) -> bool {
+    use notify::{EventKind, event::{AccessKind, AccessMode, ModifyKind}};
+    if event.need_rescan() { return true; }
+    match event.kind {
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+        EventKind::Access(_) => return false,
+        EventKind::Modify(ModifyKind::Data(_)) if cfg!(target_os = "linux") => return false,
+        _ => {}
+    }
+    let linked = event.paths.iter().any(|path| targets.files.contains(path)
+        || targets.themes.as_ref().is_some_and(|dir| path == dir
+            || path.parent() == Some(dir) && path.extension().is_some_and(|ext| ext == "json")));
+    linked || event.paths.iter().filter_map(|path| path.strip_prefix(root).ok()).any(|relative| match files {
+        WatchFiles::Settings => relative == Path::new(FILE)
+            || relative == Path::new(themes::FOLDER)
+            || relative.parent() == Some(Path::new(themes::FOLDER)) && relative.extension().is_some_and(|ext| ext == "json"),
+        WatchFiles::Mods => relative == Path::new(".kept.json")
+            || relative.parent() == Some(Path::new("")) && relative.extension().is_some_and(|ext| ext == "js")
+                && !relative.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')),
+    })
 }
 
 #[cfg(test)]
@@ -880,25 +932,107 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn a_failed_write_does_not_trigger_a_reload_but_its_replacement_does() {
-        fn event(name: &str) -> Vec<u8> {
-            let mut event = vec![0; size_of::<libc::inotify_event>()];
-            event[12..16].copy_from_slice(&((name.len() + 1) as u32).to_ne_bytes());
-            event.extend(name.as_bytes());
-            event.push(0);
-            event
+    fn editors_reload_only_the_configuration_they_actually_changed() {
+        use notify::{Event, EventKind, event::{ModifyKind, RenameMode}};
+        let root = Path::new("config");
+        let replace = |from: &str, to: &str| Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(root.join(from)).add_path(root.join(to));
+        let targets = WatchTargets::default();
+        for path in [".settings.json.14.tmp", "settings.lock", "prompts/draft.json", "mods/palette.js", "update.json"] {
+            assert!(!config_changed(root, WatchFiles::Settings, &targets, &replace("draft.tmp", path)));
         }
-        let mut batch = event(".lock");
-        batch.extend(event(".kept.json.14.new"));
-        batch.extend(event(".settings.json.14.tmp"));
-        assert!(!config_events(&batch));
-        for name in [".kept.json", "settings.json", "palette.js"] {
-            let mut with_replacement = batch.clone();
-            with_replacement.extend(event(name));
-            assert!(config_events(&with_replacement), "{name} must still reload");
+        for path in ["settings.json", "themes", "themes/forest.json"] {
+            assert!(config_changed(root, WatchFiles::Settings, &targets, &replace("draft.tmp", path)));
         }
+        for path in ["palette.js", ".kept.json"] {
+            assert!(config_changed(root, WatchFiles::Mods, &targets, &replace("draft.tmp", path)));
+        }
+        for path in [".lock", ".kept.json.14.new", "notes.txt", ".swap.js"] {
+            assert!(!config_changed(root, WatchFiles::Mods, &targets, &replace("draft.tmp", path)));
+        }
+    }
+
+    async fn observed(changes: &smol::channel::Receiver<()>) -> bool {
+        smol::future::race(
+            async { changes.recv().await.is_ok() },
+            async { smol::Timer::after(std::time::Duration::from_secs(3)).await; false },
+        ).await
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_to_a_linked_theme_folder_are_noticed() {
+        let config = tempfile::tempdir().unwrap();
+        let themes = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(themes.path(), config.path().join(themes::FOLDER)).unwrap();
+        let theme = themes.path().join("forest.json");
+        fs::write(&theme, br##"{"background":"#ffffff","accent":"#000000"}"##).unwrap();
+        smol::block_on(async {
+            let (_watcher, changes) = watch(config.path().to_owned(), WatchFiles::Settings).await.unwrap();
+            fs::write(theme, br##"{"background":"#000000","accent":"#ffffff"}"##).unwrap();
+            assert!(observed(&changes).await, "linked theme edit was not observed");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeting_a_theme_directory_and_linked_file_keeps_edits_live() {
+        let config = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let first = config.path().join("first");
+        let second = config.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let link = config.path().join(themes::FOLDER);
+        let settings_file = external.path().join("prefs");
+        let theme_dir = external.path().join("theme-sources");
+        fs::create_dir(&theme_dir).unwrap();
+        let theme_file = theme_dir.join("theme");
+        for path in [&settings_file, &theme_file] { fs::write(path, b"{}").unwrap(); }
+        std::os::unix::fs::symlink(first, &link).unwrap();
+        std::os::unix::fs::symlink(&settings_file, config.path().join(FILE)).unwrap();
+        std::os::unix::fs::symlink(&theme_file, second.join("forest.json")).unwrap();
+        smol::block_on(async {
+            let (mut watcher, changes) = watch(config.path().to_owned(), WatchFiles::Settings).await.unwrap();
+            fs::write(&settings_file, br#"{"theme":"paper"}"#).unwrap();
+            assert!(observed(&changes).await, "linked settings edit was not observed");
+            let draft = config.path().join("new-link");
+            std::os::unix::fs::symlink(second, &draft).unwrap();
+            fs::rename(draft, &link).unwrap();
+            assert!(observed(&changes).await, "retargeting the theme directory was not observed");
+            watcher.refresh();
+            while changes.try_recv().is_ok() {}
+            fs::write(theme_file, br##"{"background":"#923132"}"##).unwrap();
+            assert!(observed(&changes).await, "linked theme file edit in the new directory was not observed");
+        });
+    }
+
+    #[test]
+    fn a_gap_before_an_invalid_save_does_not_erase_the_last_good() {
+        let config = tempfile::tempdir().unwrap();
+        let places = Places::at(config.path());
+        let path = config.path().join(FILE);
+        fs::write(&path, br#"{"theme":"paper"}"#).unwrap();
+        assert_eq!(load(config.path(), &places).unwrap().theme(), "paper");
+        fs::rename(&path, path.with_extension("bak")).unwrap();
+        assert_eq!(load(config.path(), &places).unwrap().theme(), "graphite");
+        fs::write(&path, b"{broken").unwrap();
+        let accepted = load(config.path(), &places).unwrap();
+        assert_eq!(accepted.theme(), "paper");
+        assert!(accepted.recovery.unwrap().contains("Using last good"));
+    }
+
+    #[test]
+    fn atomic_replacement_reaches_the_running_settings_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        smol::block_on(async {
+            let (_watcher, changes) = watch(dir.path().to_owned(), WatchFiles::Settings).await.unwrap();
+            let temporary = dir.path().join(".settings.json.save");
+            fs::write(&temporary, br#"{"theme":"paper"}"#).unwrap();
+            fs::rename(temporary, dir.path().join(FILE)).unwrap();
+            assert!(observed(&changes).await, "replacement was not observed");
+        });
     }
 
     #[test]
@@ -1031,12 +1165,13 @@ mod tests {
         let dir = dir.path();
         let file = dir.join(FILE);
         let places = Places::at(dir);
-        let draft = br#"{"theme":"broken","tileBar":true,"terminal":{"fontSize":17},"serveAgents":false,"later":{"key":1}}"#;
+        let draft = br#"{"theme":"broken","tileBar":true,"promptAppearance":{"maxWidth":640,"corners":0},"terminal":{"fontSize":17},"serveAgents":false,"later":{"key":1}}"#;
         fs::write(&file, draft).unwrap();
         assert!(load(dir, &places).unwrap().recovery.is_some());
         let reset = reset_appearance(dir, &places).unwrap();
         assert_eq!(reset.theme(), "graphite");
         assert!(!reset.tile_bar);
+        assert_eq!(reset.prompt_appearance, PromptAppearance::default());
         assert_eq!(reset.terminal.font_size, 17.);
         assert_eq!(reset.serve_agents, Some(false));
         assert_eq!(reset.file["later"], json!({"key":1}));
@@ -1053,6 +1188,26 @@ mod tests {
             .flatten().filter_map(|entry| fs::read(entry.path().join(FILE)).ok()).collect();
         drafts.sort();
         assert_eq!(drafts, [draft.to_vec(), broken.to_vec()]);
+    }
+
+    #[test]
+    fn prompt_appearance_rejects_a_bad_size_without_losing_the_saved_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let places = Places::at(path);
+        let file = path.join(FILE);
+        for (width, corners) in [(320, 0), (1200, 32)] {
+            fs::write(&file, json!({"promptAppearance":{"maxWidth":width,"corners":corners}}).to_string()).unwrap();
+            let read = load(path, &places).unwrap();
+            assert_eq!(read.prompt_appearance, PromptAppearance { max_width: width, corners: Some(corners) });
+            assert!(read.recovery.is_none());
+        }
+        for (width, corners, field) in [(319, 3, "maxWidth"), (1201, 3, "maxWidth"), (600, 33, "corners")] {
+            fs::write(&file, json!({"promptAppearance":{"maxWidth":width,"corners":corners}}).to_string()).unwrap();
+            let read = load(path, &places).unwrap();
+            assert!(read.recovery.is_some_and(|error| error.contains(field)));
+            assert_eq!(read.prompt_appearance, PromptAppearance { max_width: 1200, corners: Some(32) });
+        }
     }
 
     #[test]
@@ -1172,16 +1327,15 @@ mod tests {
         assert_eq!((&*off.terminal_colors, off.typed(&enter, true)), (&TerminalColors::default(), None));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn a_change_to_the_file_is_noticed() {
+    fn a_direct_write_is_noticed() {
         let dir = tempfile::tempdir().unwrap();
-        let changes = watch(dir.path().join("easl"));
-        let seen = (0..50).any(|_| {
-            write(&dir.path().join("easl"), vec![(&["theme"], Some(json!("black")))]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            changes.try_recv().is_ok()
+        let file = dir.path().join(FILE);
+        fs::write(&file, b"{}").unwrap();
+        smol::block_on(async {
+            let (_watcher, changes) = watch(dir.path().to_owned(), WatchFiles::Settings).await.unwrap();
+            fs::write(file, br#"{"theme":"black"}"#).unwrap();
+            assert!(observed(&changes).await, "in-place save was not observed");
         });
-        assert!(seen);
     }
 }
