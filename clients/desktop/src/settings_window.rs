@@ -64,7 +64,7 @@ impl Tab {
             Self::Theme => &[Row::Theme, Row::Accent],
             Self::Text => &[Row::UiFont, Row::CodeFont, Row::TextSize],
             Self::Terminal => &[Row::TerminalFont, Row::TerminalSize, Row::Cursor, Row::CopyOnSelect, Row::ClipboardWrite],
-            Self::Board => &[Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::PanelSide, Row::PromptBar, Row::TileBar, Row::TileKeys, Row::Footer, Row::Updates],
+            Self::Board => &[Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::PanelSide, Row::PromptBar, Row::TileBar, Row::TileKeys, Row::Footer, Row::Updates, #[cfg(unix)] Row::KeepServing],
             Self::Shortcuts | Self::Mods => &[],
         }
     }
@@ -110,6 +110,8 @@ enum Row {
     Diagonal,
     Lasso,
     Updates,
+    #[cfg_attr(windows, allow(dead_code))]
+    KeepServing,
 }
 
 impl Row {
@@ -140,6 +142,7 @@ impl Row {
             Self::Diagonal => "Diagonal scrolling",
             Self::Lasso => "Lasso selection",
             Self::Updates => "Update automatically",
+            Self::KeepServing => "Serve after quit",
         }
     }
 
@@ -158,7 +161,7 @@ impl Row {
     }
 
     const fn toggle(self) -> bool {
-        matches!(self, Self::CopyOnSelect | Self::ClipboardWrite | Self::ExpandedZoom | Self::Diagonal | Self::Lasso | Self::Updates | Self::TileBar)
+        matches!(self, Self::CopyOnSelect | Self::ClipboardWrite | Self::ExpandedZoom | Self::Diagonal | Self::Lasso | Self::Updates | Self::TileBar | Self::KeepServing)
     }
 }
 
@@ -796,6 +799,7 @@ impl Viewer {
                     Row::Diagonal => self.diagonal_scrolling(),
                     Row::Lasso => self.lasso_selection(),
                     Row::Updates => now.updates != Some(false),
+                    Row::KeepServing => now.keep_serving,
                     Row::TileBar => now.tile_bar,
                     _ => false,
                 };
@@ -911,6 +915,7 @@ impl Viewer {
             Row::Diagonal => self.toggle_diagonal_scrolling(cx),
             Row::Lasso => self.toggle_lasso_selection(cx),
             Row::Updates => self.set(&["updates"], Some(json!(at == 1)), cx),
+            Row::KeepServing => self.set(&["keepServing"], Some(json!(at == 1)), cx),
             Row::UiFont | Row::CodeFont | Row::TerminalFont | Row::Color(_) | Row::Axis(..) | Row::Contrast | Row::Corners => {}
         }
         cx.notify();
@@ -1084,10 +1089,11 @@ impl Viewer {
                 if viewer.setting_write_revision != revision {
                     return;
                 }
-                if let Some(settings) = accepted
-                    && !viewer.settings_window.as_ref().is_some_and(SettingsWindow::dragged)
-                {
-                    viewer.show_settings(settings, cx);
+                if let Some(settings) = accepted {
+                    viewer.see_kept(&settings, cx);
+                    if !viewer.settings_window.as_ref().is_some_and(SettingsWindow::dragged) {
+                        viewer.show_settings(settings, cx);
+                    }
                 }
                 if let Some(error) = error
                     && let Some(window) = &mut viewer.settings_window

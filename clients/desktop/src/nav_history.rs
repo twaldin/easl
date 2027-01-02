@@ -136,6 +136,8 @@ pub(super) struct History {
     pub(super) board: Option<BoardKey>,
     /// The line that the next jump goes to in its target.
     pub(super) code: Option<CodeJump>,
+    /// Whether the last jump can be extended by a continuous scroll or held-key run.
+    extensible: bool,
 }
 
 impl History {
@@ -163,21 +165,27 @@ impl History {
                 attention: None,
                 code,
             });
+            self.extensible = true;
         }
         *camera = after;
         selection.select(target);
     }
 
     /// Takes the last jump on to `target`, so that one Back undoes both: only while it is the last
-    /// one and it went to `from`.
+    /// one, went to `from`, and neither the view nor the selection moved since.
     pub(super) fn extend(
         &mut self, camera: &mut Camera, selection: &mut Selection, after: Camera, target: &str, from: &str,
     ) -> bool {
-        if self.cursor != self.jumps.len() {
+        if !self.extensible || self.cursor != self.jumps.len() {
             return false;
         }
-        let Some(jump) = self.jumps.back_mut().filter(|jump| matches!(&jump.target, LandingSelection::Target(id) if id == from))
-        else { return false };
+        let Some(jump) = self.jumps.back_mut().filter(|jump| {
+            camera.offset == jump.after.offset
+                && camera.zoom() == jump.after.zoom()
+                && matches!(&jump.target, LandingSelection::Target(id) if id == from && selection.single() == Some(id))
+        }) else {
+            return false;
+        };
         jump.after = after;
         jump.target = LandingSelection::Target(target.to_owned());
         self.code = None;
@@ -204,6 +212,7 @@ impl History {
     }
 
     fn push(&mut self, jump: Jump) {
+        self.extensible = false;
         self.jumps.truncate(self.cursor);
         if self.jumps.len() == LIMIT {
             self.jumps.pop_front();
@@ -295,6 +304,7 @@ impl History {
         scene: &Scene,
         anchor: [f64; 2],
     ) {
+        self.extensible = false;
         let jump = &self.jumps[dest.index];
         let mut next = match dest.step {
             Step::Back => {

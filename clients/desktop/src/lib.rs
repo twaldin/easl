@@ -19,7 +19,7 @@ pub use model::{
 #[cfg(feature = "viewer")]
 pub use model::{AgentReport, Comparison, FenceLine, MERMAID, NoteBlock, NoteKind, NoteLines, NotePlace, PageIntent, Problem, Reroute, Shown, WebPage, folder_name, note_lines, quoted_file, reroute};
 #[cfg(unix)]
-pub use transport::{authenticate_peer, probe_local_socket};
+pub use transport::{authenticate_peer, open_local_socket, probe_local_socket};
 #[cfg(feature = "viewer")]
 pub use transport::{AttentionLifecycle, BrowserCommand, Drawer, PageLook, browser_call, browser_look, browser_surface, client_link, follow_board_attention, host_ports};
 #[cfg(feature = "viewer")]

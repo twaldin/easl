@@ -63,6 +63,9 @@ pub(crate) struct Settings {
     pub(crate) updates: Option<bool>,
     /// Answers what agents ask of the app that shows their board, unless `false`.
     pub(crate) serve_agents: Option<bool>,
+    /// Leaves the easld that the app started serving boards here after the app has quit. Not on
+    /// Windows.
+    pub(crate) keep_serving: bool,
     /// The folders whose boards keep no pictures of pages on this machine.
     pub(crate) no_pictures: Vec<PathBuf>,
     /// The file these came from, with the keys that this version does not know.

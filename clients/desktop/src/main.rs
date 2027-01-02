@@ -145,6 +145,18 @@ impl Launch {
     }
 }
 
+impl Launch {
+    /// Whether this window sees to the local easld as `keepServing` says. One that keeps nothing,
+    /// or was told which socket to use, never stops or replaces a host that stayed.
+    fn tends_local(&self) -> bool {
+        #[cfg(unix)]
+        if matches!(self.source, Source::Live(Link::Socket(_))) {
+            return false;
+        }
+        !self.no_recent
+    }
+}
+
 #[cfg(unix)]
 fn socket(path: OsString) -> Result<Source, String> {
     Ok(Source::Live(Link::Socket(path.into())))
@@ -422,6 +434,15 @@ mod tests {
             parse(&["--reply", "board.ndjson"]).unwrap_err(),
             "--board is required with --reply"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_that_keeps_nothing_or_names_its_socket_leaves_the_local_host_to_others() {
+        let tends = |args: &[&str]| parse(args).unwrap().tends_local();
+        assert!(tends(&[]) && tends(&["--connect"]) && tends(&["--ssh", "deckbox"]));
+        assert!(!tends(&["--no-recent"]) && !tends(&["--connect", "--no-recent"]));
+        assert!(!tends(&["--socket", "/state/easl.sock"]));
     }
 
     #[test]

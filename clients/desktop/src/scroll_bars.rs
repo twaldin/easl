@@ -27,6 +27,12 @@ pub(super) struct Hand {
     holds: Option<f64>,
 }
 
+impl Hand {
+    pub(super) fn held(&self) -> bool {
+        self.holds.is_some()
+    }
+}
+
 impl Bar {
     /// Along the right of `area`, for a tile drawn at `zoom`.
     pub(super) fn right_of(area: Frame, zoom: f64, thumb: [f64; 2], rows: f64) -> Self {

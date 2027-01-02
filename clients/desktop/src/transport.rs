@@ -61,7 +61,7 @@ pub use language_server::{
 #[cfg(all(test, feature = "viewer"))]
 pub(crate) use language_server::answer as code_answer;
 #[cfg(unix)]
-pub use live::{authenticate_peer, probe_local_socket};
+pub use live::{authenticate_peer, open_socket as open_local_socket, probe_local_socket};
 pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt, write_edits};
 #[cfg(feature = "viewer")]
 pub use live::{AttentionLifecycle, follow_board_attention};
