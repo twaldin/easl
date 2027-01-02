@@ -91,16 +91,23 @@ impl Layout {
 }
 
 impl Viewer {
-    fn drawing_toolbar_layout(&self, viewport: Frame) -> Option<Layout> {
-        // A menu is over the board, not instead of it.
-        if self.hide_board_chrome
-            || self.menu.is_none() && self.dialogs().into_iter().any(|open| open)
-        {
+    /// The toolbar's layout on the board, ignoring whether a modal dialog temporarily hides it.
+    fn board_toolbar_layout_on(&self, scene: Option<&easl_desktop::Scene>, viewport: Frame) -> Option<Layout> {
+        if self.hide_board_chrome {
             return None;
         }
-        let writable = self.writable_scene().is_some()
-            || self.menu.is_some() && super::editable(&self.availability, &self.scene).is_some();
+        let writable = !self.draining_current_board()
+            && matches!(self.availability, super::Availability::Live)
+            && scene.or(self.scene.as_ref()).is_some_and(|scene| scene.opening.is_some());
         Some(Layout::new(viewport, self.chrome_text(), writable, writable && self.styles_apply()))
+    }
+
+    fn drawing_toolbar_layout(&self, viewport: Frame) -> Option<Layout> {
+        // A menu is over the board, not instead of it.
+        if self.menu.is_none() && self.dialogs().into_iter().any(|open| open) {
+            return None;
+        }
+        self.board_toolbar_layout_on(None, viewport)
     }
 
     /// Whether a color or a fill would change something: what is drawn next, or a drawing that is selected.
@@ -112,9 +119,32 @@ impl Viewer {
     }
 
     /// How far down `viewport` the toolbar reaches, also while a dialog hides it.
+    #[cfg(test)]
     pub(super) fn toolbar_bottom(&self, viewport: Frame) -> f64 {
         let bar = Layout::new(viewport, self.chrome_text(), true, self.styles_apply());
         if self.hide_board_chrome || self.mod_replaces_tools(viewport) || !bar.fits(viewport) { 0. } else { bar.bottom() - viewport.y }
+    }
+
+    /// How far down `viewport` the floating top toolbar and any below-toolbar callout pill row
+    /// reach, also while a dialog hides them.
+    pub(super) fn top_chrome_bottom(&self, scene: Option<&easl_desktop::Scene>, viewport: Frame) -> f64 {
+        let bar = self.board_toolbar_layout_on(scene, viewport)
+            .filter(|bar| !self.mod_replaces_tools(viewport) && bar.fits(viewport));
+        let mut bottom = bar.map_or(0., |bar| bar.bottom() - viewport.y);
+        let has_pills = self.board_tabs.active_attention().iter().any(|item| {
+            !self.work.shows(item.id())
+                && !(self.hide_board_chrome
+                    && matches!(item.reason, super::attention::Reason::Marked | super::attention::Reason::Done))
+        });
+        if has_pills && !self.hide_board_chrome {
+            let chrome = self.chrome_text();
+            let height = f64::from(chrome.px(26.));
+            let toolbar_margin = 12_f64.max(f64::from(chrome.px(CALLOUT_TOOLBAR_GAP))).ceil();
+            let least = f64::from(chrome.px(CALLOUT_SIDE_MIN));
+            let (y, _) = beside_toolbar_layout(viewport, bar, 12., toolbar_margin, height, least);
+            bottom = bottom.max(y + height - viewport.y);
+        }
+        bottom
     }
 
     /// How far down `viewport` the toolbar and any active styles bar reach.
@@ -132,7 +162,7 @@ impl Viewer {
             return None;
         }
         let chrome = self.chrome_text();
-        let bar = self.drawing_toolbar_layout(viewport).filter(|bar| bar.fits(viewport));
+        let bar = self.board_toolbar_layout_on(scene, viewport).filter(|bar| bar.fits(viewport));
         let top = top_prompt_row(viewport, bar, f64::from(chrome.px(26.)));
         let mod_row = self.mod_prompt_height(viewport).map_or(0., f64::from);
         let room = viewport.y + viewport.h - top - self.tile_bar_height(scene, false) - mod_row;

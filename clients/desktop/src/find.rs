@@ -978,7 +978,7 @@ impl Viewer {
             return self.go(&file, true, window, cx);
         }
         let destination = if go_to {
-            let viewport = self.navigation_viewport(window);
+            let viewport = self.clear_of_chrome(self.viewport(window));
             // From where the board shows it now, if it does.
             let from = if self.previewed() == Some(id) { self.camera } else { self.before_preview().unwrap_or(self.camera) };
             let Some(camera) = nav_history::present(from, scene, object, viewport, true) else {
@@ -989,7 +989,7 @@ impl Viewer {
         } else {
             let mut camera = self.camera;
             if let Some(frame) = object.drawable_frame() {
-                focus(&mut camera, frame, self.viewport(window));
+                focus(&mut camera, frame, self.clear_of_chrome(self.viewport(window)));
             }
             camera
         };
@@ -1367,6 +1367,81 @@ mod tests {
             viewer.install(next, viewer.viewport(window));
         }
 
+        #[test]
+        fn find_jump_to_tall_tile_clears_top_toolbar() {
+            let mut home = object("obj_home", "html", [11880., 3930.], json!({"title": "Home", "html": "<h1>Start here</h1>"}));
+            home["frame"]["w"] = json!(620.);
+            home["frame"]["h"] = json!(1110.);
+            with_keyboard_board(json!([home]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let viewport = viewer.viewport(window);
+                    let toolbar_bottom = viewport.y + viewer.toolbar_bottom(viewport);
+                    assert!(toolbar_bottom > viewport.y + 30., "toolbar should reserve top space: {toolbar_bottom}");
+                    viewer.open_find(window, cx);
+                    assert!(viewer.find_text(None, "Home"));
+                    press_viewer_key(viewer, window, cx, "enter");
+                    assert_eq!(viewer.selection.single(), Some("obj_home"));
+                    let frame = viewer.scene.as_ref().unwrap().object("obj_home").unwrap().frame;
+                    let shown = viewer.camera.screen_frame(frame);
+                    assert!(shown.y > toolbar_bottom, "Home top {shown:?} must clear toolbar_bottom={toolbar_bottom}");
+                    assert!(viewer.camera.zoom() >= crate::viewer::BODY_ZOOM);
+                }).unwrap();
+            });
+        }
+
+        #[test]
+        fn find_jump_to_tall_tile_clears_top_prompt_bar() {
+            const CHILD: &str = "EASL_TEST_FIND_TOP_PROMPT";
+            if std::env::var_os(CHILD).is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "viewer::find::tests::viewer_tests::find_jump_to_tall_tile_clears_top_prompt_bar", "--nocapture"])
+                    .env(CHILD, "1")
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && said.contains("1 passed"),
+                    "{said}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            crate::settings::install(
+                crate::settings::with(vec![
+                    (&["promptBar"], Some(json!("always"))),
+                    (&["promptAppearance", "edge"], Some(json!("top"))),
+                ])
+                .unwrap(),
+                true,
+            );
+            let mut home = object("obj_home", "html", [11880., 3930.], json!({"title": "Home", "html": "<h1>Start here</h1>"}));
+            home["frame"]["w"] = json!(620.);
+            home["frame"]["h"] = json!(1110.);
+            with_keyboard_board(json!([home]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    let viewport = viewer.viewport(window);
+                    let top_before = viewer.top_prompt(None, viewport).expect("top prompt should fit");
+                    viewer.open_find(window, cx);
+                    assert_eq!(
+                        viewer.top_prompt(None, viewport),
+                        Some(top_before),
+                        "opening Find must not shift top Prompt upward"
+                    );
+                    assert!(viewer.find_text(None, "Home"));
+                    press_viewer_key(viewer, window, cx, "enter");
+                    assert_eq!(viewer.selection.single(), Some("obj_home"));
+                    let clear = viewer.clear_of_chrome(viewport);
+                    let frame = viewer.scene.as_ref().unwrap().object("obj_home").unwrap().frame;
+                    let shown = viewer.camera.screen_frame(frame);
+                    assert!(
+                        shown.y >= clear.y + 15.,
+                        "Home top {shown:?} must clear top Prompt bar clear={clear:?}"
+                    );
+                    assert!(viewer.camera.zoom() >= crate::viewer::BODY_ZOOM);
+                    assert!(shown.y + 180. * viewer.camera.zoom() <= clear.y + clear.h);
+                }).unwrap();
+            });
+        }
         #[test]
         fn find_enter_prefers_an_exact_title_over_an_earlier_prefix() {
             let prefix = object("obj_wifi", "note", [0., 0.], json!({"title":"Home Wi-Fi"}));

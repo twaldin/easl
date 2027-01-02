@@ -1171,8 +1171,12 @@ fn palette_shortcut(key: &str, drawer: bool) -> Option<Opens> {
 }
 
 /// Brings `frame` into `viewport` for a jump: centered at the zoom the camera has if all of it
-/// fits there with its title showing, else fitted as Home fits the board, to 100% at most.
+/// fits there with its title showing, else fitted to `viewport` (to 100% at most), or framing its
+/// top at a readable zoom when fitting a tall tile's whole height would shrink it below [`BODY_ZOOM`].
 fn focus(camera: &mut Camera, frame: Frame, viewport: Frame) {
+    if viewport.w <= 0. || viewport.h <= 0. {
+        return;
+    }
     let zoom = camera.zoom();
     let screen = Frame {
         w: frame.w * zoom,
@@ -1183,8 +1187,20 @@ fn focus(camera: &mut Camera, frame: Frame, viewport: Frame) {
     let room = |extent: f64| extent - 48_f64.min(extent / 2.);
     if zoom >= BODY_ZOOM && titled(screen, zoom) && screen.w <= room(viewport.w) && screen.h <= room(viewport.h) {
         camera.center_on(frame, viewport);
+        return;
+    }
+    let mut whole = *camera;
+    whole.fit(frame, viewport);
+    if whole.zoom() >= BODY_ZOOM {
+        *camera = whole;
+        return;
+    }
+    let max_zoom = if zoom < BODY_ZOOM { 1. } else { zoom.min(1.) };
+    let wide = (room(viewport.w) / frame.w).min(max_zoom);
+    if wide > whole.zoom() {
+        *camera = nav_history::show_at(*camera, frame, viewport, wide);
     } else {
-        camera.fit(frame, viewport);
+        *camera = whole;
     }
 }
 
@@ -2934,7 +2950,7 @@ impl Viewer {
     /// The same over `scene`, a board that is about to be shown.
     fn clear_of_chrome_on(&self, scene: Option<&Scene>, viewport: Frame) -> Frame {
         let [top, bottom] = self.composer_insets(scene, viewport);
-        let top = top.max(self.toolbar_bottom(viewport));
+        let top = top.max(self.top_chrome_bottom(scene, viewport));
         Frame { y: viewport.y + top, h: (viewport.h - top - bottom).max(0.), ..viewport }
     }
 
@@ -9397,5 +9413,20 @@ mod tests {
         focus(&mut camera, group, viewport);
         assert_eq!(camera.zoom(), (viewport.w - 48.) / group.w);
         assert!(centered(camera, group));
+    }
+
+    #[test]
+    fn a_jump_to_a_tall_tile_in_a_short_clear_viewport_frames_its_top_at_body_zoom() {
+        let clear = Frame { x: 0., y: 162., w: 960., h: 294. };
+        let home = Frame { x: 11880., y: 3930., w: 620., h: 1110. };
+        for start in [0.12, 0.4, 0.75, 1.0] {
+            let mut camera = Camera::default();
+            camera.zoom_to(start, [0., 0.]);
+            focus(&mut camera, home, clear);
+            assert!(camera.zoom() >= BODY_ZOOM, "start={start} zoom={}", camera.zoom());
+            let shown = camera.screen_frame(home);
+            assert!(shown.y >= clear.y + 19.9, "start={start} shown={shown:?} clear={clear:?}");
+            assert!(shown.y + 180. * camera.zoom() <= clear.y + clear.h, "top links clipped: start={start} shown={shown:?}");
+        }
     }
 }
