@@ -2,6 +2,12 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.28
+
+**Added**
+- Use Hyper+Left or Right to move through tiles and Hyper+Up or Down to step through zoom presets. These commands also work with the tile bar hidden. Hold an arrow to repeat; Back returns to where that run began.
+- Native mod panels can show live agent names and states from the open board, with an optional name filter. The panel updates without reloading the mod or giving it access to board data.
+
 ## desktop-v0.3.27
 
 **Added**
