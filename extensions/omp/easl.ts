@@ -440,7 +440,7 @@ export default function canvas(pi: ExtensionAPI): void {
     stopWatchingSession();
     clearTimeout(idleTimer);
     const retiring = reporting && (managed || !hungUp);
-    reportGeneration++;
+    if (retiring) reportGeneration++;
     reporting = false;
     // Stop taking work before retiring. An unanswered registration may already have applied;
     // a fenced release is safe even in that case and on an older daemon (which rejects it).

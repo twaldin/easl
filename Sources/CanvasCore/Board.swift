@@ -1576,8 +1576,12 @@ public final class Board {
         }
         guard kind == "omp-managed", let lease, lease > 0 else { return }
         let key = Self.managedLeaseKey(tile)
-        lifecycleSeq[key] = max(lifecycleSeq[key] ?? 0, lease)
-        guard agent?["kind"]?.string == "omp-managed", agent?["lease"]?.int == lease else { return }
+        let raised = lease > (lifecycleSeq[key] ?? 0)
+        if raised { lifecycleSeq[key] = lease }
+        guard agent?["kind"]?.string == "omp-managed", agent?["lease"]?.int == lease else {
+            if raised { onChange?() }
+            return
+        }
         try releaseAgent(tile: tile)
     }
 

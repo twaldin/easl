@@ -343,6 +343,28 @@ func TestPageSendRecipientMustBeItsCreatingTerminalTakingPageMessages(t *testing
 	}
 }
 
+func TestManagedPageSendReachesTheOwnerWhileItsViewerRestarts(t *testing.T) {
+	f := newFixture(t)
+	ordinary, ordinaryPage := f.pageHost(4, map[string]any{"html": "<p>ordinary</p>"})
+	owner := f.agentTerminal("", map[string]any{"command": []any{"tstack-v2", "owner", "terminal", "project"}})
+	f.result("agent.report", map[string]any{"tile": owner, "kind": "omp-managed", "state": "working", "protocol": 4.0, "lease": 100.0})
+	ownerPage := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>owner</p>"},
+		"caller": owner, "frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	f.router.reg.Mu.Lock()
+	f.router.restarts[ordinary] = 1
+	f.router.restarts[owner] = 1
+	f.router.reg.Mu.Unlock()
+
+	if _, err := f.send(ordinaryPage, "ordinary payload", true); err == nil || !strings.Contains(err.Error(), "restarting") {
+		t.Fatalf("ordinary restart must still refuse a page message: %v", err)
+	}
+	id := f.sent(ownerPage, "owner payload", true)
+	inbox := messagesOf(t, f.on(&conn{}, "agent.inbox", wake(owner, map[string]any{"lease": 100.0})))
+	if !reflect.DeepEqual(ids(inbox), []any{id}) {
+		t.Fatalf("the live owner's wake inbox did not receive the page submission: %v", inbox)
+	}
+}
+
 func TestPageSendCapsHoldThroughNoticeAcksUntilDataIsConsumed(t *testing.T) {
 	f := newFixture(t)
 	host, page := f.pageHost(3, map[string]any{"html": "<p>charges</p>"})

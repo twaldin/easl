@@ -1663,7 +1663,7 @@ public final class ApiRouter {
         let caller = p["caller"]?.string
         let state = caller == nil ? nil : viewState?(board)
         let managed = caller.flatMap { board.objects[$0] }.map(PromptTarget.managedAttach) ?? false
-        let showsTray = state.map { $0.promptTarget == caller } ?? !managed
+        let showsTray = !managed && (state.map { $0.promptTarget == caller } ?? true)
         let drained = await board.drain(peek: p["peek"]?.bool ?? false, caller: caller, prompt: p["prompt"]?.string, tray: showsTray)
         var result: [String: JSONValue] = ["mentions": try JSONValue.encode(drained.mentions), "context": .string(drained.context)]
         if !showsTray {

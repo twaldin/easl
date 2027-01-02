@@ -1100,7 +1100,7 @@ func (r *Router) pageAgent(page model.Object, b *board.Board) (string, error) {
 	case !board.TakesPageMessages(terminal):
 		return "", fail(api.CodeUnsupported, "the agent in terminal %s that created this page does not take page messages: it needs an integration at protocol ≥ %d", creator, board.PageNoticeProtocol)
 	}
-	if _, restarting := r.restarts[creator]; restarting {
+	if _, restarting := r.restarts[creator]; restarting && !board.ManagedAttach(terminal) {
 		return "", restartingFailure(creator)
 	}
 	return creator, nil
