@@ -466,7 +466,7 @@ impl WebTiles {
         let stale = changed
             || entry.still.as_ref().is_some_and(|still| still.scale.is_some_and(|drawn| drawn < scale - 0.01));
         let rests = entry.rests.is_some_and(|until| Instant::now() < until);
-        if undrawn && stale && !rests && self.absent.is_none() {
+        if undrawn && stale && (!entry.failed || changed) && !rests && self.absent.is_none() {
             self.wanted.push(Wanted { id: object.id.clone(), size, scale, sharper: !changed, away });
         }
         let image = entry.still.as_ref().map(|still| still.image.clone());
@@ -583,8 +583,9 @@ impl WebTiles {
             self.put_off |= put_off;
             return next;
         }
-        let oversized = self.entries.iter()
-            .filter(|(_, entry)| entry.seen == self.frame)
+        let visible = || self.entries.iter()
+            .filter(|(_, entry)| entry.seen == self.frame && !entry.failed && entry.rests.is_none());
+        let oversized = visible()
             .filter_map(|(id, entry)| {
                 let bytes = entry.still.as_ref()?.bytes();
                 (bytes > 2 * cost(entry.size, entry.scale)).then_some((id, bytes, entry.scale))
@@ -595,9 +596,7 @@ impl WebTiles {
                 return None;
             }
             let active = |id: &str| self.hovers(id) || self.live.iter().any(|live| live.id == id);
-            self.entries.iter()
-                .filter(|(_, entry)| entry.seen == self.frame)
-                .filter_map(|(id, entry)| {
+            visible().filter_map(|(id, entry)| {
                     let still = entry.still.as_ref()?;
                     let scale = [0.5, 0.25].map(|part| entry.scale * part).into_iter().find(|&scale| {
                         still.scale.is_none_or(|drawn| scale < drawn * 0.99) && still.bytes() > 2 * cost(entry.size, scale)
@@ -1987,7 +1986,11 @@ mod tests {
         }
         let _ = tiles.observe(&missing_video, 0.2, 0., true);
         tiles.passes(&missing_html, Some(0.2));
-        let demoted = tiles.choose(|_| false).expect("saturated cache stalled missing visible tile");
+        let gone = tiles.choose(|_| false).expect("saturated cache stalled missing visible tile");
+        // Its old image still shows when the source is removed; make room with a different one.
+        tiles.fail(&gone.id, 1, gone.size, &Fault::Refused("Source gone".into()));
+        let demoted = tiles.choose(|_| false).expect("one missing source stopped all previews");
+        assert_ne!(demoted.id, gone.id);
         assert!(cached.iter().any(|object| object.id == demoted.id));
         assert_eq!(demoted.scale, 0.125);
         let mut replaced = 0;
@@ -2021,6 +2024,9 @@ mod tests {
             tiles.passes(object, Some(0.2));
         }
         assert!(cached.iter().chain([&missing_video, &missing_html]).all(|object| tiles.still(&object.id).is_some()));
+        let missing_source = cached.iter().find(|object| object.id == gone.id).unwrap();
+        tiles.observe(missing_source, 1., 2., true);
+        assert!(!tiles.waits(&gone.id), "a known failed source was scheduled again without a change");
         assert!(tiles.choose(|_| false).is_none(), "settled saturated cache kept scheduling captures");
     }
 
