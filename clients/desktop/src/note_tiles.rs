@@ -259,7 +259,7 @@ struct Job {
 #[derive(Clone, Copy)]
 enum Read {
     Ready(Duration),
-    Pending { slot: usize, delay: Duration },
+    Pending { slot: usize, delay: Duration, picture_version: Option<u64> },
     Backoff { until: Instant, delay: Duration },
     Done,
 }
@@ -349,7 +349,7 @@ impl Entry {
     }
 
     fn cancel(&mut self) -> Option<usize> {
-        let Read::Pending { slot, delay } = self.read else { return None };
+        let Read::Pending { slot, delay, .. } = self.read else { return None };
         self.read = Read::Ready(delay);
         Some(slot)
     }
@@ -362,10 +362,15 @@ impl Entry {
     }
 
     fn finish(&mut self, result: Loaded, now: Instant) -> bool {
-        let Read::Pending { delay, .. } = self.read else { unreachable!("no pending note read") };
+        let Read::Pending { delay, picture_version, .. } = self.read else { unreachable!("no pending note read") };
         self.read = Read::Done;
         match result {
-            Ok(content) => self.content = Some(content),
+            Ok(mut content) => {
+                if self.attachments.version != picture_version {
+                    content.reflow(&self.attachments.pictures);
+                }
+                self.content = Some(content);
+            }
             Err(PreviewError::Transport(TransportError::ReplyTooLarge)) => {
                 let content = self.content.as_mut().unwrap();
                 Arc::make_mut(&mut content.document).mark_truncated();
@@ -1010,7 +1015,7 @@ impl NoteTiles {
         let board = board.board.clone();
         let (canceled, cancel) = channel::bounded::<()>(1);
         let (send, outcome) = channel::bounded(1);
-        entry.read = Read::Pending { slot, delay };
+        entry.read = Read::Pending { slot, delay, picture_version: entry.attachments.version };
         self.jobs[slot] = Some(Job { cancel: Some(cancel), outcome: outcome.clone() });
         cx.background_executor().spawn({
             let id = id.clone();
@@ -1194,8 +1199,39 @@ mod tests {
         let (send, outcome) = channel::bounded(1);
         assert!(tiles.jobs[0].is_none());
         tiles.jobs[0] = Some(Job { cancel: Some(cancel), outcome });
-        entry.read = Read::Pending { slot: 0, delay };
+        entry.read = Read::Pending { slot: 0, delay, picture_version: entry.attachments.version };
         send
+    }
+
+    #[test]
+    fn a_full_note_keeps_an_image_loaded_while_the_text_was_pending() {
+        let prefix = "![Chart](chart.png)\n\n";
+        let start = format!("{prefix}{}", "x".repeat(400 - prefix.len()));
+        let board = scene(&format!("{start}…"), 1, 1, "one");
+        let object = &board.objects[0];
+        let mut tiles = NoteTiles::default();
+        let layout = layout(320., 300.);
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(1, board.objects.iter(), |_| true);
+        assert!(tiles.prepare(object, layout).1);
+        let _send = pending(&mut tiles, &object.id);
+
+        let full = Content::new(&format!("{start}\n\nEnd of note."), layout.width);
+        let text_height = height(&full.rows);
+        let entry = tiles.entries.get_mut(&object.id).unwrap();
+        let (released, _receiver) = channel::unbounded();
+        let raster = image::RgbaImage::new(200, 200);
+        entry.attachments.pictures.insert("chart.png".into(), Arc::new(Picture {
+            image: Arc::new(RenderImage::new([image::Frame::new(raster)])),
+            natural: [200, 200],
+            stamp: String::new(),
+            released,
+        }));
+        entry.attachments.version = Some(1);
+        assert!(tiles.complete(0, &object.id, Ok(Ok(full)), Instant::now()));
+
+        let content = tiles.entries[&object.id].content.as_ref().unwrap();
+        assert!(height(&content.rows) >= text_height + 160, "the late text replaced the picture with its label");
     }
 
     #[cfg(unix)]
