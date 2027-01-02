@@ -356,7 +356,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
     "colors": ["#1b1b1b", "#cd3131"]
   },
   "promptBar": "auto",
-  "promptAppearance": { "maxWidth": 640, "corners": 6 },
+  "promptAppearance": { "maxWidth": 640, "corners": 6, "edge": "top" },
   "tileBar": false,
   "footer": "slim",
   "updates": true
@@ -365,7 +365,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
 
 `theme` is `graphite`, `black`, `paper`, `hardcore`, `ink`, `ember`, `custom`, or the name of a theme file, as under [Themes](#themes). `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`; without it, the theme has its own. `colors` replaces single colors of any theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the Prompt while it has text or the keys, or `always`. `tileBar`, `false` unless set, shows the tile bar. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
 
-Set `promptAppearance.maxWidth` to cap the Prompt's width (320–1200, default 760) and `promptAppearance.corners` to set its radius (0–32). Omit `corners` to follow the theme. These settings do not change tile appearance or the Prompt's draft.
+Set `promptAppearance.maxWidth` to cap the Prompt's width (320–1200, default 760) and `promptAppearance.corners` to set its radius (0–32). Omit `corners` to follow the theme. Set `edge` to `top` to place the Prompt and its mod row below the drawing tools, or leave it at `bottom`. The tile bar stays at the bottom. A short window keeps the Prompt at the bottom so there is room to type. None of these settings changes the Prompt's draft.
 
 #### Desktop configuration guide
 

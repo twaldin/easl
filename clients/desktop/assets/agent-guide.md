@@ -24,9 +24,9 @@ Open **Easl ▸ Settings… ▸ settings.json** to find the active `settings.jso
 
 Use `"auto"` for the default Prompt behavior, `"slim"` for the default footer, or `"right"` for the default Work panel side. `workPanel` can also set `open`, a `width` from 280 to 800, and the section lists `order`, `hidden`, and `folded`. Desktop saves changes you make to the panel there too.
 
-Set `"tileBar": true` to show the tile navigation strip above the Prompt. Leave it off unless the user wants it.
+Set `"tileBar": true` to show the tile navigation strip at the bottom of the board. Leave it off unless the user wants it.
 
-Set `"promptAppearance": { "maxWidth": 640, "corners": 6 }` to change the Prompt without changing the board's cards. Width ranges from 320 to 1200, and corners from 0 to 32. The default maximum width is 760; omit `corners` to follow the theme.
+Set `"promptAppearance": { "maxWidth": 640, "corners": 6, "edge": "top" }` to change the Prompt without changing the board's cards. It opens at the bottom by default. Width ranges from 320 to 1200, and corners from 0 to 32. The default maximum width is 760; omit `corners` to follow the theme.
 
 Desktop follows `settings.json` while it runs. Check the footer for a settings error, and check the Prompt and footer on the board. Open the Work panel with H on the board to check its side and section order.
 

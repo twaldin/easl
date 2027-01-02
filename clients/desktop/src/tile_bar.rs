@@ -216,32 +216,39 @@ impl Viewer {
     }
 
     /// What the tile bar and the space under it take of the board, also of one that is about to open.
-    pub(super) fn tile_bar_height(&self, scene: Option<&Scene>) -> f64 {
+    pub(super) fn tile_bar_height(&self, scene: Option<&Scene>, attached: bool) -> f64 {
         if !self.tile_bar_over(scene) {
             return 0.;
         }
-        let below = if self.composer_wanted() { OVER_PROMPT } else { OVER_FOOTER };
+        let below = if attached { OVER_PROMPT } else { OVER_FOOTER };
         f64::from(self.chrome_text().px(HEIGHT + below))
     }
 
-    /// The prompt bar and the tile bar above it, or whichever of them is shown.
+    /// At the bottom the bars share a dock; a top Prompt leaves the tile bar at the bottom.
     pub(super) fn prompt_and_tile_bars(
-        &mut self, footer: f64, beside: [f32; 2], canvas_height: Pixels, cx: &Context<Self>,
+        &mut self, footer: f64, beside: [f32; 2], viewport: super::Frame, cx: &Context<Self>,
     ) -> Option<Div> {
         let chrome = self.chrome_text();
         let prompt = self.composer_visible();
+        let top = prompt.then(|| self.top_prompt(None, viewport)).flatten();
         let bar = self.tile_bar(cx).map(|bar| {
-            let below = chrome.px(if prompt { OVER_PROMPT } else { OVER_FOOTER });
+            let below = chrome.px(if prompt && top.is_none() { OVER_PROMPT } else { OVER_FOOTER });
             div().px_3().pb(below).flex().justify_center().child(bar)
         });
         if bar.is_none() {
             self.tile_bar.hover = None;
         }
-        if prompt {
-            return Some(self.composer.render(self, footer, beside, canvas_height, bar, cx));
+        if prompt && top.is_none() {
+            return Some(self.composer.render(self, footer, beside, pixels(viewport.h), None, bar, cx));
         }
         let [left, right] = beside;
-        bar.map(|bar| div().absolute().bottom(pixels(footer)).left(px(left)).right(px(right)).child(bar))
+        let bar = bar.map(|bar| div().absolute().bottom(pixels(footer)).left(px(left)).right(px(right)).child(bar));
+        if let Some(top) = top {
+            let room = viewport.y + viewport.h - top - self.tile_bar_height(None, false);
+            let prompt = self.composer.render(self, footer, beside, pixels(room.max(0.)), Some(top), None, cx);
+            return Some(div().absolute().inset_0().children(bar).child(prompt));
+        }
+        bar
     }
 
     fn tile_bar(&self, cx: &Context<Self>) -> Option<Div> {

@@ -1297,8 +1297,7 @@ impl Viewer {
         &self, scene: &easl_desktop::Scene, id: &str, camera: easl_desktop::Camera, window: &Window,
     ) -> Option<easl_desktop::Camera> {
         let object = scene.object(id).filter(|object| object.drawable_frame().is_some())?;
-        let mut viewport = self.viewport(window);
-        viewport.h = (viewport.h - self.composer_dock_height_on(Some(scene))).max(0.);
+        let viewport = self.clear_of_prompt(Some(scene), self.viewport(window));
         nav_history::present(camera, scene, object, viewport, true)
     }
 
