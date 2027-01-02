@@ -1151,13 +1151,11 @@ impl Shortcuts {
                         .child(control("Swap", true, Command::Swap, cx))
                         .child(control("Cancel", false, Command::Cancel, cx)),
                 ))
-        } else if let Some(action) = recording {
-            Some(hint(format!(
+        } else {
+            recording.map(|action| hint(format!(
                 "Press a shortcut for {}. Escape cancels recording.",
                 action.label()
             ), chrome))
-        } else {
-            None
         };
         let body = div()
             .flex()

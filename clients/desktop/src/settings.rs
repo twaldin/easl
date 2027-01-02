@@ -349,7 +349,7 @@ pub(crate) enum Footer {
     Full,
 }
 
-/// When the prompt bar shows below the board.
+/// When the prompt bar shows on the board.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum PromptBar {
@@ -359,15 +359,24 @@ pub(crate) enum PromptBar {
     Always,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PromptEdge {
+    Top,
+    #[default]
+    Bottom,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct PromptAppearance {
     pub(crate) max_width: u16,
     pub(crate) corners: Option<u8>,
+    pub(crate) edge: PromptEdge,
 }
 
 impl Default for PromptAppearance {
-    fn default() -> Self { Self { max_width: 760, corners: None } }
+    fn default() -> Self { Self { max_width: 760, corners: None, edge: PromptEdge::Bottom } }
 }
 
 /// How fast a held key goes on through the tiles or the zoom levels.
@@ -1224,14 +1233,14 @@ mod tests {
         for (width, corners) in [(320, 0), (1200, 32)] {
             fs::write(&file, json!({"promptAppearance":{"maxWidth":width,"corners":corners}}).to_string()).unwrap();
             let read = load(path, &places).unwrap();
-            assert_eq!(read.prompt_appearance, PromptAppearance { max_width: width, corners: Some(corners) });
+            assert_eq!(read.prompt_appearance, PromptAppearance { max_width: width, corners: Some(corners), edge: PromptEdge::Bottom });
             assert!(read.recovery.is_none());
         }
         for (width, corners, field) in [(319, 3, "maxWidth"), (1201, 3, "maxWidth"), (600, 33, "corners")] {
             fs::write(&file, json!({"promptAppearance":{"maxWidth":width,"corners":corners}}).to_string()).unwrap();
             let read = load(path, &places).unwrap();
             assert!(read.recovery.is_some_and(|error| error.contains(field)));
-            assert_eq!(read.prompt_appearance, PromptAppearance { max_width: 1200, corners: Some(32) });
+            assert_eq!(read.prompt_appearance, PromptAppearance { max_width: 1200, corners: Some(32), edge: PromptEdge::Bottom });
         }
     }
 

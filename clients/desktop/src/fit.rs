@@ -67,7 +67,7 @@ impl Viewer {
                 cx.notify();
             }));
         Some(div().absolute().left(pixels(viewport.x)).w(pixels(viewport.w))
-            .bottom(pixels(footer + self.composer_dock_height()) + px(12.)).flex().justify_center().child(pill))
+            .bottom(pixels(footer + self.composer_insets(None, viewport)[1]) + px(12.)).flex().justify_center().child(pill))
     }
 }
 

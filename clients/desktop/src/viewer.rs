@@ -2821,23 +2821,20 @@ impl Viewer {
         canvas(width, size.height.into(), panel, self.work.side(), self.footer_height(size.width))
     }
 
-    /// What the prompt bar and the tile bar take of the board, also of the one that is about to open.
-    fn composer_dock_height(&self) -> f64 {
-        self.composer_dock_height_on(None)
+    /// The top and bottom taken by the Prompt and tile bar, including on a board about to open.
+    fn composer_insets(&self, scene: Option<&Scene>, viewport: Frame) -> [f64; 2] {
+        let shown = (scene.is_some() || self.scene.is_some()) && self.composer_wanted();
+        let above = shown.then(|| self.top_prompt(scene, viewport)).flatten();
+        let bar = self.tile_bar_height(scene, shown && above.is_none());
+        if !shown { return [0., bar]; }
+        let row = self.mod_prompt_height(viewport).map_or(0., f64::from);
+        let prompt = self.composer.height(scene, self.chrome_text()) + row;
+        if let Some(top) = above { [top - viewport.y + prompt, bar] } else { [0., prompt + bar] }
     }
 
-    /// The same over `scene`, a board that is about to be shown.
-    fn composer_dock_height_on(&self, scene: Option<&Scene>) -> f64 {
-        self.composer_dock_height_in(scene, None)
-    }
-
-    fn composer_dock_height_in(&self, scene: Option<&Scene>, viewport: Option<Frame>) -> f64 {
-        let board = scene.is_some() || self.scene.is_some();
-        let prompt = if board && self.composer_wanted() {
-            let row = self.mod_prompt_height_in(viewport).map_or(0., f64::from);
-            self.composer.height(scene, self.chrome_text()) + row
-        } else { 0. };
-        prompt + self.tile_bar_height(scene)
+    fn clear_of_prompt(&self, scene: Option<&Scene>, viewport: Frame) -> Frame {
+        let [top, bottom] = self.composer_insets(scene, viewport);
+        Frame { y: viewport.y + top, h: (viewport.h - top - bottom).max(0.), ..viewport }
     }
 
     fn composer_visible(&self) -> bool {
@@ -2856,9 +2853,7 @@ impl Viewer {
     }
 
     fn navigation_viewport(&self, window: &Window) -> Frame {
-        let mut viewport = self.viewport(window);
-        viewport.h = (viewport.h - self.composer_dock_height_in(None, Some(viewport))).max(0.);
-        viewport
+        self.clear_of_prompt(None, self.viewport(window))
     }
 
     /// The part of `viewport` that no toolbar and no prompt bar is over.
@@ -2868,8 +2863,9 @@ impl Viewer {
 
     /// The same over `scene`, a board that is about to be shown.
     fn clear_of_chrome_on(&self, scene: Option<&Scene>, viewport: Frame) -> Frame {
-        let top = self.toolbar_bottom(viewport);
-        Frame { y: viewport.y + top, h: (viewport.h - top - self.composer_dock_height_in(scene, Some(viewport))).max(0.), ..viewport }
+        let [top, bottom] = self.composer_insets(scene, viewport);
+        let top = top.max(self.toolbar_bottom(viewport));
+        Frame { y: viewport.y + top, h: (viewport.h - top - bottom).max(0.), ..viewport }
     }
 
     fn sync_previews(&mut self, window: &mut Window) {
@@ -3086,14 +3082,20 @@ impl Viewer {
     }
 
     fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
-        self.show_link_target_in(id, frame, self.viewport(window));
+        self.show_link_target_with_prompt(id, frame, window, false);
     }
 
-    fn show_link_target_in(&mut self, id: &str, frame: Frame, viewport: Frame) {
+    fn show_link_target_with_prompt(&mut self, id: &str, frame: Frame, window: &Window, reserve_prompt: bool) {
         self.clear_walk();
+        let board = self.viewport(window);
+        let viewport = if reserve_prompt || self.composer_visible() && self.top_prompt(None, board).is_some() {
+            self.clear_of_prompt(None, board)
+        } else { board };
         let mut destination = nav_history::reveal(self.camera, frame, viewport);
         let shown = destination.screen_frame(frame);
-        if let Some(clear) = self.view_below_toolbar(viewport, shown) {
+        if let Some(toolbar) = self.view_below_toolbar(board, shown) {
+            let y = toolbar.y.max(viewport.y);
+            let clear = Frame { y, h: (viewport.y + viewport.h - y).max(0.), ..viewport };
             if shown.w <= clear.w && shown.h <= clear.h {
                 // It keeps its zoom, though it has less room around it: the text of a tile is sharpest at 100%.
                 destination.center_on(frame, clear);
@@ -6309,6 +6311,7 @@ impl Render for Viewer {
         let panel_width = self.work.width(window_width.into());
         let beside = [viewport.x as f32, (f64::from(window_width) - viewport.x - viewport.w) as f32];
         let below = f64::from(window.viewport_size().height) - viewport.y - viewport.h;
+        let top_prompt = self.composer_visible() && self.top_prompt(None, viewport).is_some();
         if self.work.open {
             board = board.child(self.work_panel(panel_width, window, cx));
         }
@@ -6555,10 +6558,11 @@ impl Render for Viewer {
                 .then(|| input_handler(cx)))
             .children(self.terminal_input(cx))
             .children(self.browser_input(window, cx))
-            .children(self.prompt_and_tile_bars(below, beside, pixels(viewport.h), cx))
+            .children((!top_prompt).then(|| self.prompt_and_tile_bars(below, beside, viewport, cx)).flatten())
             .children(self.lit_bar(cx))
             .children(self.drawing_overlay(viewport, cx))
             .children(self.mod_overlays(mods, cx))
+            .children(top_prompt.then(|| self.prompt_and_tile_bars(below, beside, viewport, cx)).flatten())
             .children(self.way_back(viewport, below, cx).map(|pill| pill.child(self.cover_mod_buttons())))
             .children(self.tile_preview(window).map(|tip| tip.child(self.cover_mod_buttons())))
             .children(self.mod_key_ring())
