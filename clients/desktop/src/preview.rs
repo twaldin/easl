@@ -42,7 +42,9 @@ const MAX_DIFF_LINES: usize = 1024 * 1024;
 // The targets carry unshortened paths, from headers within the same 1 MiB scan.
 const MAX_CHANGES_REPLY: usize = MAX_CODE_REPLY + 6 * MAX_DIFF_LINES;
 // The daemon only sends a PNG smaller than its 4 MiB source limit.
-const MAX_PNG: usize = 4 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_NOTE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PNG: usize = MAX_IMAGE_BYTES;
 const MAX_BASE64: usize = MAX_PNG.div_ceil(3) * 4;
 // swiftjson escapes each base64 slash as `\/`; reserve the worst case plus the envelope.
 const MAX_WIRE_LINE: usize = 2 * MAX_BASE64 + 16 * 1024;
@@ -250,7 +252,8 @@ pub async fn copy_host_file(
     };
     let relay = relay.ok_or_else(|| file_error("no_host"))?;
     let (mut copied, mut found, mut declined) = (0, None, false);
-    relay.run(|stream| async {
+    const NO_HEADER: TransportError = TransportError::InvalidReply("no host file header");
+    let result = relay.run(|stream| async {
         let deadline = || Instant::now() + RELAY_SUBSCRIBE_TIMEOUT;
         let mut stream = BufReader::with_capacity(256 * 1024, stream);
         let mut line = Vec::new();
@@ -259,7 +262,7 @@ pub async fn copy_host_file(
         }).await?;
         let header = std::str::from_utf8(&line).ok().and_then(|line| line.strip_suffix('\n')?.split_once(' '));
         let Some((size, stamp)) = header.and_then(|(size, stamp)| Some((size.parse::<u64>().ok()?, stamp))) else {
-            return Ok(());
+            return Err(NO_HEADER);
         };
         found = Some((size, stamp.to_owned()));
         if size <= limit && !accept(size, stamp) {
@@ -283,9 +286,15 @@ pub async fn copy_host_file(
             copied += read as u64;
             progress(copied, size);
         }
-    }).await?;
+    }).await;
+    if let Err(TransportError::RelayEnded { source, exit: Some(exit), .. }) = &result
+        && matches!(source.as_ref(), TransportError::InvalidReply("no host file header")) && exit.code() == Some(3)
+    {
+        return Err(file_error("not_found"));
+    }
+    result?;
     match found {
-        None => Err(file_error("not_found")),
+        None => unreachable!("a successful file read has a header"),
         Some((size, _)) if size > limit => Err(file_error("too_large")),
         Some(_) if declined => Ok(None),
         Some((size, _)) if size != copied => Err(file_error("unreadable")),
@@ -359,7 +368,7 @@ fn decode_original(
 ) -> Result<ImagePreview, PreviewError> {
     let unreadable = || file_error("unreadable");
     let tier = tier.min(MAX_SIDE);
-    let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|_| unreadable())?;
+    let reader = ImageReader::new(Cursor::new(bytes.as_slice())).with_guessed_format().map_err(|_| unreadable())?;
     if reader.format().is_none() {
         let start = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
         if !start.contains("<svg") || svg_reads_files(&bytes) {
@@ -378,22 +387,59 @@ fn decode_original(
         // A drawing has no pixels of its own to stop at.
         return Ok(ImagePreview { image, span: f32::INFINITY, whole: false });
     }
+    decode_bitmap(reader, tier).map(|(image, _)| image)
+}
+
+pub fn note_bitmap_size(natural: [u32; 2], room: u16, scale: f32, pixels: u32) -> [u32; 2] {
+    let [w, h] = natural;
+    let fit = f32::from(room.max(1)).min(w as f32) / w as f32;
+    let long = w.max(h);
+    let wanted = ((long as f32 * fit * scale).ceil() as u32).div_ceil(128).saturating_mul(128);
+    let quota = (f64::from(pixels) * f64::from(long) / f64::from(w.min(h))).sqrt() as u32;
+    let tier = wanted.min(MAX_SIDE).min(long).min(quota).max(1);
+    natural.map(|side| (side * tier / long).max(1))
+}
+
+pub fn note_bitmap(bytes: &[u8], room: u16, scale: f32, pixels: u32) -> Result<(Arc<RenderImage>, [u32; 2]), PreviewError> {
+    if bytes.len() as u64 > MAX_NOTE_IMAGE_BYTES {
+        return Err(file_error("too_large"));
+    }
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| file_error("unreadable"))?;
+    let mut image = decode_source(reader)?;
+    let natural = [image.width(), image.height()];
+    let [w, h] = note_bitmap_size(natural, room, scale, pixels);
+    if [w, h] != natural {
+        image = image.resize_exact(w, h, FilterType::CatmullRom);
+    }
+    Ok((render_image(image.into_rgba8()), natural))
+}
+
+fn decode_source(mut reader: ImageReader<Cursor<&[u8]>>) -> Result<DynamicImage, PreviewError> {
+    let unreadable = || file_error("unreadable");
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(|_| unreadable())?;
+    if decoder.total_bytes() > 256 * 1024 * 1024 {
+        return Err(file_error("too_large"));
+    }
     let orientation = decoder.orientation().map_err(|_| unreadable())?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(|_| unreadable())?;
     image.apply_orientation(orientation);
-    let natural = image.width();
-    let whole = natural.max(image.height()) <= tier;
+    Ok(image)
+}
+
+fn decode_bitmap(reader: ImageReader<Cursor<&[u8]>>, tier: u32) -> Result<(ImagePreview, [f32; 2]), PreviewError> {
+    let mut image = decode_source(reader)?;
+    let natural = [image.width() as f32, image.height() as f32];
+    let whole = natural[0].max(natural[1]) <= tier as f32;
     if !whole {
         image = image.resize(tier, tier, FilterType::CatmullRom);
     }
-    let span = natural as f32 / image.width().max(1) as f32;
-    Ok(ImagePreview { image: render_image(image.into_rgba8()), span, whole })
+    let span = natural[0] / image.width().max(1) as f32;
+    Ok((ImagePreview { image: render_image(image.into_rgba8()), span, whole }, natural))
 }
 
 /// Reads one bounded HTML or video snapshot. A stale request skips decode, but keeps its

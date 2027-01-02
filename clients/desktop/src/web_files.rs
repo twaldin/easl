@@ -183,6 +183,86 @@ fn image(path: &Path) -> bool {
     path.to_str().and_then(file_open::media) == Some(file_open::Media::Image)
 }
 
+pub(super) fn note_path(source: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let path = if let Some(url) = source.strip_prefix("file://") {
+        if !url.starts_with('/') && !url.starts_with("localhost/") {
+            return None;
+        }
+        media_file(source)?
+    } else if source.contains('%') {
+        let url = format!("file:///{source}");
+        if let Some(decoded) = media_file(&url) {
+            let mut decoded = decoded.into_owned();
+            decoded.remove(0);
+            decoded.into()
+        } else {
+            source.into()
+        }
+    } else {
+        source.into()
+    };
+    (!path.is_empty() && !path.starts_with(['~', '\\']) && !path.starts_with("//") && !path.contains(':')
+        && !path.chars().any(char::is_control) && image(Path::new(path.as_ref()))).then_some(path)
+}
+
+pub(super) enum NoteImage {
+    Missing,
+    Unchanged,
+    Bytes(Vec<u8>, String),
+}
+
+#[cfg(unix)]
+fn local_note_bytes(root: &str, path: &Path, limit: u64, known: Option<&str>) -> Option<NoteImage> {
+    let root = fs::canonicalize(root).ok()?;
+    let candidate = fs::canonicalize(root.join(path)).ok()?;
+    if !image(&candidate) || !candidate.starts_with(&root) && !(path.is_absolute()
+        && [env::temp_dir(), "/tmp".into(), "/var/tmp".into()].iter()
+            .any(|dir| fs::canonicalize(dir).is_ok_and(|dir| candidate.starts_with(dir))))
+    {
+        return None;
+    }
+    let (file, place) = opened(&candidate).ok()?;
+    if place != candidate {
+        return None;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().ok()?;
+    let size = metadata.len();
+    if size > limit {
+        return None;
+    }
+    let stamp = format!("{size} {}:{} {}:{} {}:{}", metadata.dev(), metadata.ino(),
+        metadata.mtime(), metadata.mtime_nsec(), metadata.ctime(), metadata.ctime_nsec());
+    if known == Some(stamp.as_str()) {
+        return Some(NoteImage::Unchanged);
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(NoteImage::Bytes(bytes, stamp))
+}
+
+pub(super) async fn note_image_bytes(
+    link: &Link, root: &str, source: &str, limit: u64, known: Option<&str>,
+) -> Result<NoteImage, PreviewError> {
+    let Some(path) = note_path(source) else { return Ok(NoteImage::Missing) };
+    match link {
+        #[cfg(unix)]
+        Link::Socket(_) => Ok(local_note_bytes(root, Path::new(path.as_ref()), limit, known).unwrap_or(NoteImage::Missing)),
+        Link::Relay(relay) if relay.ssh_endpoint().is_some() => {
+            let mut bytes = Vec::new();
+            let file = HostFile { board: root, root, path: &path };
+            match copy_host_file(link, file, limit, &mut bytes, |_, stamp| known != Some(stamp), |_, _| {}).await {
+                Ok(Some((_, stamp))) => Ok(NoteImage::Bytes(bytes, stamp)),
+                Ok(None) => Ok(NoteImage::Unchanged),
+                Err(PreviewError::Transport(TransportError::Server { code, .. }))
+                    if matches!(code.as_str(), "not_found" | "too_large" | "refused") => Ok(NoteImage::Missing),
+                Err(error) => Err(error),
+            }
+        }
+        Link::Relay(_) => Ok(NoteImage::Missing),
+    }
+}
+
 fn missing(error: PreviewError) -> Missing {
     match error {
         PreviewError::Transport(TransportError::Server { code, .. }) => match code.as_str() {
@@ -312,6 +392,41 @@ mod tests {
             let disguised = dir.path().join("disguised.png");
             std::os::unix::fs::symlink(dir.path().join("secret.mp4"), &disguised).unwrap();
             assert!(page(disguised.to_str().unwrap()).is_err(), "a link's name passed for an image");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn note_images_use_the_board_root_and_reject_relative_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("board");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("chart 1.png"), b"chart").unwrap();
+        fs::write(dir.path().join("other.png"), b"other").unwrap();
+        std::os::unix::fs::symlink("../other.png", root.join("other.png")).unwrap();
+        let ssh = dir.path().join("ssh");
+        crate::terminal_pty::tests::script(&ssh, "#!/bin/sh\nfor command; do :; done\nexec /bin/sh -c \"$command\"\n");
+        let root = root.to_str().unwrap();
+        let local = Link::Socket(dir.path().join("unused.sock"));
+        let remote = Link::Relay(easl_desktop::Relay::ssh(ssh.to_str().unwrap(), "fixture", None).unwrap());
+        for link in [local, remote] {
+            let get = |source: &str| smol::block_on(note_image_bytes(&link, root, source, 5, None)).unwrap();
+            let NoteImage::Bytes(bytes, stamp) = get("chart%201.png") else { panic!("missing chart") };
+            assert_eq!(bytes, b"chart");
+            assert!(matches!(get(&format!("file://{root}/chart%201.png")), NoteImage::Bytes(bytes, _) if bytes == b"chart"));
+            assert!(matches!(smol::block_on(note_image_bytes(&link, root, "chart%201.png", 5, Some(&stamp))),
+                Ok(NoteImage::Unchanged)));
+            fs::write(Path::new(root).join("chart 1.png"), b"later").unwrap();
+            assert!(matches!(smol::block_on(note_image_bytes(&link, root, "chart%201.png", 5, Some(&stamp))),
+                Ok(NoteImage::Bytes(bytes, _)) if bytes == b"later"));
+            fs::write(Path::new(root).join("chart 1.png"), b"chart").unwrap();
+            for refused in ["../other.png", "%2e%2e/other.png", "other.png", "missing.png",
+                "https://fixture/chart.png", "file://fixture/chart.png"]
+            {
+                assert!(matches!(get(refused), NoteImage::Missing), "{refused}");
+            }
+            fs::write(Path::new(root).join("large.png"), b"123456").unwrap();
+            assert!(matches!(get("large.png"), NoteImage::Missing));
         }
     }
 
