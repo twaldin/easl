@@ -70,6 +70,24 @@ struct SurfaceFrameFlowTests {
         #expect(flow.next == 1)
     }
 
+    @Test func aLinkIsFastWhileTwoOfItsLastThreeFramesAreAcknowledgedSoon() {
+        var flow = SurfaceFrameFlow(adaptive: true)
+        _ = flow.acknowledge(0, at: 0)
+        var frame = 0
+        func fast(after elapsed: Double, refinement: Bool = false) -> Bool {
+            frame += 1
+            _ = flow.publish(frame, refinement: refinement, at: Double(frame))
+            _ = flow.acknowledge(frame, at: Double(frame) + elapsed)
+            return flow.isFast
+        }
+        #expect([0.12, 0.01, 0.01].map { fast(after: $0) } == [false, false, true])
+        #expect(fast(after: 0.5, refinement: true))
+        // One slow frame is a hiccup, a second one a slow link, though its pictures stay JPEG.
+        #expect([0.07, 0.07, 0.07].map { fast(after: $0) } == [true, false, false])
+        #expect(flow.mode == .jpeg)
+        #expect([0.01, 0.01].map { fast(after: $0) } == [false, true])
+    }
+
     @Test func decodedWarmFramesMeasureTheLinkWithoutColdDecoderBias() {
         var fast = SurfaceFrameFlow(adaptive: true)
         #expect(fast.acknowledge(0, at: 100) == .granted)

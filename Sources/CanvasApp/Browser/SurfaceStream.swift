@@ -85,6 +85,8 @@ final class SurfaceStream {
 
     var captureFormat: SurfaceFormat { format == .h264 && flow.mode == .jpeg ? .jpeg : format }
 
+    var isFast: Bool { flow.isFast }
+
     var holdsInput: Bool { heldButton != nil || !heldKeys.isEmpty }
 
     func markDelivered(_ seq: Int) {

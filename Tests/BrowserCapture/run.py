@@ -45,6 +45,7 @@ def main():
     parser.add_argument("--executable", type=pathlib.Path, help="Run this earlier link of the harness instead of linking it now.")
     parser.add_argument("--link-only", type=pathlib.Path, help="Link the harness to this path and stop.")
     parser.add_argument("--measure", type=int, default=0, metavar="N", help="Print costs and delays, N samples each, instead of checking.")
+    parser.add_argument("--ack", type=int, default=0, metavar="MS", help="How long the JPEG viewer takes to acknowledge a frame once its stream is open.")
     parser.add_argument("--cases", default="", help="Measure only these, separated by commas.")
     args = parser.parse_args()
     if platform.system() != "Darwin":
@@ -64,6 +65,7 @@ def main():
         environment["EASL_NO_ACTIVATE"] = "1"
         environment["EASL_CAPTURE_SAMPLES"] = str(args.measure)
         environment["EASL_CAPTURE_CASES"] = args.cases
+        environment["EASL_CAPTURE_ACK"] = str(args.ack)
         environment.pop("EASL_ROOT", None)
         # WebKit reads files beside the page only.
         pages = pathlib.Path(temporary) / "pages"
@@ -71,7 +73,7 @@ def main():
         shutil.copy(root / "Tests/BrowserCapture/Fixtures/page.html", pages)
         shutil.copy(root / "Tests/VideoPlayback/Fixtures/h264-aac.mp4", pages / "video.mp4")
         subprocess.run([str(executable), str(pages)], cwd=root, env=environment,
-                       check=True, timeout=3000 if args.measure else 120)
+                       check=True, timeout=3000 if args.measure else 240)
 
 
 if __name__ == "__main__":

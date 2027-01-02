@@ -18,12 +18,16 @@ public struct SurfaceFrameFlow: Sendable {
     public private(set) var state: State = .outstanding(frame: 0, refinement: false, sentAt: nil)
     public private(set) var mode: SurfaceLinkMode
     private var superseded: Int?
-    private var probeFrames = 0
-    private var fastestAcknowledgement = TimeInterval.infinity
+    /// How long the last three frames took to be acknowledged, without refinements.
+    private var recent: [TimeInterval] = []
 
     public init(adaptive: Bool) {
         mode = adaptive ? .probing : .video
     }
+
+    /// Whether the link has room for pictures nobody waits for: a frame's slot is soon free again.
+    /// Unlike `mode` it follows the link.
+    public var isFast: Bool { recent.count { $0 < 0.04 } >= 2 }
 
     public var next: Int? {
         if case .granted(let next) = state { return next }
@@ -35,10 +39,9 @@ public struct SurfaceFrameFlow: Sendable {
         case .outstanding(let sent, let refinement, let sentAt):
             guard frame <= sent else { return .invalid }
             guard frame == sent else { return .stale }
-            if mode == .probing, !refinement, let sentAt {
-                probeFrames += 1
-                fastestAcknowledgement = min(fastestAcknowledgement, now - sentAt)
-                if probeFrames == 3 { mode = fastestAcknowledgement < 0.04 ? .jpeg : .video }
+            if !refinement, let sentAt {
+                recent = recent.suffix(2) + [now - sentAt]
+                if mode == .probing, recent.count == 3 { mode = recent.contains { $0 < 0.04 } ? .jpeg : .video }
             }
             state = .granted(next: sent + 1)
             superseded = nil

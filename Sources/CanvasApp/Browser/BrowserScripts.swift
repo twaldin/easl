@@ -23,6 +23,18 @@ enum BrowserScripts {
     /// Prefix for calls into the helper: installs it first on documents that loaded before the
     /// user script could run (the initial about:blank, pages restored from the back cache).
     static let ensure = "if (!window.__canvasCmux) {\n\(source)\n}\n"
+    /// Has WebKit work out where the page's animations are, which it leaves to the compositor for
+    /// `transform` and its like: a snapshot shows them as they were the last time it did. An
+    /// animation of nothing asks for it, so none of the page's own is touched, and the page can't
+    /// find it. WebKit keeps each one it is given, so a document gets one for good. Frames of
+    /// other sites are out of reach.
+    static let tick = """
+    const documents = [document];
+    for (const page of documents) {
+        (page.canvasTick ??= new Animation(null, page.timeline)).cancel();
+        for (const frame of page.getElementsByTagName('iframe')) if (frame.contentDocument) documents.push(frame.contentDocument);
+    }
+    """
 
     static let source = #"""
     (() => {

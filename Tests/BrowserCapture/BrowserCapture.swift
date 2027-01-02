@@ -54,7 +54,7 @@ private actor Viewer {
     }
 
     private let connection: EaslConnection
-    private let delay: Duration
+    private var delay: Duration
     private var stream = ""
     private var pageWidth = 1.0
     private var video = SurfaceVideoDecoder()
@@ -68,6 +68,9 @@ private actor Viewer {
         connection = EaslConnection(.unixSocket(path))
         self.delay = delay
     }
+
+    /// The link changes under the stream, which keeps the coding it chose at first.
+    func acknowledge(after delay: Duration) { self.delay = delay }
 
     func open(board: BoardID, tile: ObjectID) async throws {
         let events = connection.events()
@@ -305,6 +308,8 @@ func easlBrowserCaptureMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMu
 @MainActor
 private enum BrowserCapture {
     static func main() {
+        // A run that is ended for taking too long still shows how far it came.
+        setvbuf(stdout, nil, _IOLBF, 0)
         let app = CanvasApplication.shared
         Task { @MainActor in
             do {
@@ -325,6 +330,7 @@ private enum BrowserCapture {
         NSApplication.shared.finishLaunching()
         let page = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("page.html")
         let samples = Int(environment["EASL_CAPTURE_SAMPLES"] ?? "") ?? 0
+        let later = Duration.milliseconds(Int(environment["EASL_CAPTURE_ACK"] ?? "") ?? 0)
         for (mode, delay) in [("jpeg", Duration.zero), ("video", .milliseconds(60))] {
             let host = try await Host(root: URL(fileURLWithPath: home).appendingPathComponent(mode), page: page)
             let viewer = Viewer(path: host.path, delay: delay)
@@ -333,6 +339,7 @@ private enum BrowserCapture {
             // The link probe's three, then the first of the kind it chose.
             try await until("\(mode) frames arrive") { await viewer.shown.count >= 4 }
             if samples > 0 {
+                if mode == "jpeg" { await viewer.acknowledge(after: later) }
                 try await measure(mode, host, viewer, samples: samples)
             } else {
                 try await regress(mode, host, viewer)
@@ -413,12 +420,29 @@ private enum BrowserCapture {
                 }
             }
         }
-        for name in ["canvas", "transform", "colour", "video"] where wanted(name) {
+        // The same while the compositor runs an animation, which has the page drawn all along.
+        for name in ["clickSpinning", "quietSpinning"] where wanted(name) {
+            try await host.script("answersAfter = 0; start('transform'); 1")
+            for _ in 0..<samples {
+                try await rest(1500...2500)
+                _ = try await change(mode, name, host, viewer, colour: next()) {
+                    if name == "clickSpinning" { try await viewer.send(press) } else { try await host.script("apply(); 1") }
+                }
+            }
+            try await host.script("stop(); 1")
+        }
+        for name in ["canvas", "transform", "framed", "unseen", "colour", "video"] where wanted(name) {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
             _ = try await interval(mode, name, host, viewer, seconds: 5)
             try await host.script("stop(); 1")
             try await Task.sleep(for: .seconds(1))
+        }
+        if wanted("transformUnused") {
+            try await host.script("start('transform'); 1")
+            try await Task.sleep(for: .seconds(62))
+            _ = try await interval(mode, "transformUnused", host, viewer, seconds: 10)
+            try await host.script("stop(); 1")
         }
         if wanted("hover") {
             async let hovering: Void = hover(viewer, seconds: 6)
@@ -505,13 +529,30 @@ private enum BrowserCapture {
             try await Task.sleep(for: .seconds(1.5))
             _ = try await change(mode, name, host, viewer, colour: next()) { try await host.script("paint['\(name)'](); 1") }
         }
-        // Not `transform`: a compositor's animation stands still in WebKit's snapshots.
-        for name in ["canvas", "colour", "video"] {
+        for name in ["canvas", "colour", "video", "transform", "framed"] {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
+            try await host.script("watch(); 1")
             let moving = try await interval(mode, name, host, viewer, seconds: 3)
-            guard moving.pictures >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent as \(moving.pictures) pictures in 3 s") }
+            // Animations the compositor runs: WebKit is asked where they are, at a rate of our own,
+            // and only for a viewer whose link has room for it.
+            let compositor = name == "transform" || name == "framed"
+            guard compositor && mode == "video" ? moving.pictures <= 2 : moving.pictures >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent as \(moving.pictures) pictures in 3 s") }
+            if compositor {
+                guard moving.captures <= 40 else { throw Failure(description: "\(mode): a moving \(name) was drawn \(moving.captures) times in 3 s") }
+                guard try await host.script("undisturbed()") == 1 else { throw Failure(description: "\(mode): the page can tell that its \(name) was drawn") }
+            }
             try await host.script("stop(); 1")
+        }
+        if mode == "jpeg" {
+            // A link that was fast when the stream opened and isn't any more.
+            await viewer.acknowledge(after: .milliseconds(80))
+            try await host.script("start('transform'); 1")
+            try await Task.sleep(for: .seconds(2))
+            let congested = try await interval(mode, "congested", host, viewer, seconds: 3)
+            guard congested.pictures <= 2 else { throw Failure(description: "\(mode): a moving transform took \(congested.pictures) frames of a slow link in 3 s") }
+            try await host.script("stop(); 1")
+            await viewer.acknowledge(after: .zero)
         }
         // WebKit scrolls in this process, without a paint to tell of it.
         async let scrolling: Void = scroll(viewer, seconds: 4)
