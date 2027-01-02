@@ -5,6 +5,7 @@ use super::web_engine::{Copied, Lease};
 use easl_desktop::{HostFile, Link, PreviewError, TransportError, copy_host_file, media_file};
 use gpui::SharedString;
 use std::{
+    borrow::Cow,
     env, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf, Prefix},
@@ -120,7 +121,7 @@ fn opened(path: &Path) -> Result<(fs::File, PathBuf), Missing> {
     #[cfg(unix)]
     // Opening a pipe would wait for its writer.
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path).map_err(|_| Missing::NotFound)?;
+    let file = options.open(literal(path)).map_err(|_| Missing::NotFound)?;
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(Missing::NotFound);
     }
@@ -129,10 +130,32 @@ fn opened(path: &Path) -> Result<(fs::File, PathBuf), Missing> {
 }
 
 /// Whether `path` may be opened. On Windows only one on a drive: to open `\\server\share` is to
-/// sign in to that server, and `\\.\name` is a device.
+/// sign in to that server, and `\\.\name` is a device. `C:name` is wherever this app is on that drive.
 pub(super) fn on_a_drive(path: &Path) -> bool {
-    !cfg!(windows) || matches!(path.components().next(), Some(Component::Prefix(prefix))
-        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    let mut parts = path.components();
+    !cfg!(windows) || matches!(parts.next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) && parts.next() == Some(Component::RootDir)
+}
+
+/// The whole path `path` in the form in which Windows takes every name for a file's. As paths are
+/// usually written, `CON`, `COM1` and the like are devices in any folder before Windows 11, and `NUL`
+/// still is.
+fn literal(path: &Path) -> Cow<'_, Path> {
+    let mut parts = path.components();
+    let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) = (parts.next(), parts.next()) else { return path.into() };
+    let Prefix::Disk(drive) = prefix.kind() else { return path.into() };
+    // That form has no `.`, `..` or `/`.
+    let mut names = Vec::new();
+    for part in parts {
+        match part {
+            Component::Normal(name) => names.push(name),
+            Component::ParentDir => drop(names.pop()),
+            _ => {}
+        }
+    }
+    let mut whole = std::ffi::OsString::from(format!(r"\\?\{}:\", char::from(drive)));
+    whole.push(names.join(std::ffi::OsStr::new(r"\")));
+    PathBuf::from(whole).into()
 }
 
 fn small_text(path: &Path) -> Option<String> {
@@ -157,7 +180,7 @@ fn repository(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     // What these two files name may be anywhere.
-    let real = |path: PathBuf| on_a_drive(&path).then(|| fs::canonicalize(path).ok())?;
+    let real = |path: PathBuf| on_a_drive(&path).then(|| fs::canonicalize(literal(&path)).ok())?;
     let git = real(link.parent()?.join(small_text(&link)?.strip_prefix("gitdir:")?.trim()))?;
     let listed = real(git.join(small_text(&git.join("gitdir"))?.trim()))?;
     let worktrees = git.parent()?;
@@ -170,8 +193,8 @@ fn real_root(board: &str, root: &str) -> Result<PathBuf, Missing> {
     if !on_a_drive(Path::new(board)) || !on_a_drive(Path::new(root)) {
         return Err(Missing::Refused);
     }
-    let board = fs::canonicalize(board).map_err(|_| Missing::NotFound)?;
-    let root = fs::canonicalize(root).map_err(|_| Missing::NotFound)?;
+    let board = fs::canonicalize(literal(Path::new(board))).map_err(|_| Missing::NotFound)?;
+    let root = fs::canonicalize(literal(Path::new(root))).map_err(|_| Missing::NotFound)?;
     if root.starts_with(&board) || repository(&root).is_some_and(|shared| repository(&board) == Some(shared)) {
         Ok(root)
     } else {
@@ -350,6 +373,29 @@ fn megabytes(bytes: u64) -> SharedString {
     format!("{} MB", bytes.div_ceil(1024 * 1024)).into()
 }
 
+/// A new file for a copy of a video, open twice: to serve it and to fill it. It is gone once both
+/// are closed, which the end of this app does too.
+#[cfg(unix)]
+fn scratch(dir: &Path) -> io::Result<(fs::File, fs::File)> {
+    let name = dir.join("video");
+    let _ = fs::remove_file(&name);
+    let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&name)?;
+    fs::remove_file(&name)?;
+    Ok((file.try_clone()?, file))
+}
+
+/// Older Windows, and FAT, keep a removed file's name until its last handle closes, and
+/// until then neither take another file of that name nor let its folder go. So each copy has its own
+/// name, outside the browser's directory, and Windows removes it.
+#[cfg(windows)]
+fn scratch(_: &Path) -> io::Result<(fs::File, fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    let name = env::temp_dir().join(super::composer::submission_id().replace("sub_", "easl-video-"));
+    let file = fs::OpenOptions::new().read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(name)?;
+    Ok((file.try_clone()?, file))
+}
+
 /// The video at `path` of the board in `root`. From an SSH host it is copied first, which `label`
 /// follows, unless the last copy is of that very file.
 pub(super) async fn video_file(
@@ -371,13 +417,8 @@ pub(super) async fn video_file(
     }
     let from = (link.clone(), board.0.to_owned(), board.1.map(str::to_owned), path.to_owned());
     let last = lease.copied().lock().unwrap().clone().filter(|copied| copied.from == from);
-    let name = lease.dir().join("video");
-    let opened = smol::unblock(move || {
-        let _ = fs::remove_file(&name);
-        let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&name)?;
-        fs::remove_file(&name)?;
-        Ok::<_, io::Error>((file.try_clone()?, file))
-    }).await;
+    let dir = lease.dir().to_owned();
+    let opened = smol::unblock(move || scratch(&dir)).await;
     let (file, to) = opened.map_err(|_| "No room for video")?;
     let mut to = smol::Unblock::new(to);
     let (mut shown, mut size) = (None, 0);
@@ -494,6 +535,51 @@ mod tests {
         let url = format!("file:///{}", dir.path().join("a.mp4").to_str().unwrap().replace('\\', "/"));
         let file = smol::block_on(video_file(&Link::Relay(link), ("brd", None), root, &url, &lease, 100, |_| ()));
         assert!(file.is_ok(), "{url}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let real = real_root(root, root).unwrap();
+        assert!(matches!(confined(&real, Path::new("C:a.mp4")), Err(Missing::Refused)));
+        assert!(matches!(real_root(root, "C:"), Err(Missing::Refused)));
+    }
+
+    /// Windows 11 still takes `NUL` in any folder for the device, and Windows 10 all of these.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_named_as_a_device_is_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let real = real_root(root, root).unwrap();
+        fs::create_dir_all(real.join("sub").join("NUL")).unwrap();
+        for name in ["NUL", "CON", "COM1", "aux.mp4"] {
+            // `real` is verbatim, so this makes a file of that name.
+            fs::write(real.join(name), "file").unwrap();
+            let path = format!("{}/sub/../{name}", root.replace('\\', "/"));
+            for file in [confined(&real, Path::new(&path)), page_file(root, root, &format!("/{path}"))] {
+                let file = file.unwrap_or_else(|_| panic!("{path}"));
+                assert_eq!(file.read(0, file.size()).unwrap(), b"file", "{path}");
+            }
+        }
+        assert!(real_root(root, &format!(r"{root}\sub\NUL")).is_ok(), "a root of that name");
+    }
+
+    /// As where a removed file keeps its name until it is closed: see `scratch`.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_of_a_video_leaves_room_for_the_next_and_lets_the_browsers_directory_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = dir.path().join("browser");
+        fs::create_dir(&browser).unwrap();
+        let first = scratch(&browser).unwrap();
+        let second = scratch(&browser).expect("a second copy while the first is open");
+        let names = [&first, &second].map(|copy| place(&copy.0, Path::new("")).unwrap());
+        fs::remove_dir(&browser).expect("the directory goes while the copies are open");
+        drop((first, second));
+        assert!(names.iter().all(|name| !name.exists()), "{names:?}");
     }
 
     #[cfg(unix)]

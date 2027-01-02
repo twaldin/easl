@@ -163,8 +163,8 @@ struct Running {
     browsers: Vec<(Sender<()>, Receiver<()>)>,
 }
 
-/// A video copied here from another host. Its file has no name any more, so it is gone once the
-/// browser ends and nothing plays it, even after a crash.
+/// A video copied here from another host. Its file is gone once the browser ends and nothing plays
+/// it, even after a crash: see `web_files::scratch`.
 #[derive(Clone)]
 pub(super) struct Copied {
     /// The host, the board, its opening there, and the path.
