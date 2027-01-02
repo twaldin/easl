@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.22
+
+**Fixed**
+- The machine menu shows folder paths beside boards with the same name, so you can tell them apart before switching.
+
 ## desktop-v0.3.21
 
 **Fixed**

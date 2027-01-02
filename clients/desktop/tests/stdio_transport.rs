@@ -1871,6 +1871,7 @@ fn opening_replacement_and_switch_retire_queued_edits(listener: &TcpListener) {
         host.switch(OpenBoard {
             id: OTHER.into(),
             title: "Other".into(),
+            root: None,
             objects: None,
         })
         .unwrap();

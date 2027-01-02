@@ -104,6 +104,8 @@ pub struct OpenBoard {
     pub id: String,
     /// The host's title for it, else the last part of its root, else its ID.
     pub title: String,
+    /// The folder on the host, when supplied by the host.
+    pub root: Option<String>,
     /// How many objects it holds, if the host says.
     pub objects: Option<u64>,
 }

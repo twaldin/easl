@@ -94,7 +94,7 @@ impl Tab {
     }
 
     fn listed(&self) -> BoardTarget {
-        BoardTarget::Listed(OpenBoard { id: self.key.board.clone(), title: self.title.clone(), objects: None })
+        BoardTarget::Listed(OpenBoard { id: self.key.board.clone(), title: self.title.clone(), root: None, objects: None })
     }
 
     fn unavailable(&mut self, closed: bool) {
@@ -1313,7 +1313,7 @@ impl Viewer {
         }
         let link = tab.key.link.clone();
         let host = tab.host.clone();
-        let board = OpenBoard { id: tab.key.board.clone(), title: tab.title.clone(), objects: None };
+        let board = OpenBoard { id: tab.key.board.clone(), title: tab.title.clone(), root: None, objects: None };
         let explicit = tab.explicit;
         self.leave_tile(window, cx);
         let draining = self.park_stroke_queue();
@@ -1958,7 +1958,7 @@ mod tests {
                 .map(|(socket, board)| BoardKey { link: Link::Socket(socket.clone()), board: board.into() });
             let mut left = false;
             with_tabs_of(dir.path(), move |viewer, window, cx| {
-                viewer.target = BoardTarget::Listed(OpenBoard { id: "brd_a".into(), title: "A".into(), objects: None });
+                viewer.target = BoardTarget::Listed(OpenBoard { id: "brd_a".into(), title: "A".into(), root: None, objects: None });
                 let link = keys[0].link.clone();
                 viewer.board_tabs.tabs = keys.map(|key| Tab::new(key, None, String::new(), false)).into();
                 viewer.connect_link(link, window, cx);

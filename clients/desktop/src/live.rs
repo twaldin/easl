@@ -2630,6 +2630,7 @@ impl BoardInfo {
         OpenBoard {
             id: self.board,
             title,
+            root: self.root,
             objects: self.objects,
         }
     }

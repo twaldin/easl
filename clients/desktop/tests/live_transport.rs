@@ -1762,10 +1762,11 @@ async fn connect(
     (Peer(BufReader::new(stream)), updates, host, answers, worker)
 }
 
-fn open_board(id: &str, title: &str, objects: Option<u64>) -> OpenBoard {
+fn open_board(id: &str, title: &str, root: Option<&str>, objects: Option<u64>) -> OpenBoard {
     OpenBoard {
         id: id.into(),
         title: title.into(),
+        root: root.map(str::to_owned),
         objects,
     }
 }
@@ -1791,9 +1792,9 @@ fn listing() -> Value {
 /// title, else the last part of its root, else its ID.
 fn open_boards() -> [OpenBoard; 3] {
     [
-        open_board(BOARD, "live", Some(7)),
-        open_board(OTHER, "Other", None),
-        open_board("brd_root", "brd_root", Some(0)),
+        open_board(BOARD, "live", Some("/work/live/"), Some(7)),
+        open_board(OTHER, "Other", Some("/work/other"), None),
+        open_board("brd_root", "brd_root", Some("/"), Some(0)),
     ]
 }
 
@@ -1909,7 +1910,7 @@ fn a_new_board_opens_on_the_existing_link_but_selection_is_explicit() {
         }}))
         .await;
         let Opened { board, worktree, region } = opened.await.unwrap();
-        assert_eq!((&board, worktree, region), (&open_board(BOARD, "New Board", Some(0)), None, None));
+        assert_eq!((&board, worktree, region), (&open_board(BOARD, "New Board", Some(ROOT), Some(0)), None, None));
 
         let mut listed = Box::pin(host.list());
         assert!(future::poll_once(&mut listed).await.is_none());
@@ -1969,7 +1970,7 @@ fn restore_refusals_precede_selection_and_a_refused_open_can_be_retried() {
         let id = peer.expect_list().await;
         peer.send(json!({"id": id, "ok": true, "result": listing}))
             .await;
-        assert_eq!(listed.await.unwrap(), [open_board(BOARD, BOARD, None)]);
+        assert_eq!(listed.await.unwrap(), [open_board(BOARD, BOARD, None, None)]);
         assert!(updates.is_empty());
 
         let mut refused = Box::pin(host.open_board(ROOT.into()));
@@ -2000,7 +2001,7 @@ fn restore_refusals_precede_selection_and_a_refused_open_can_be_retried() {
         }}))
         .await;
         assert_eq!(repaired.await.unwrap(), Opened {
-            board: open_board(OTHER, "unreadable", Some(3)),
+            board: open_board(OTHER, "unreadable", Some(ROOT), Some(3)),
             worktree: Some(Worktree { path: "/scratch/fees".into(), branch: None }),
             region: Some("obj_fees".into()),
         });
@@ -2561,7 +2562,7 @@ fn seen_uses_the_exact_marker_and_keeps_the_hosts_answer_after_refusal() {
         let (mut peer, updates, host, _answers, worker) = connect(
             &mut follower,
             &listener,
-            BoardTarget::Listed(open_board(BOARD, "Live", None)),
+            BoardTarget::Listed(open_board(BOARD, "Live", None, None)),
         )
         .await;
         peer.subscribe_host().await;
@@ -2675,7 +2676,7 @@ fn seen_does_not_send_the_rest_of_a_batch_to_a_reopened_or_switched_board() {
         assert!(reopened.terminal("obj_agent").unwrap().terminal_needs_seen());
         assert_eq!(host.seen(epoch, vec![seen()]).await.refused, vec![seen()]);
 
-        let _answers = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        let _answers = host.switch(open_board(OTHER, "Other", None, None)).unwrap();
         assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Selected(Some(board))
             if board.id == OTHER));
         peer.expect_get_of(OTHER).await;
@@ -2910,7 +2911,7 @@ fn a_switch_reads_the_board_picked_on_the_links_one_subscription() {
         peer.expect_get().await;
         peer.snapshot(BOARD, 5, false).await;
         let first = next_scene(&updates).await;
-        let _answers = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        let _answers = host.switch(open_board(OTHER, "Other", None, None)).unwrap();
         assert!(matches!(
             updates.recv().await.unwrap(),
             BoardUpdate::Selected(Some(board)) if board.id == OTHER
@@ -2937,7 +2938,7 @@ fn a_switch_reads_the_board_picked_on_the_links_one_subscription() {
         let (mut peer, updates, _host, _answers, worker) = connect(
             &mut follower,
             &listener,
-            BoardTarget::Listed(open_board(OTHER, "Other", None)),
+            BoardTarget::Listed(open_board(OTHER, "Other", None, None)),
         )
         .await;
         peer.subscribe_host().await;
@@ -2975,7 +2976,7 @@ fn a_board_closed_since_it_was_listed_shows_nothing_until_it_opens() {
         peer.snapshot(BOARD, 1, false).await;
         assert!(!next_scene(&updates).await.closed);
 
-        let _answers = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        let _answers = host.switch(open_board(OTHER, "Other", None, None)).unwrap();
         assert!(matches!(
             updates.recv().await.unwrap(),
             BoardUpdate::Selected(Some(_))
@@ -3027,7 +3028,7 @@ fn a_switch_lets_the_answer_on_the_wire_finish_and_unsends_the_rest() {
         );
         let mut queued = Box::pin(answers.submit(pick("later"), step()));
         assert!(future::poll_once(&mut queued).await.is_none());
-        let switched = host.switch(open_board(OTHER, "Other", None)).unwrap();
+        let switched = host.switch(open_board(OTHER, "Other", None, None)).unwrap();
         peer.answered("obj_a", 4).await;
         assert_eq!(sent.await.unwrap().rev, 4);
         assert!(matches!(queued.await, Err(TransportError::Unsent)));
@@ -3581,7 +3582,7 @@ mod previews {
                 "not_found",
             );
 
-            let _answers = host.switch(open_board(second, "Second", None)).unwrap();
+            let _answers = host.switch(open_board(second, "Second", None, None)).unwrap();
             assert!(matches!(
                 updates.recv().await.unwrap(),
                 BoardUpdate::Selected(Some(board)) if board.id == second
