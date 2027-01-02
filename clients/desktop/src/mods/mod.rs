@@ -247,7 +247,11 @@ impl Mods {
                 if !scan { self.refresh(&name, false); }
                 self.turn_off(&name);
             }
-            Ask::Reset => self.live.keys().cloned().collect::<Vec<_>>().iter().for_each(|name| self.turn_off(name)),
+            Ask::Reset => {
+                let names: Vec<_> = self.live.keys().chain(self.kept.keys().filter(|name| !self.live.contains_key(*name)))
+                    .cloned().collect();
+                for name in names { self.turn_off(&name); }
+            }
             _ => {}
         }
         if fresh && self.unsaved.is_some() {
@@ -431,18 +435,21 @@ impl Mods {
 
     fn is_off(&self, name: &str) -> bool {
         self.live.get(name).is_some_and(|live| {
-            self.kept.get(name).and_then(|kept| kept.off.as_deref()) == Some(live.source().unwrap_or_default())
+            self.kept.get(name).and_then(|kept| kept.off.as_deref())
+                .is_some_and(|off| off.is_empty() || live.source() == Some(off))
         })
     }
 
     fn turn_off(&mut self, name: &str) {
-        let Some(live) = self.live.get(name) else { return };
-        let file = live.source().unwrap_or_default().to_owned();
+        let live = self.live.get(name);
+        if live.is_none() && !self.kept.contains_key(name) { return; }
+        // An unreadable draft stays off even when its contents become available again.
+        let file = live.and_then(Live::source).unwrap_or_default().to_owned();
         self.keep(name, |kept| {
             kept.epoch = kept.epoch.wrapping_add(1);
             kept.off = Some(file);
         });
-        self.live.get_mut(name).unwrap().clear();
+        if let Some(live) = self.live.get_mut(name) { live.clear(); }
     }
 
     fn keep(&mut self, name: &str, change: impl FnOnce(&mut Kept)) {

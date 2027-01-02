@@ -440,6 +440,34 @@ fn a_reset_turns_mods_off_until_their_files_change_and_keeps_the_files() {
 }
 
 #[test]
+fn reset_keeps_an_unreadable_mod_off_when_its_draft_is_readable_again() {
+    let home = Home::new();
+    let mut mods = home.mods();
+    home.write("pen.js", &palette("Pen"));
+    mods.take(Ask::Read);
+    mods.take(allow(&only(&mods)));
+
+    let path = home.0.path().join(FOLDER).join("pen.js");
+    let backup = path.with_extension("bak");
+    fs::rename(&path, &backup).unwrap();
+    mods.take(Ask::Reset);
+    fs::rename(&backup, &path).unwrap();
+    mods.take(Ask::Read);
+    for shown in [only(&mods), only(&home.mods())] {
+        assert!(!shown.on && shown.panels.is_empty());
+    }
+
+    for i in 0..MODS { home.write(&format!("a{i:02}.js"), "export default {}"); }
+    mods.take(Ask::Reset);
+    fs::remove_file(path.with_file_name("a00.js")).unwrap();
+    mods.take(Ask::Read);
+    let pen = mods.shown().iter().find(|one| &*one.name == "pen").cloned().unwrap();
+    assert!(!pen.on && pen.panels.is_empty());
+    mods.take(Ask::Turn { name: "pen".into(), on: true });
+    assert_eq!(mods.shown().iter().find(|one| &*one.name == "pen").and_then(first).as_deref(), Some("Pen 0"));
+}
+
+#[test]
 fn code_reaches_nothing_outside_and_each_run_starts_anew() {
     let engine = Engine::new().unwrap();
     let text = |code: &str| {
@@ -525,7 +553,7 @@ fn the_guide_and_its_example_are_this_versions() {
         assert!(text.contains(env!("CARGO_PKG_VERSION")) && !text.contains("EASL_VERSION"));
     }
     assert!(types.contains("| \"drawTool\"") && types.contains("| \"object.create\"") && !types.contains("COMMANDS") && !types.contains("METHODS"));
-    let example = guide.split("```js\n").nth(1).and_then(|rest| rest.split("```").next()).unwrap();
+    let example = guide.split_once("```js").and_then(|(_, rest)| rest.split_once("```")).unwrap().0;
     home.write("pen.js", example);
     mods.take(Ask::Read);
     let one = only(&mods);
