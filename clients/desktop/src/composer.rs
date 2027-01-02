@@ -62,6 +62,7 @@ const MENTION_HOST_TOO_OLD: &str = "Update easl on the board's host to write men
 const MENTION_CONTEXT_TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
 const MENTION_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_PASTE_PENDING: &str = "Mentions are being pasted into the terminal.";
+const COMMAND_MENTIONS: &str = "Commands and shell escapes take no mentions. Remove the mentions to send; the draft was kept.";
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -107,7 +108,7 @@ impl Item {
             terminal: object.kind == Kind::Terminal,
             agent: object.runs_agent(),
             takes_mentions: object.takes_mentions(),
-            managed_omp: object.agent_report.as_ref().is_some_and(|report| report.kind.as_ref() == "omp-managed"),
+            managed_omp: object.managed_attach(),
             x: object.frame.x,
             y: object.frame.y,
         }
@@ -1091,6 +1092,19 @@ pub(super) struct Call {
     pub written: Vec<Staged>,
 }
 
+impl Call {
+    fn writes_managed_command(&self, scene: &Scene) -> bool {
+        !self.written.is_empty()
+            && self.params["board"].as_str() == Some(scene.board.as_str())
+            && self.params["text"].as_str().is_some_and(omp_command)
+            && self.params["target"].as_str().and_then(|id| scene.terminal(id)).is_some_and(BoardObject::managed_attach)
+    }
+}
+
+fn omp_command(text: &str) -> bool {
+    text.trim_start().starts_with(['/', '!', '$'])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CallKind {
     Epoch,
@@ -1107,6 +1121,7 @@ pub(super) enum Fault {
     Lost,
     /// The host answered with an error. Nothing in that answer is a delivery.
     Refused { code: String, message: String },
+    CommandMentions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1129,7 +1144,7 @@ enum TargetState {
     Pending,
     Checking,
     Delivered { receipt: String, legacy: bool },
-    Refused { detail: String },
+    Refused { detail: String, retryable: bool },
     Unknown,
     LegacyLost,
 }
@@ -1442,6 +1457,14 @@ impl Composer {
             self.drop_gone(scene);
             if !self.targets.is_empty() {
                 self.name_targets(scene, selected);
+            }
+            if self.in_use() || self.can_retry() {
+                for item in self.items.iter_mut().filter(|item| item.terminal) {
+                    if let Some(object) = scene.terminal(&item.id) {
+                        (item.agent, item.takes_mentions, item.managed_omp) =
+                            (object.runs_agent(), object.takes_mentions(), object.managed_attach());
+                    }
+                }
             }
         }
     }
@@ -2025,7 +2048,7 @@ impl Composer {
             if let Some(status) = self.status.get(&self.board)
                 && status.retry.as_ref().is_some_and(|ledger| {
                     ledger.borrow().targets.iter().all(|(id, state)| {
-                        !matches!(state, TargetState::Refused { .. }) || self.targets.contains(id)
+                        !matches!(state, TargetState::Refused { retryable: true, .. }) || self.targets.contains(id)
                     })
                 })
                 && self.restored.iter().any(|restored| implicit(restored) && restored.batch == status.lineage)
@@ -2043,9 +2066,15 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
-        if !self.tokens.is_empty() && self.targets.iter().all(|id| self.asks(id).is_some()) {
-            self.notice = Some("An answer takes no mentions. The draft was kept.".into());
-            return Err(());
+        if !self.tokens.is_empty() {
+            if self.targets.iter().all(|id| self.asks(id).is_some()) {
+                self.notice = Some("An answer takes no mentions. The draft was kept.".into());
+                return Err(());
+            }
+            if omp_command(self.input.text()) && self.targets.iter().any(|id| self.managed_target(id)) {
+                self.notice = Some(COMMAND_MENTIONS.into());
+                return Err(());
+            }
         }
         let draft = self.take_draft();
         let draft = Saved {
@@ -2142,14 +2171,23 @@ impl Composer {
         self.ready_to_send()?;
         let submitted = Rc::clone(self.status[&self.board].retry.as_ref().expect("retry ledger"));
         let mut ledger = submitted.borrow_mut();
-        let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (_, state))| {
-            if matches!(state, TargetState::Refused { .. }) {
-                *state = TargetState::Pending;
-                Some(index)
-            } else {
-                None
+        let command = !ledger.draft.tokens.is_empty() && omp_command(&ledger.draft.text);
+        let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (id, state))| {
+            if !matches!(state, TargetState::Refused { retryable: true, .. }) {
+                return None;
             }
+            if command && self.managed_target(id) {
+                *state = TargetState::Refused { detail: COMMAND_MENTIONS.into(), retryable: false };
+                return None;
+            }
+            *state = TargetState::Pending;
+            Some(index)
         }).collect();
+        if targets.is_empty() {
+            self.submitted = Some(Rc::clone(&submitted));
+            self.finish_batch(&mut ledger, false);
+            return Err(());
+        }
         let lineage = ledger.id;
         if std::mem::take(&mut ledger.restored) {
             if let Some(live) = &mut self.live {
@@ -2775,7 +2813,7 @@ impl Composer {
     /// Why each target that refused did, by its name on the board.
     fn failures(&self, targets: &[(String, TargetState)]) -> String {
         targets.iter().filter_map(|(target, state)| match state {
-            TargetState::Refused { detail } => {
+            TargetState::Refused { detail, .. } => {
                 let name = self.items.iter().find(|item| item.id == *target).map_or(target.as_str(), Item::name);
                 Some(format!("{name}: {detail}"))
             }
@@ -3094,24 +3132,31 @@ impl Composer {
         }
     }
 
+    fn managed_target(&self, id: &str) -> bool {
+        self.asks(id).is_none() && self.items.iter().any(|item| item.id == id && item.managed_omp)
+    }
+
     fn dispatch_calls(&mut self, epoch: Option<&str>) -> Vec<Call> {
         let Some(approved) = self.approved.take() else {
             return Vec::new();
         };
-        let ledger = self.submitted.as_ref().expect("approved draft").borrow();
-        let saved = &ledger.draft;
+        let handle = Rc::clone(self.submitted.as_ref().expect("approved draft"));
+        let mut ledger = handle.borrow_mut();
+        let Submission { draft: saved, targets, .. } = &mut *ledger;
+        let command = !saved.tokens.is_empty() && omp_command(&saved.text);
         let text = numbered(&saved.text);
         let mut calls = Vec::with_capacity(approved.targets.len());
         for index in approved.targets {
-            let target = &ledger.targets[index].0;
+            let (target, state) = &mut targets[index];
+            if command && self.managed_target(target) {
+                *state = TargetState::Refused { detail: COMMAND_MENTIONS.into(), retryable: false };
+                continue;
+            }
             let submission = epoch.map(|_| submission_id());
             let item = self.items.iter().find(|item| item.id == *target);
             // An agent that waits takes the text as its answer, alone.
             let answers = self.asks(target).is_some();
-            // An inline mention block would turn a command into prose before the host checks it.
-            let managed_command = item.is_some_and(|item| item.managed_omp)
-                && text.trim_start().starts_with(['/', '!', '$']);
-            let writes = item.is_some_and(|item| !item.takes_mentions) && !answers && !managed_command;
+            let writes = !saved.tokens.is_empty() && item.is_some_and(|item| !item.takes_mentions) && !answers;
             let staged = saved
                 .tokens
                 .iter()
@@ -3155,6 +3200,9 @@ impl Composer {
                 written: if writes { saved.tokens.clone() } else { Vec::new() },
             });
         }
+        if calls.is_empty() {
+            self.finish_batch(&mut ledger, false);
+        }
         calls
     }
 
@@ -3189,7 +3237,7 @@ impl Composer {
                 self.fail_before_dispatch("Not connected. The prompt was not sent.");
                 Vec::new()
             }
-            Err(Fault::Lost) | Err(Fault::Refused { .. }) => {
+            Err(Fault::Lost | Fault::Refused { .. } | Fault::CommandMentions) => {
                 self.fail_before_dispatch(
                     "Could not confirm safe prompt delivery (agent.prompt was not sent).",
                 );
@@ -3205,7 +3253,8 @@ impl Composer {
         let target = self.inflight[index].target;
         match result {
             Ok(value) => return self.settle_value(&mut ledger, index, &value, false),
-            Err(Fault::Unsent) => self.refuse(&mut ledger, index, "not sent".into()),
+            Err(Fault::Unsent) => self.refuse(&mut ledger, index, "not sent".into(), true),
+            Err(Fault::CommandMentions) => self.refuse(&mut ledger, index, COMMAND_MENTIONS.into(), false),
             Err(Fault::Lost) => {
                 if self.inflight[index].submission.is_some() {
                     return self.check_target(&mut ledger, index);
@@ -3218,7 +3267,7 @@ impl Composer {
                 } else {
                     format!("{code}: {message}")
                 };
-                self.refuse(&mut ledger, index, detail);
+                self.refuse(&mut ledger, index, detail, true);
             }
         }
         self.finish_batch(&mut ledger, false);
@@ -3232,7 +3281,7 @@ impl Composer {
         match result {
             Ok(value) => self.settle_value(&mut ledger, index, &value, true),
             Err(Fault::Lost | Fault::Unsent) => self.check_target(&mut ledger, index),
-            Err(Fault::Refused { .. }) => {
+            Err(Fault::Refused { .. } | Fault::CommandMentions) => {
                 ledger.targets[self.inflight[index].target].1 = TargetState::Unknown;
                 self.finish_batch(&mut ledger, false);
                 None
@@ -3246,10 +3295,10 @@ impl Composer {
         self.reconcile_call(index)
     }
 
-    fn refuse(&mut self, ledger: &mut Submission, index: usize, detail: String) {
+    fn refuse(&mut self, ledger: &mut Submission, index: usize, detail: String, retryable: bool) {
         let attempt = &self.inflight[index];
         let (terminal, state) = &mut ledger.targets[attempt.target];
-        *state = TargetState::Refused { detail };
+        *state = TargetState::Refused { detail, retryable };
         if let Some(staged) = attempt.params["staged"].as_array() {
             self.holds.retain_mut(|hold| {
                 if *terminal == hold.terminal {
@@ -3281,7 +3330,7 @@ impl Composer {
                 let detail = value.pointer("/error/message").and_then(Value::as_str)
                     .unwrap_or("The host confirmed this prompt was not delivered.")
                     .to_owned();
-                self.refuse(ledger, index, detail);
+                self.refuse(ledger, index, detail, true);
             }
             Some("pending") if reconcile => return self.check_target(ledger, index),
             Some("unknown") => *state = TargetState::Unknown,
@@ -3336,16 +3385,19 @@ impl Composer {
             return;
         }
         let refused = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Refused { .. }));
+        let retry = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Refused { retryable: true, .. }));
         let legacy_lost = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::LegacyLost));
         let unknown = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Checking | TargetState::Unknown));
         let phase = if refused {
             let detail = self.failures(&ledger.targets);
-            let suffix = if unknown || legacy_lost {
-                "Delivery unknown for other targets. Retry sends only to the refused targets."
-            } else {
-                "Retry sends only to those targets."
+            let suffix = match (unknown || legacy_lost, retry) {
+                (true, true) => "Delivery unknown for other targets. Retry sends only to the refused targets.",
+                (false, true) => "Retry sends only to the refused targets.",
+                (true, false) => "Delivery unknown for other targets.",
+                (false, false) => "",
             };
-            Phase::NotDelivered { detail: format!("{detail}. {suffix}") }
+            let detail = if suffix.is_empty() { detail } else { format!("{}. {suffix}", detail.trim_end_matches('.')) };
+            Phase::NotDelivered { detail }
         } else if legacy_lost {
             Phase::Unconfirmed {
                 detail: "Unsupported host: delivery unknown. Resending may run the prompt twice.".into(),
@@ -3370,7 +3422,7 @@ impl Composer {
             let legacy = ledger.targets.iter().all(|(_, state)| matches!(state, TargetState::Delivered { legacy: true, .. }));
             Phase::Delivered { receipt, legacy }
         };
-        self.report(ledger, phase, refused);
+        self.report(ledger, phase, retry);
         if !ledger.restored && (refused || legacy_lost) {
             ledger.restored = true;
             self.restore(Restoring { saved: ledger.draft.clone(), batch: Some(ledger.id) });
@@ -3397,7 +3449,7 @@ impl Composer {
         let handle = Rc::clone(self.submitted.as_ref().expect("approved ledger"));
         let mut ledger = handle.borrow_mut();
         for target in approved.targets {
-            ledger.targets[target].1 = TargetState::Refused { detail: detail.into() };
+            ledger.targets[target].1 = TargetState::Refused { detail: detail.into(), retryable: true };
         }
         self.report(&ledger, Phase::NotDelivered { detail: detail.into() }, true);
         ledger.restored = true;
@@ -4153,26 +4205,29 @@ impl super::Viewer {
             let mut pending = std::collections::VecDeque::from(calls);
             while let Some(mut call) = pending.pop_front() {
                 let reconcile = matches!(call.kind, CallKind::Reconcile { .. });
-                let mut unread = None;
+                let mut mentions = None;
                 if !call.written.is_empty() {
-                    let Ok(mentions) = this.update(cx, |viewer, cx| viewer.prompt_mentions(&call, cx)) else { return };
-                    match mentions.await {
-                        Ok(text) => {
-                            if this.update(cx, |viewer, _| viewer.composer.write_mentions(&mut call, text)).is_err() {
-                                return;
-                            }
-                        }
-                        Err(why) => unread = Some(why),
-                    }
+                    let Ok(read) = this.update(cx, |viewer, cx| viewer.prompt_mentions(&call, cx)) else { return };
+                    mentions = Some(read.await);
                 }
-                let Ok(current) = this.update(cx, |viewer, _| {
-                    viewer.link == generation && viewer.host.is_some()
+                let Ok((current, preserve_command, unread)) = this.update(cx, |viewer, _| {
+                    let current = viewer.link == generation && viewer.host.is_some();
+                    let preserve_command = current && viewer.scene.as_ref().is_some_and(|scene| call.writes_managed_command(scene));
+                    let mut unread = None;
+                    if current && !preserve_command {
+                        match mentions {
+                            Some(Ok(text)) => viewer.composer.write_mentions(&mut call, text),
+                            Some(Err(why)) => unread = Some(why),
+                            None => {}
+                        }
+                    }
+                    (current, preserve_command, unread)
                 }) else {
                     return;
                 };
                 let result = if let Some(why) = unread {
                     Err(TransportError::Server { code: "unavailable".into(), message: why.into() })
-                } else if current {
+                } else if current && !preserve_command {
                     prompt
                         .call(
                             format!("composer-{}", composer_rpc()),
@@ -4185,6 +4240,7 @@ impl super::Viewer {
                     Err(TransportError::Unsent)
                 };
                 let (fault, dead) = match result {
+                    _ if preserve_command => (Err(Fault::CommandMentions), false),
                     Ok(value) => (Ok(value), false),
                     Err(TransportError::Server { code, message }) => {
                         (Err(Fault::Refused { code, message }), false)
