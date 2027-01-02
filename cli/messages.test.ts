@@ -233,4 +233,23 @@ describe("planMessagePlacement", () => {
     expect(performance.now() - start).toBeLessThan(200);
     expect(overlaps(groupFrame, lowFloor.frame, 0)).toBe(false);
   });
+
+  test("repairs overlapping siblings even when the group clears external obstacles", () => {
+    const p1 = obj("obj_p1", "note", { x: 200, y: 200, w: 280, h: 180 }, { key: "region/easl/messages/post/1" }, 1);
+    const p2 = obj("obj_p2", "note", { x: 200, y: 200, w: 280, h: 180 }, { key: "region/easl/messages/post/2" }, 2);
+    const group = obj("obj_messages", "group", groupFrameAround([p1.frame, p2.frame], 24), {
+      key: "region/easl/messages",
+      title: "Messages",
+      padding: 24,
+      members: [p1.id, p2.id],
+    });
+
+    const repair = planMessagePlacement([p1, p2, group], group);
+    expect(repair).toBeDefined();
+    expect(repair!.moves.length).toBeGreaterThan(0);
+    const moved = new Map(repair!.moves.map((m) => [m.id, m.frame]));
+    const f1 = moved.get(p1.id) ?? p1.frame;
+    const f2 = moved.get(p2.id) ?? p2.frame;
+    expect(overlaps(f1, f2, 0)).toBe(false);
+  });
 });

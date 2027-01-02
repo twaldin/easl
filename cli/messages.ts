@@ -149,6 +149,15 @@ function clearOf(rect: Frame, obstacles: Frame[], gap = 0): boolean {
   return true;
 }
 
+function hasSiblingOverlap(frames: Frame[]): boolean {
+  for (let i = 0; i < frames.length; i++) {
+    for (let j = i + 1; j < frames.length; j++) {
+      if (intersects(frames[i]!, frames[j]!, 0)) return true;
+    }
+  }
+  return false;
+}
+
 function inflate(frame: Frame, gap: number): Frame {
   const f = normalizeFrame(frame);
   return { x: f.x - gap, y: f.y - gap, w: f.w + 2 * gap, h: f.h + 2 * gap };
@@ -522,11 +531,13 @@ export function planMessagePlacement(
 
   const memberFrames = directMembers.map((m) => normalizeFrame(m.frame));
 
-  // Fast path: if the current group is clear and a new note fits cleanly without moving anything.
+  // Fast path: if the current group is clear (of siblings and neighbors) and a new note fits cleanly.
   if (noteSize) {
-    const slot = findIncrementalSlot(memberFrames, obstacles, padding, noteSize);
-    if (slot) return { frame: slot, moves: [] };
-  } else if (clearOf(groupFrameAround(memberFrames, padding), obstacles, NEIGHBOR_GAPS[0])) {
+    if (!hasSiblingOverlap(memberFrames)) {
+      const slot = findIncrementalSlot(memberFrames, obstacles, padding, noteSize);
+      if (slot) return { frame: slot, moves: [] };
+    }
+  } else if (!hasSiblingOverlap(memberFrames) && clearOf(groupFrameAround(memberFrames, padding), obstacles, NEIGHBOR_GAPS[0])) {
     return { moves: [] };
   }
 
@@ -629,13 +640,7 @@ function hasAnyOverlapWithGroup(objects: CanvasObject[], group: CanvasObject): b
     .filter((o): o is CanvasObject => o !== undefined && isVisibleMember(o))
     .map((o) => normalizeFrame(o.frame));
   if (members.length === 0) return false;
-  if (!clearOf(groupFrameAround(members, padding), obstacles, 0)) return true;
-  for (let i = 0; i < members.length; i++) {
-    for (let j = i + 1; j < members.length; j++) {
-      if (intersects(members[i]!, members[j]!, 0)) return true;
-    }
-  }
-  return false;
+  return hasSiblingOverlap(members) || !clearOf(groupFrameAround(members, padding), obstacles, 0);
 }
 
 async function applyMoves(client: CanvasClient, board: string, moves: MessageMove[]): Promise<boolean> {
@@ -700,26 +705,16 @@ export async function messages(args: string[]): Promise<unknown> {
       text = `[In reply to this post](easl:object/${encodeURIComponent(object.id)})\n\n${reply}`;
     }
 
-    const noteSize = await measureNote(client, board, text);
+    const [initialBoard, noteSize] = await Promise.all([
+      client.api.board.get({ board }),
+      measureNote(client, board, text),
+    ]);
+    const liveGroup = initialBoard.objects.find((o) => o.id === group.id) ?? group;
+    const plan = planMessagePlacement(initialBoard.objects, liveGroup, noteSize);
     const props = { key: POSTS + randomUUID(), title: verb === "reply" ? "Reply" : "Agent update", markdown: text };
 
-    // Plan and apply any reflow moves in a rev-guarded batch (separate from object.create so
-    // markdown text like "$0" is never interpolated as a batch reference).
-    let plan: MessagePlacementPlan | undefined;
-    let preGroupRev = group.rev;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const { objects } = await client.api.board.get({ board });
-      const liveGroup = objects.find((o) => o.id === group.id) ?? group;
-      preGroupRev = liveGroup.rev;
-      plan = planMessagePlacement(objects, liveGroup, noteSize);
-      if (!plan || plan.moves.length === 0) break;
-      if (await applyMoves(client, board, plan.moves)) {
-        const refreshed = await client.api.object.get({ board, id: group.id });
-        preGroupRev = refreshed.object.rev;
-        break;
-      }
-    }
-
+    // Create standalone first so markdown like "$0" is never interpolated as a batch reference
+    // and rejected creates never leave existing notes partially moved.
     const { object } = await client.api.object.create({
       board,
       group: group.id,
@@ -729,15 +724,26 @@ export async function messages(args: string[]): Promise<unknown> {
       props,
     });
 
-    // If a concurrent writer modified Messages while we created the note, re-check and settle.
-    const afterGroup = await client.api.object.get({ board, id: group.id });
-    if (typeof preGroupRev === "number" && afterGroup.object.rev > preGroupRev + 1) {
-      const { objects } = await client.api.board.get({ board });
-      const latestGroup = objects.find((o) => o.id === group.id);
-      if (latestGroup && hasAnyOverlapWithGroup(objects, latestGroup)) {
-        const settle = planMessagePlacement(objects, latestGroup);
-        if (settle && settle.moves.length > 0) await applyMoves(client, board, settle.moves);
+    // Settle after creation if reflow was needed or if any concurrent write changed the board.
+    // Best-effort once the note exists so post-create errors never trigger duplicate retries.
+    try {
+      const needsReflow = (plan?.moves.length ?? 0) > 0;
+      const movedByHost =
+        plan?.frame !== undefined &&
+        (object.frame.x !== plan.frame.x || object.frame.y !== plan.frame.y);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const latest = await client.api.board.get({ board });
+        if (!needsReflow && !movedByHost && attempt === 0 && latest.revision === initialBoard.revision + 1) {
+          break;
+        }
+        const latestGroup = latest.objects.find((o) => o.id === group.id);
+        if (!latestGroup || !hasAnyOverlapWithGroup(latest.objects, latestGroup)) break;
+        const settle = planMessagePlacement(latest.objects, latestGroup);
+        if (!settle || settle.moves.length === 0) break;
+        if (await applyMoves(client, board, settle.moves)) break;
       }
+    } catch {
+      // The post is already created; do not report failure and risk duplicate posts.
     }
     return { board, group: group.id, post: object.id };
   } finally {
