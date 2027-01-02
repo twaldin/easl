@@ -45,6 +45,7 @@ const THREE: Modifiers = Modifiers {
     platform: true,
     ..PLAIN
 };
+const HYPER: Modifiers = Modifiers { shift: true, ..THREE };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Binding<K> {
@@ -205,7 +206,7 @@ actions! {
     SelectAll => ("selectAll", "Select All", Some(binding("a", PRIMARY)));
     Find => ("findInPage", "Find Tiles…", Some(binding("f", PRIMARY)));
     Delete => ("deleteSelection", "Delete Selection", Some(binding("backspace", PRIMARY)));
-    PasteMentions => ("pasteMentions", "Paste Mentions into Terminal", Some(binding("v", Modifiers { shift: true, ..THREE })));
+    PasteMentions => ("pasteMentions", "Paste Mentions into Terminal", Some(binding("v", HYPER)));
     MentionCurrent => ("mentionCurrent", "Mention", Some(binding("m", PRIMARY_SHIFT)));
     RemoveLastMention => ("removeLastMention", "Remove Last Mention", Some(binding("m", Modifiers { alt: true, ..PRIMARY_SHIFT })));
     ClearMentions => ("clearMentions", "Clear Mentions", None);
@@ -239,6 +240,10 @@ actions! {
     StepRight => ("stepRight", "Step Right", Some(binding("right", PRIMARY_ALT)));
     StepUp => ("stepUp", "Step Up", Some(binding("up", PRIMARY_ALT)));
     StepDown => ("stepDown", "Step Down", Some(binding("down", PRIMARY_ALT)));
+    PreviousTile => ("previousTile", "Previous Tile", Some(binding("left", HYPER)));
+    NextTile => ("nextTile", "Next Tile", Some(binding("right", HYPER)));
+    ZoomInToPreset => ("zoomInToPreset", "Zoom In to Preset", Some(binding("up", HYPER)));
+    ZoomOutToPreset => ("zoomOutToPreset", "Zoom Out to Preset", Some(binding("down", HYPER)));
     ClearAttention => ("clearAttentionMarkers", "Clear Attention Markers", None);
     HideBoardChrome => ("toggleCanvasChrome", "Hide Board Chrome", Some(binding(if cfg!(target_os = "linux") { "y" } else { "t" }, PRIMARY_ALT)));
     ExitGroup => ("exitGroup", "Exit Group", None);
@@ -303,7 +308,13 @@ impl Action {
 
     /// Whether its keys also act while a page has the keyboard, which no browser hands to a page.
     pub(super) fn acts_from_tile(self) -> bool {
-        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile) || MAC && self == Self::Quit
+        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile) || self.goes_through_tiles()
+            || MAC && self == Self::Quit
+    }
+
+    /// Whether its keys go through the tiles or their zoom levels, also as they are held.
+    pub(super) fn goes_through_tiles(self) -> bool {
+        matches!(self, Self::PreviousTile | Self::NextTile | Self::ZoomInToPreset | Self::ZoomOutToPreset)
     }
 
     /// A chord that works beside the default one: vim's keys for a step to another tile, the keys of a
@@ -386,7 +397,7 @@ impl Action {
             return Err("This shortcut is reserved for leaving a terminal.");
         }
         if system_reserved(key, m)
-            && !(self.walk_heading().is_some() && [self.default_binding(), self.second_binding()].contains(&chord))
+            && ![self.default_binding(), self.second_binding()].contains(&chord)
         {
             return Err("This keyboard shortcut is reserved by the system.");
         }
@@ -532,6 +543,10 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::StepRight,
         Action::StepUp,
         Action::StepDown,
+        Action::PreviousTile,
+        Action::NextTile,
+        Action::ZoomInToPreset,
+        Action::ZoomOutToPreset,
         Action::NavigateForward,
         Action::OpenFileAsCode,
         Action::ReviewChanges,

@@ -75,8 +75,8 @@ mod table {
         ("", &[WritePrompt, MentionCurrent, PasteMentions, RemoveLastMention, ClearMentions]),
     ];
     pub const VIEW: &[Section] = &[
-        ("", &[ZoomIn, ZoomOut, ActualSize, ZoomFit]),
-        ("", &[NavigateBack, NavigateForward]),
+        ("", &[ZoomIn, ZoomOut, ZoomInToPreset, ZoomOutToPreset, ActualSize, ZoomFit]),
+        ("", &[NavigateBack, NavigateForward, PreviousTile, NextTile]),
         (STEP, &[StepLeft, StepRight, StepUp, StepDown]),
         ("", &[AllowExpandedZoom, AllowDiagonalBoardScrolling, LassoSelection]),
         ("", &[HideBoardChrome, ClearAttention]),
@@ -471,6 +471,13 @@ impl Viewer {
             Action::ZoomIn | Action::ZoomOut if !self.drag.as_ref().is_some_and(Drag::canvas) => {
                 self.zoom_step(action == Action::ZoomIn, viewport, cx);
             }
+            Action::ZoomInToPreset | Action::ZoomOutToPreset
+                if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
+            {
+                self.zoom_to_preset(action == Action::ZoomInToPreset, viewport)
+            }
+            Action::PreviousTile => self.step_tile_bar(-1, super::tile_bar::StepOrigin::Click, window, cx),
+            Action::NextTile => self.step_tile_bar(1, super::tile_bar::StepOrigin::Click, window, cx),
             Action::ZoomFit
                 if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
             {
