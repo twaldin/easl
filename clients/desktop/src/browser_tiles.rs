@@ -3500,6 +3500,9 @@ pub(crate) mod tests {
                 scroll.position = over_page;
                 scroll.touch_phase = TouchPhase::Moved;
                 scroll.delta = ScrollDelta::Pixels(gpui::point(px(0.), px(5.)));
+                assert!(!viewer.content_scroll(&scroll, false, viewport, cx));
+                assert!(events.is_empty(), "crossing onto the browser changed the canvas gesture's owner");
+                scroll.touch_phase = TouchPhase::Started;
                 assert!(viewer.content_scroll(&scroll, false, viewport, cx));
                 assert_eq!(next_event(&events)["dy"], 5.);
             }).unwrap();
