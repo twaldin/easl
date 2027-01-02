@@ -2,6 +2,60 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.31
+
+**Fixed**
+- Fitted boards stop repeatedly redrawing previews of the same HTML tiles.
+- Status bubbles and pills stay clear of the tools and Prompt on narrow and read-only boards. A lone pill keeps as much of its tile name as fits.
+- An empty, narrow Prompt shows the beginning of its hint instead of the last wrapped word.
+
+## desktop-v0.3.30
+
+**Fixed**
+- Crowded status bubbles turn into pills rather than covering the drawing tools or the pills already there.
+
+## desktop-v0.3.29
+
+**Fixed**
+- Top status and ask pills move cleanly below the drawing toolbar (and its styles bar) when the canvas is too narrow for them beside it, and keep clear spacing from the toolbar and each other at every window width.
+
+## desktop-v0.3.28
+
+**Added**
+- Use Hyper+Left or Right to move through tiles and Hyper+Up or Down to step through zoom presets. These commands also work with the tile bar hidden. Hold an arrow to repeat; Back returns to where that run began.
+- Native mod panels can show live agent names and states from the open board, with an optional name filter. The panel updates without reloading the mod or giving it access to board data.
+
+## desktop-v0.3.27
+
+**Added**
+- Set `promptAppearance.edge` to `top` to move the Prompt and its native mod controls below the drawing toolbar. The tile bar stays at the bottom, and the Prompt moves back there if the window is too short.
+
+**Fixed**
+- In small windows, scroll through the `@` matches with a wheel or the arrow keys. A refused send shows why and keeps the draft.
+
+## desktop-v0.3.26
+
+**Added**
+- Save settings, themes, or mods and see the change without reopening Easl. The Prompt can use its own width and corners.
+- Reset desktop configuration from Theme or Mods. One button restores appearance and shortcuts and turns off mods without deleting drafts.
+
+**Fixed**
+- An incomplete editor save no longer removes the last working settings. Edits to linked theme and settings files are picked up too.
+- Recipients scroll inside a narrow Prompt, leaving **+ Add** in reach.
+
+## desktop-v0.3.25
+
+**Added**
+- Add native panels from JavaScript files in `mods/`. Float them over the board, dock them to an edge, or put them above Prompt. Approve what a panel can do in **Settings → Mods**. The installed `mods/AGENTS.md` includes an example.
+
+**Fixed**
+- A broken settings, theme, shortcuts, or mod edit keeps the last accepted version. Settings can restore appearance and shortcut defaults or turn off mods without discarding your drafts.
+
+## desktop-v0.3.24
+
+**Fixed**
+- Find ranks exact tile titles above longer titles, so Enter jumps to `Home` instead of `Home Wi-Fi`.
+
 ## desktop-v0.3.23
 
 **Fixed**

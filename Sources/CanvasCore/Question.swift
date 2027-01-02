@@ -582,11 +582,12 @@ extension Board {
         return due
     }
 
-    public func scheduleQuestionExpiry(now: Date = Date()) {
+    public func scheduleExpiry(now: Date = Date()) {
         guard !isRemote, !isClosed else { return }
         var next: Date?
         for object in objects.values {
             if let deadline = object.expires?.date { next = next.map { min($0, deadline) } ?? deadline }
+            if let deadline = Self.managedLeaseExpiry(object) { next = next.map { min($0, deadline) } ?? deadline }
             guard object.type == .question else { continue }
             let spec = QuestionSpec(object.props)
             if let deadline = spec.status == .open ? spec.expiresAt : spec.archiveAt(object.updatedAt) {
@@ -594,29 +595,31 @@ extension Board {
             }
         }
         guard let next else {
-            questionExpiry?.cancel()
-            questionExpiry = nil
-            questionExpiryDeadline = nil
+            expiryTimer?.cancel()
+            expiryTimer = nil
+            expiryDeadline = nil
             return
         }
-        if questionExpiryDeadline == next, questionExpiry != nil { return }
-        questionExpiryDeadline = next
+        if expiryDeadline == next, expiryTimer != nil { return }
+        expiryDeadline = next
         let timer: DispatchSourceTimer
-        if let existing = questionExpiry {
+        if let existing = expiryTimer {
             timer = existing
         } else {
             timer = DispatchSource.makeTimerSource(queue: .main)
             timer.setEventHandler { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !self.isClosed else { return }
-                    self.questionExpiryDeadline = nil
-                    self.expireObjects()
-                    self.expireQuestions()
-                    self.archiveQuestions()
-                    self.scheduleQuestionExpiry()
+                    self.expiryDeadline = nil
+                    let now = Date()
+                    self.expireObjects(now: now)
+                    self.expireQuestions(now: now)
+                    self.archiveQuestions(now: now)
+                    self.expireManagedLeases(now: now)
+                    self.scheduleExpiry()
                 }
             }
-            questionExpiry = timer
+            expiryTimer = timer
             timer.resume()
         }
         timer.schedule(wallDeadline: .now() + min(max(0, next.timeIntervalSince(now)), 24 * 3600))

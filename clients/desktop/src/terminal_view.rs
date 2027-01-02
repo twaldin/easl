@@ -2784,7 +2784,7 @@ pub(super) mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn record_terminal_with_modes(
+    pub(in crate::viewer) fn record_terminal_with_modes(
         viewer: &mut Viewer, id: &str, modes: &[u8],
     ) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
         let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;

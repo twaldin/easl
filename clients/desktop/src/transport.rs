@@ -53,7 +53,7 @@ mod language_server;
 #[path = "work_feed.rs"]
 mod work_feed;
 #[cfg(feature = "viewer")]
-pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
+pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work, run_host_command};
 #[cfg(feature = "viewer")]
 pub use language_server::{
     file_url, Answer as CodeAnswer, Callable, Calls, CodeHost, Declared, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble,
@@ -108,6 +108,25 @@ pub struct OpenBoard {
     pub root: Option<String>,
     /// How many objects it holds, if the host says.
     pub objects: Option<u64>,
+}
+
+/// A board the host has saved and not opened, as `board.list` names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedBoard {
+    pub id: String,
+    pub title: String,
+    /// The host's own spelling of the board's folder: what `board.open` takes to open it.
+    pub root: String,
+    pub objects: Option<u64>,
+}
+
+/// What `board.list` has for the board switcher.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HostBoards {
+    /// In the host's order.
+    pub open: Vec<OpenBoard>,
+    /// Most recently saved first.
+    pub closed: Vec<ClosedBoard>,
 }
 
 /// A board that a folder opened.

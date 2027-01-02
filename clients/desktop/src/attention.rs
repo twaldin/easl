@@ -340,8 +340,7 @@ impl Viewer {
         let reason = reason(scene, object)?;
         let item = item(object, reason, None, None)?;
         let ask = scene.asks.iter().position(|ask| ask.id == item.id);
-        let mut viewport = self.canvas_for(window, self.work.open || ask.is_some());
-        viewport.h = (viewport.h - self.composer_dock_height_on(Some(scene))).max(0.);
+        let viewport = self.clear_of_prompt(Some(scene), self.canvas_for(window, self.work.open || ask.is_some()));
         let camera = match nav_history::present(camera, scene, object, viewport, true) {
             Some(camera) => camera,
             None if ask.is_some() => camera,
@@ -545,7 +544,7 @@ impl Viewer {
         } else {
             &[]
         };
-        viewport.h = (viewport.h - self.composer_dock_height()).max(0.);
+        viewport = self.clear_of_prompt(None, viewport);
         let now = Instant::now();
         let mut due = Vec::new();
         let mut earliest = None;

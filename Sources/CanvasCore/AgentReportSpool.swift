@@ -66,7 +66,12 @@ extension Board {
             case "agent.report":
                 try? reportLifecycle(params: .object(params))
             case "agent.release":
-                let key = "\(entry.tile)|\(params["source"]?.string ?? params["kind"]?.string ?? "")"
+                let kind = params["kind"]?.string
+                if kind == "omp-managed" || objects[entry.tile]?.props["agent"]?["kind"]?.string == "omp-managed" {
+                    try? releaseAgent(tile: entry.tile, kind: kind, lease: params["lease"]?.number.flatMap { Int(exactly: $0) })
+                    continue
+                }
+                let key = "\(entry.tile)|\(params["source"]?.string ?? kind ?? "")"
                 if let last = lifecycleSeq[key], entry.seq <= last { continue }
                 lifecycleSeq[key] = entry.seq
                 try? releaseAgent(tile: entry.tile)

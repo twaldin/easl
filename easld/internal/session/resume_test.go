@@ -91,6 +91,7 @@ func TestInitialArgvResumesTheRecordedAgentElseRunsTheCommand(t *testing.T) {
 		"released":      {map[string]any{"command": command}, []string{"omp", "--model", "opus"}},
 		"no session":    {map[string]any{"command": command, "agent": map[string]any{"kind": "omp"}}, []string{"omp", "--model", "opus"}},
 		"unknown":       {map[string]any{"command": []any{"aider"}, "agent": map[string]any{"kind": "aider", "sessionId": "x"}}, []string{"aider"}},
+		"managed OMP":   {map[string]any{"command": []any{"tstack-v2", "owner", "attach", "sky"}, "agent": map[string]any{"kind": "omp-managed", "sessionId": "x", "sessionPath": file}}, []string{"tstack-v2", "owner", "attach", "sky"}},
 		"no command":    {map[string]any{"agent": map[string]any{"kind": "claude", "sessionId": "u-1"}}, []string{"claude", "--resume", "u-1"}},
 		"login shell":   {map[string]any{}, nil},
 	} {

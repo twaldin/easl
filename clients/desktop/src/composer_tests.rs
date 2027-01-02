@@ -22,6 +22,7 @@ fn item(id: &str, kind: &str, title: &str, y: f64) -> Item {
         terminal: kind == "terminal",
         agent: kind == "terminal" && title.contains("omp"),
         takes_mentions: kind == "terminal",
+        managed_omp: false,
         x: 0.,
         y,
     }
@@ -444,6 +445,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                managed_omp: false,
                 x: 0.,
                 y: 80.,
             },
@@ -456,6 +458,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                managed_omp: false,
                 x: 0.,
                 y: 40.,
             },
@@ -468,6 +471,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                managed_omp: false,
                 x: 10.,
                 y: 5.,
             },
@@ -480,6 +484,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                managed_omp: false,
                 x: 0.,
                 y: 1.,
             },
@@ -684,6 +689,197 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
     assert_eq!(within.params["text"], format!("<canvas-mentions>\n{typed}"));
     let again = composer.land(ticket, within.kind.clone(), Err(Fault::Lost));
     assert_eq!(again[0].params["text"], within.params["text"], "another text would be another prompt");
+}
+
+fn owner_scene(props: serde_json::Value) -> super::Scene {
+    let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": [
+        {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
+         "frame": {"x": 0, "y": 0, "w": 120, "h": 80}, "props": {"title": "Audit log"}},
+        {"id": "obj_owner", "type": "terminal", "rev": 1, "z": 1,
+         "frame": {"x": 0, "y": 100, "w": 120, "h": 80},
+         "props": props},
+        {"id": "obj_other", "type": "terminal", "rev": 1, "z": 1,
+         "frame": {"x": 130, "y": 100, "w": 120, "h": 80}, "props": {"command": ["bash"]}},
+    ]});
+    super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+}
+
+fn managed_owner(terminal_input: Option<bool>) -> super::Scene {
+    let mut agent = json!({"kind": "omp-managed"});
+    if let Some(enabled) = terminal_input {
+        agent["terminalInput"] = json!(enabled);
+    }
+    owner_scene(json!({"agent":agent, "lifecycle":{"state":"idle"}}))
+}
+
+fn owner_composer(scene: &super::Scene) -> Composer {
+    let mut composer = Composer::at(CLOCK);
+    composer.open();
+    composer.sync_scene(scene, Some("obj_owner"), None);
+    composer
+}
+
+#[test]
+fn managed_omp_only_drains_opted_in_prose() {
+    for terminal_input in [None, Some(false), Some(true)] {
+        let mut composer = owner_composer(&managed_owner(terminal_input));
+        composer.commit_text(None, "@au");
+        composer.press(&key("enter"));
+        composer.commit_text(None, " /api/v1/users returns 500");
+        let (_, calls) = send_ready(&mut composer);
+        let [call] = &calls[..] else { panic!("one prompt for the owner") };
+        assert_eq!(call.params["text"], "[1] /api/v1/users returns 500");
+        if terminal_input == Some(true) {
+            assert!(call.written.is_empty());
+            assert_eq!(call.params["staged"][0]["target"]["object"], "obj_note");
+        } else {
+            assert!(call.params.get("staged").is_none());
+            assert_eq!(call.written[0].mention.tile(), "obj_note");
+        }
+    }
+}
+
+#[test]
+fn managed_commands_keep_the_draft_until_mentions_are_removed_then_send_raw_text() {
+    let inactive = |mode| owner_scene(json!({"command":["/bin/tstack-v2","owner",mode,"easl"]}));
+    for scene in [managed_owner(Some(false)), managed_owner(Some(true)), inactive("attach"), inactive("terminal")] {
+        for command in ["/Home", "/Home Wi-Fi", "!ls", "$ ls"] {
+            let mut composer = owner_composer(&scene);
+            composer.commit_text(None, &format!("{command} @au"));
+            composer.press(&key("enter"));
+            let draft = composer.text().to_owned();
+            assert!(matches!(composer.press(&key("cmd-enter")), Pressed::Handled));
+            assert!(composer.notice().unwrap().contains("Remove the mentions to send"));
+            assert_eq!(composer.text(), draft);
+            assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
+
+            composer.remove_mention(0);
+            let (_, calls) = send_ready(&mut composer);
+            let [call] = &calls[..] else { panic!("one prompt for the owner") };
+            assert_eq!(call.params["text"], command);
+            assert!(call.params.get("staged").is_none() && call.written.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_closed_draft_cannot_send_or_retry_a_command_after_its_terminal_becomes_managed() {
+    let before = owner_scene(json!({"command":["bash"]}));
+    let after = managed_owner(Some(true));
+    for previously_refused in [false, true] {
+        let mut composer = owner_composer(&before);
+        composer.commit_text(None, "/model @au");
+        composer.press(&key("enter"));
+        let draft = composer.text().to_owned();
+        if previously_refused {
+            let (ticket, calls) = send_ready(&mut composer);
+            composer.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+            assert!(composer.can_retry());
+        }
+        composer.close();
+        composer.sync_scene(&after, Some("obj_owner"), None);
+        assert!(if previously_refused { composer.retry() } else { composer.begin() }.is_err());
+        assert_eq!(composer.text(), draft);
+        assert!(!composer.can_retry());
+    }
+}
+
+#[test]
+fn a_parked_receipt_does_not_resurrect_a_command_retry_for_a_managed_target() {
+    let before = owner_scene(json!({"command":["bash"]}));
+    let after = managed_owner(Some(true));
+    let mut composer = owner_composer(&before);
+    composer.set_targets(&["obj_owner", "obj_other"]);
+    composer.commit_text(None, "/model @au");
+    composer.press(&key("enter"));
+    let (ticket, calls) = send_ready(&mut composer);
+    composer.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+    composer.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+    let original = host("mixed");
+    composer.park(ticket, original.clone(), 1);
+    assert!(composer.can_retry());
+
+    composer.clear_status();
+    composer.close();
+    composer.sync_scene(&after, Some("obj_owner"), None);
+    assert!(composer.retry().is_err());
+    let banner = composer.banner().unwrap();
+    assert!(banner.contains("Remove the mentions to send") && banner.contains("Delivery unknown for other targets"));
+    assert!(!composer.can_retry());
+
+    let (ticket, checks) = composer.take_resume(&original, 2).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].params["target"], "obj_other");
+    composer.land(ticket, checks[0].kind.clone(), Ok(json!({"delivery":"message", "message":"msg_once"})));
+    assert!(!composer.can_retry());
+    assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
+}
+
+#[test]
+fn retry_keeps_other_refused_targets_when_one_becomes_managed() {
+    for before_epoch in [false, true] {
+        let before = owner_scene(json!({"command":["bash"]}));
+        let after = managed_owner(Some(true));
+        let mut composer = owner_composer(&before);
+        composer.set_targets(&["obj_owner", "obj_other"]);
+        composer.commit_text(None, "/model @au");
+        composer.press(&key("enter"));
+        let (ticket, calls) = send_ready(&mut composer);
+        for call in calls {
+            composer.land(ticket, call.kind, Err(Fault::Unsent));
+        }
+        composer.close();
+        if !before_epoch {
+            composer.sync_scene(&after, Some("obj_owner"), None);
+        }
+        let (ticket, _) = composer.retry().unwrap();
+        if before_epoch {
+            composer.sync_scene(&after, Some("obj_owner"), None);
+        }
+        let calls = composer.land(ticket, CallKind::Epoch, Ok(json!({"promptEpoch":"epoch-2"})));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "obj_other");
+        composer.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"message","message":"msg_other"})));
+        assert!(!composer.can_retry());
+        assert!(composer.banner().unwrap().contains("Remove the mentions to send"));
+    }
+}
+
+#[test]
+fn a_target_that_becomes_managed_at_either_send_boundary_keeps_the_command() {
+    let before = owner_scene(json!({"command":["bash"]}));
+    let after = managed_owner(Some(true));
+    for after_epoch in [false, true] {
+        let mut composer = owner_composer(&before);
+        composer.commit_text(None, "/model @au");
+        composer.press(&key("enter"));
+        let draft = composer.text().to_owned();
+        let (ticket, calls) = send(&mut composer);
+        assert_eq!(calls[0].kind, CallKind::Epoch);
+
+        composer.close();
+        if !after_epoch {
+            composer.sync_scene(&after, Some("obj_owner"), None);
+        }
+        let calls = composer.land(ticket, CallKind::Epoch, Ok(json!({"promptEpoch": "epoch-1"})));
+        if after_epoch {
+            let [call] = &calls[..] else { panic!("one prompt before the target attaches") };
+            assert!(!call.writes_managed_command(&before));
+            assert!(call.writes_managed_command(&after));
+            composer.land(ticket, call.kind.clone(), Err(Fault::CommandMentions));
+            composer.sync_scene(&after, Some("obj_owner"), None);
+        } else {
+            assert!(calls.is_empty());
+        }
+        assert_eq!(composer.text(), draft);
+        assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
+        assert!(!composer.can_retry());
+
+        composer.remove_mention(0);
+        composer.open();
+        let (_, calls) = send_ready(&mut composer);
+        assert_eq!(calls[0].params["text"], "/model");
+    }
 }
 
 #[test]

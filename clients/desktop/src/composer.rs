@@ -62,8 +62,14 @@ const MENTION_HOST_TOO_OLD: &str = "Update easl on the board's host to write men
 const MENTION_CONTEXT_TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
 const MENTION_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_PASTE_PENDING: &str = "Mentions are being pasted into the terminal.";
+const COMMAND_MENTIONS: &str = "Commands and shell escapes take no mentions. Remove the mentions to send; the draft was kept.";
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) enum Dock {
+    Top(f64),
+    Bottom { footer: f64, bar: Option<Div> },
+}
 
 /// A board object the mention picker can stage.
 #[derive(Clone, Debug)]
@@ -77,6 +83,7 @@ pub(super) struct Item {
     pub agent: bool,
     /// A terminal whose agent takes mentions beside a prompt. Another one gets them as text.
     pub takes_mentions: bool,
+    pub managed_omp: bool,
     pub x: f64,
     pub y: f64,
 }
@@ -101,6 +108,7 @@ impl Item {
             terminal: object.kind == Kind::Terminal,
             agent: object.runs_agent(),
             takes_mentions: object.takes_mentions(),
+            managed_omp: object.managed_attach(),
             x: object.frame.x,
             y: object.frame.y,
         }
@@ -1084,6 +1092,19 @@ pub(super) struct Call {
     pub written: Vec<Staged>,
 }
 
+impl Call {
+    fn writes_managed_command(&self, scene: &Scene) -> bool {
+        !self.written.is_empty()
+            && self.params["board"].as_str() == Some(scene.board.as_str())
+            && self.params["text"].as_str().is_some_and(omp_command)
+            && self.params["target"].as_str().and_then(|id| scene.terminal(id)).is_some_and(BoardObject::managed_attach)
+    }
+}
+
+fn omp_command(text: &str) -> bool {
+    text.trim_start().starts_with(['/', '!', '$'])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CallKind {
     Epoch,
@@ -1100,6 +1121,7 @@ pub(super) enum Fault {
     Lost,
     /// The host answered with an error. Nothing in that answer is a delivery.
     Refused { code: String, message: String },
+    CommandMentions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1122,7 +1144,7 @@ enum TargetState {
     Pending,
     Checking,
     Delivered { receipt: String, legacy: bool },
-    Refused { detail: String },
+    Refused { detail: String, retryable: bool },
     Unknown,
     LegacyLost,
 }
@@ -1188,6 +1210,7 @@ struct MentionPaste {
 }
 
 pub(super) struct Composer {
+    /// The measured dock without the mod row, whose current height comes from the viewport.
     pub(super) dock_height: Option<f64>,
     /// Whether `dock_height` has the row of what an agent asks in it.
     dock_asks: bool,
@@ -1228,6 +1251,7 @@ pub(super) struct Composer {
     mention_paste: Option<MentionPaste>,
     matches: Vec<usize>,
     cursor: usize,
+    picker_scroll: Option<ScrollHandle>,
     status: HashMap<BoardScope, Status>,
     notice: Option<String>,
     inflight: Vec<Inflight>,
@@ -1307,6 +1331,7 @@ impl Composer {
             mention_paste: None,
             matches: Vec::new(),
             cursor: 0,
+            picker_scroll: None,
             status: HashMap::new(),
             notice: None,
             inflight: Vec::new(),
@@ -1432,6 +1457,14 @@ impl Composer {
             self.drop_gone(scene);
             if !self.targets.is_empty() {
                 self.name_targets(scene, selected);
+            }
+            if self.in_use() || self.can_retry() {
+                for item in self.items.iter_mut().filter(|item| item.terminal) {
+                    if let Some(object) = scene.terminal(&item.id) {
+                        (item.agent, item.takes_mentions, item.managed_omp) =
+                            (object.runs_agent(), object.takes_mentions(), object.managed_attach());
+                    }
+                }
             }
         }
     }
@@ -2003,6 +2036,8 @@ impl Composer {
     /// Start a send. The approved text, chips, targets, host generation, and board are frozen
     /// here. An epoch probe does not re-read them.
     pub(super) fn begin(&mut self) -> Result<(u64, Vec<Call>), ()> {
+        self.dismiss_picker();
+        self.target_list = None;
         self.ready_to_send()?;
         if self.targets.is_empty() {
             self.notice = Some("No terminal to send to. The draft was kept.".into());
@@ -2013,7 +2048,7 @@ impl Composer {
             if let Some(status) = self.status.get(&self.board)
                 && status.retry.as_ref().is_some_and(|ledger| {
                     ledger.borrow().targets.iter().all(|(id, state)| {
-                        !matches!(state, TargetState::Refused { .. }) || self.targets.contains(id)
+                        !matches!(state, TargetState::Refused { retryable: true, .. }) || self.targets.contains(id)
                     })
                 })
                 && self.restored.iter().any(|restored| implicit(restored) && restored.batch == status.lineage)
@@ -2031,12 +2066,16 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
-        if !self.tokens.is_empty() && self.targets.iter().all(|id| self.asks(id).is_some()) {
-            self.notice = Some("An answer takes no mentions. The draft was kept.".into());
-            return Err(());
+        if !self.tokens.is_empty() {
+            if self.targets.iter().all(|id| self.asks(id).is_some()) {
+                self.notice = Some("An answer takes no mentions. The draft was kept.".into());
+                return Err(());
+            }
+            if omp_command(self.input.text()) && self.targets.iter().any(|id| self.managed_target(id)) {
+                self.notice = Some(COMMAND_MENTIONS.into());
+                return Err(());
+            }
         }
-        self.dismiss_picker();
-        self.target_list = None;
         let draft = self.take_draft();
         let draft = Saved {
             text: draft.input.into_text(),
@@ -2132,14 +2171,23 @@ impl Composer {
         self.ready_to_send()?;
         let submitted = Rc::clone(self.status[&self.board].retry.as_ref().expect("retry ledger"));
         let mut ledger = submitted.borrow_mut();
-        let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (_, state))| {
-            if matches!(state, TargetState::Refused { .. }) {
-                *state = TargetState::Pending;
-                Some(index)
-            } else {
-                None
+        let command = !ledger.draft.tokens.is_empty() && omp_command(&ledger.draft.text);
+        let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (id, state))| {
+            if !matches!(state, TargetState::Refused { retryable: true, .. }) {
+                return None;
             }
+            if command && self.managed_target(id) {
+                *state = TargetState::Refused { detail: COMMAND_MENTIONS.into(), retryable: false };
+                return None;
+            }
+            *state = TargetState::Pending;
+            Some(index)
         }).collect();
+        if targets.is_empty() {
+            self.submitted = Some(Rc::clone(&submitted));
+            self.finish_batch(&mut ledger, false);
+            return Err(());
+        }
         let lineage = ledger.id;
         if std::mem::take(&mut ledger.restored) {
             if let Some(live) = &mut self.live {
@@ -2185,18 +2233,35 @@ impl Composer {
     }
 
     pub(super) fn render(
-        &self, viewer: &super::Viewer, footer: f64, [left, right]: [f32; 2], canvas_height: Pixels, above: Option<Div>,
-        cx: &Context<super::Viewer>,
+        &self, viewer: &super::Viewer, [left, right]: [f32; 2], canvas_height: Pixels, dock: Dock, cx: &Context<super::Viewer>,
     ) -> Div {
         let chrome = viewer.chrome_text();
-        let mut panel = floating(div())
+        let appearance = crate::settings::get().prompt_appearance;
+        let top_pinned = matches!(&dock, Dock::Top(_));
+        let picking = self.focused && self.picker_open();
+        let listing = self.target_list.is_some();
+        let mod_row = viewer.mod_prompt(cx);
+        let mod_height = mod_row.as_ref().map_or(0., |(height, _)| f64::from(*height));
+        let asks = self.first_asking();
+        let ask_height = asks.map_or(px(0.), |_| chrome.px(ASKING) + px(ASKING_GAP));
+        let tabs = if matches!(&dock, Dock::Bottom { bar: Some(_), .. }) { viewer.tile_bar_height(None, true) } else { 0. };
+        let fixed = px((mod_height + tabs) as f32 + 36.) + chrome.px(TO) + ask_height;
+        let picker_unit = chrome.px(super::LIST_ROW) + px(4.);
+        let picker_capacity = if picking {
+            (((canvas_height - fixed - chrome.px(LINE * 2.) - px(INSET * 2.)) / picker_unit) as usize).clamp(1, PICKER_ROWS)
+        } else { PICKER_ROWS };
+        let list_min = if top_pinned && listing { chrome.px(30.) + px(16.) } else { px(0.) };
+        let surface = floating(div());
+        let surface = if let Some(corners) = appearance.corners { surface.rounded(chrome.px(f32::from(corners))) } else { surface };
+        let mut panel = surface
             .w_full()
-            .max_w(chrome.px(760.))
+            .max_w(chrome.px(f32::from(appearance.max_width)))
             .when(self.focused, |panel| {
-                panel.border_color(rgb(FOCUS_RING)).max_h((canvas_height - px(24.)).max(px(0.)))
+                panel.border_color(rgb(FOCUS_RING)).max_h((canvas_height - px(24.) - list_min).max(px(0.)))
             })
             .flex()
             .flex_col()
+            .children(top_pinned.then(|| viewer.cover_mod_buttons()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
@@ -2209,30 +2274,47 @@ impl Composer {
                     }
                 }),
             );
-        // What the text needs is above it, so that the text stays where it is.
-        if self.focused && self.picker_open() {
-            panel = panel.child(div().p(px(INSET)).child(self.picker_rows(chrome, cx)));
-        }
-        panel = panel.child(self.to_line(viewer, chrome, cx));
-        if let Some(asking) = self.first_asking() {
+        // What the text needs unfolds toward the canvas, away from the anchored edge.
+        let picker = || div().p(px(INSET)).child(self.picker_rows(picker_capacity, chrome, cx));
+        panel = panel.children((picking && !top_pinned).then(picker));
+        let preview_height = top_pinned.then(|| {
+            (canvas_height - px(mod_height as f32 + 64.) - chrome.px(TO)).clamp(px(40.), px(PREVIEW[1]))
+        });
+        panel = panel.children(mod_row.map(|(_, row)| row)).child(self.to_line(viewer, preview_height, chrome, cx));
+        if let Some(asking) = asks {
             panel = panel.child(self.asking_row(asking, chrome, cx));
         }
-        if let Some(banner) = self.banner() {
-            panel = panel.child(self.banner_row(banner, chrome, cx));
-        }
-        panel = panel.child(self.text_row(viewer, canvas_height, chrome, cx));
-        let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
-            viewer.composer.dock_height = Some(bounds.size.height.into());
+        let room_for_text = if picking || top_pinned && listing {
+            // Keep the focused control usable within the available window. Long drafts scroll.
+            let accessory = if picking {
+                let shown = picker_capacity.min(self.matches.len()).max(1) as f32;
+                picker_unit * shown + px(INSET * 2.)
+            } else { list_min + px(8.) };
+            let remaining = canvas_height - fixed - accessory;
+            (remaining * 2.).min(canvas_height)
+        } else {
+            if let Some(banner) = self.banner() {
+                panel = panel.child(self.banner_row(banner, chrome, cx));
+            }
+            canvas_height
+        };
+        panel = panel.child(self.text_row(viewer, room_for_text, chrome, cx))
+            .children((picking && top_pinned).then(picker));
+        let measure = cx.listener(move |viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, window, cx| {
+            let height = f64::from(bounds.size.height) - mod_height;
+            let changed = viewer.composer.dock_height.is_none_or(|before| (before - height).abs() > 0.5);
+            viewer.composer.dock_height = Some(height);
             viewer.composer.dock_asks = viewer.composer.first_asking().is_some();
+            // A top dock is painted above floats and their bounds use the last measurement.
+            if top_pinned && changed { cx.on_next_frame(window, |_, _, cx| cx.notify()); }
         });
-        let room = canvas_height - px(self.dock_height.unwrap_or_default() as f32 + 20.);
-        div()
-            .absolute()
-            .bottom(px(footer as f32))
-            .left(px(left))
-            .right(px(right))
-            .px_3()
-            .pb_3()
+        let room = (canvas_height - px((self.height(None, chrome) + mod_height) as f32 + 20.)).max(list_min);
+        let slot = div().absolute().left(px(left)).right(px(right)).px_3();
+        let (slot, bar) = match dock {
+            Dock::Top(top) => (slot.top(super::pixels(top)).pt_3(), None),
+            Dock::Bottom { footer, bar } => (slot.bottom(px(footer as f32)).pb_3(), bar),
+        };
+        slot
             .flex()
             .justify_center()
             .child(panel)
@@ -2240,15 +2322,17 @@ impl Composer {
                 .absolute()
                 .inset_0())
             // Under the list of terminals, which covers it.
-            .children(above.map(|bar| div().absolute().left_0().right_0().bottom(relative(1.)).child(bar)))
+            .children(bar.map(|bar| div().absolute().left_0().right_0().bottom(relative(1.)).child(bar)))
             .children(self.target_list.as_ref().map(|list| {
-                div().absolute().left_0().right_0().bottom(relative(1.)).px_3().pb(px(8.)).flex().justify_center()
-                    .child(self.terminal_list(list, viewer, room, chrome, cx))
+                let list_dock = div().absolute().left_0().right_0().px_3();
+                let list_dock = if top_pinned { list_dock.top(relative(1.)).pt(px(8.)) } else { list_dock.bottom(relative(1.)).pb(px(8.)) };
+                list_dock.flex().justify_center().child(self.terminal_list(list, viewer, room, chrome, cx)
+                    .children(top_pinned.then(|| viewer.cover_mod_buttons())))
             }))
     }
 
     /// Whom the prompt goes to, and how much it mentions.
-    fn to_line(&self, viewer: &super::Viewer, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
+    fn to_line(&self, viewer: &super::Viewer, preview_height: Option<Pixels>, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let scene = viewer.scene.as_ref();
         // A bar that nobody used yet says where its prompt would go.
         let implied = scene.filter(|_| self.targets.is_empty() && !self.targets_chosen && !self.focused)
@@ -2258,7 +2342,9 @@ impl Composer {
         let count = scene.map_or(0, |scene| scene.drawn_terminals().count());
         let shown = |id: &str| scene.and_then(|scene| scene.terminal(id));
         let several = targets.len() > 1;
-        let pill = |id: &str, typing: bool| shown(id).map(|object| self.pill(object, typing, several && !typing, viewer, chrome, cx));
+        let pill = |id: &str, typing: bool| shown(id).map(|object| {
+            self.pill(object, typing, several && !typing, viewer, preview_height, cx)
+        });
         let lead = if count == 0 {
             match viewer.shortcuts.display(Action::NewTerminal) {
                 Some(key) => format!("No terminal yet ({key})"),
@@ -2280,7 +2366,12 @@ impl Composer {
             .text_size(chrome.px(12.))
             .font_weight(FontWeight::MEDIUM)
             .child(div().flex_none().text_color(rgb(MUTED)).child(lead))
-            .children(targets.iter().filter_map(|id| pill(id, false)))
+            .children((!targets.is_empty()).then(|| {
+                div().id("composer-targets").flex().min_w_0().items_center().gap(px(6.))
+                    .overflow_x_scroll().restrict_scroll_to_axis()
+                    .children(targets.iter().filter_map(|id| pill(id, false).map(|pill| pill.flex_none())))
+                    .children(typing.and_then(|id| pill(id, true)).map(|pill| pill.flex_none()))
+            }))
             .children((count > 0 && (count > 1 || targets.is_empty())).then(|| {
                 div()
                     .id("composer-add-target")
@@ -2294,7 +2385,6 @@ impl Composer {
                         move |viewer, event, window, cx| viewer.list_prompt_targets(None, choose, event, window, cx)
                     }))
             }))
-            .children(typing.and_then(|id| pill(id, true)))
             .child(div().flex_1())
             .children((mentions > 0).then(|| {
                 div()
@@ -2314,9 +2404,10 @@ impl Composer {
 
     /// A terminal on the "To" line. One that is `typing` has the keys while prompts go elsewhere.
     fn pill(
-        &self, object: &BoardObject, typing: bool, removable: bool, viewer: &super::Viewer, chrome: ChromeTextSize,
+        &self, object: &BoardObject, typing: bool, removable: bool, viewer: &super::Viewer, preview_height: Option<Pixels>,
         cx: &Context<super::Viewer>,
     ) -> gpui::Stateful<Div> {
+        let chrome = viewer.chrome_text();
         let choice = Choice::of(object, viewer);
         let [clicked, hovered, removed] = [(); 3].map(|()| object.id.clone());
         let name = gpui::SharedString::from(choice.name.clone());
@@ -2378,11 +2469,17 @@ impl Composer {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(screen_box(object, viewer, chrome).w(px(PREVIEW[0])).h(px(PREVIEW[1])))
+                    .child(screen_box(object, viewer, chrome).w(px(PREVIEW[0])).h(preview_height.unwrap_or(px(PREVIEW[1]))))
                     .child(div().w(px(PREVIEW[0])).truncate().text_size(chrome.px(12.)).child(choice.name.clone()))
                     .child(div().w(px(PREVIEW[0])).truncate().text_size(chrome.px(11.)).text_color(rgb(MUTED)).child(choice.status.clone()));
-                div().absolute().top_0().left_0().child(gpui::deferred(
-                    gpui::anchored().anchor(gpui::Anchor::BottomLeft).offset(gpui::point(px(0.), px(-12.)))
+                let from = div().absolute().left_0();
+                let (from, anchor, gap) = if preview_height.is_some() {
+                    (from.bottom_0(), gpui::Anchor::TopLeft, 12.)
+                } else {
+                    (from.top_0(), gpui::Anchor::BottomLeft, -12.)
+                };
+                from.child(gpui::deferred(
+                    gpui::anchored().anchor(anchor).offset(gpui::point(px(0.), px(gap)))
                         .snap_to_window_with_margin(px(8.)).child(card),
                 ))
             }))
@@ -2648,9 +2745,9 @@ impl Composer {
             ))
     }
 
-    fn picker_rows(&self, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
+    fn picker_rows(&self, capacity: usize, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> gpui::AnyElement {
         if self.matches.is_empty() {
-            return no_rows("No matching tile.".into()).text_size(chrome.px(13.));
+            return no_rows("No matching tile.".into()).text_size(chrome.px(13.)).into_any_element();
         }
         let mut col = div().flex().flex_col().gap_1();
         for (row, &index) in self.matches.iter().enumerate().take(PICKER_ROWS) {
@@ -2699,7 +2796,12 @@ impl Composer {
                     ),
             );
         }
-        col
+        if let Some(scroll) = self.picker_scroll.as_ref().filter(|_| capacity < self.matches.len().min(PICKER_ROWS)) {
+            let height = chrome.px(super::LIST_ROW) * capacity as f32 + px(4. * (capacity - 1) as f32);
+            col.id("composer-mentions").max_h(height).min_h_0().overflow_y_scroll().track_scroll(scroll).into_any_element()
+        } else {
+            col.into_any_element()
+        }
     }
 
     /// Whether the bar has something to show while it lacks the keys.
@@ -2711,7 +2813,7 @@ impl Composer {
     /// Why each target that refused did, by its name on the board.
     fn failures(&self, targets: &[(String, TargetState)]) -> String {
         targets.iter().filter_map(|(target, state)| match state {
-            TargetState::Refused { detail } => {
+            TargetState::Refused { detail, .. } => {
                 let name = self.items.iter().find(|item| item.id == *target).map_or(target.as_str(), Item::name);
                 Some(format!("{name}: {detail}"))
             }
@@ -2837,6 +2939,7 @@ impl Composer {
         if self.cursor >= self.matches.len().min(PICKER_ROWS) {
             self.cursor = 0;
         }
+        self.picker_scroll.get_or_insert_with(ScrollHandle::new).scroll_to_item(self.cursor);
     }
 
     fn stage_cursor(&mut self) {
@@ -3029,21 +3132,31 @@ impl Composer {
         }
     }
 
+    fn managed_target(&self, id: &str) -> bool {
+        self.asks(id).is_none() && self.items.iter().any(|item| item.id == id && item.managed_omp)
+    }
+
     fn dispatch_calls(&mut self, epoch: Option<&str>) -> Vec<Call> {
         let Some(approved) = self.approved.take() else {
             return Vec::new();
         };
-        let ledger = self.submitted.as_ref().expect("approved draft").borrow();
-        let saved = &ledger.draft;
+        let handle = Rc::clone(self.submitted.as_ref().expect("approved draft"));
+        let mut ledger = handle.borrow_mut();
+        let Submission { draft: saved, targets, .. } = &mut *ledger;
+        let command = !saved.tokens.is_empty() && omp_command(&saved.text);
         let text = numbered(&saved.text);
         let mut calls = Vec::with_capacity(approved.targets.len());
         for index in approved.targets {
-            let target = &ledger.targets[index].0;
+            let (target, state) = &mut targets[index];
+            if command && self.managed_target(target) {
+                *state = TargetState::Refused { detail: COMMAND_MENTIONS.into(), retryable: false };
+                continue;
+            }
             let submission = epoch.map(|_| submission_id());
             let item = self.items.iter().find(|item| item.id == *target);
             // An agent that waits takes the text as its answer, alone.
             let answers = self.asks(target).is_some();
-            let writes = item.is_some_and(|item| !item.takes_mentions) && !answers;
+            let writes = !saved.tokens.is_empty() && item.is_some_and(|item| !item.takes_mentions) && !answers;
             let staged = saved
                 .tokens
                 .iter()
@@ -3087,6 +3200,9 @@ impl Composer {
                 written: if writes { saved.tokens.clone() } else { Vec::new() },
             });
         }
+        if calls.is_empty() {
+            self.finish_batch(&mut ledger, false);
+        }
         calls
     }
 
@@ -3121,7 +3237,7 @@ impl Composer {
                 self.fail_before_dispatch("Not connected. The prompt was not sent.");
                 Vec::new()
             }
-            Err(Fault::Lost) | Err(Fault::Refused { .. }) => {
+            Err(Fault::Lost | Fault::Refused { .. } | Fault::CommandMentions) => {
                 self.fail_before_dispatch(
                     "Could not confirm safe prompt delivery (agent.prompt was not sent).",
                 );
@@ -3137,7 +3253,8 @@ impl Composer {
         let target = self.inflight[index].target;
         match result {
             Ok(value) => return self.settle_value(&mut ledger, index, &value, false),
-            Err(Fault::Unsent) => self.refuse(&mut ledger, index, "not sent".into()),
+            Err(Fault::Unsent) => self.refuse(&mut ledger, index, "not sent".into(), true),
+            Err(Fault::CommandMentions) => self.refuse(&mut ledger, index, COMMAND_MENTIONS.into(), false),
             Err(Fault::Lost) => {
                 if self.inflight[index].submission.is_some() {
                     return self.check_target(&mut ledger, index);
@@ -3150,7 +3267,7 @@ impl Composer {
                 } else {
                     format!("{code}: {message}")
                 };
-                self.refuse(&mut ledger, index, detail);
+                self.refuse(&mut ledger, index, detail, true);
             }
         }
         self.finish_batch(&mut ledger, false);
@@ -3164,7 +3281,7 @@ impl Composer {
         match result {
             Ok(value) => self.settle_value(&mut ledger, index, &value, true),
             Err(Fault::Lost | Fault::Unsent) => self.check_target(&mut ledger, index),
-            Err(Fault::Refused { .. }) => {
+            Err(Fault::Refused { .. } | Fault::CommandMentions) => {
                 ledger.targets[self.inflight[index].target].1 = TargetState::Unknown;
                 self.finish_batch(&mut ledger, false);
                 None
@@ -3178,10 +3295,10 @@ impl Composer {
         self.reconcile_call(index)
     }
 
-    fn refuse(&mut self, ledger: &mut Submission, index: usize, detail: String) {
+    fn refuse(&mut self, ledger: &mut Submission, index: usize, detail: String, retryable: bool) {
         let attempt = &self.inflight[index];
         let (terminal, state) = &mut ledger.targets[attempt.target];
-        *state = TargetState::Refused { detail };
+        *state = TargetState::Refused { detail, retryable };
         if let Some(staged) = attempt.params["staged"].as_array() {
             self.holds.retain_mut(|hold| {
                 if *terminal == hold.terminal {
@@ -3213,7 +3330,7 @@ impl Composer {
                 let detail = value.pointer("/error/message").and_then(Value::as_str)
                     .unwrap_or("The host confirmed this prompt was not delivered.")
                     .to_owned();
-                self.refuse(ledger, index, detail);
+                self.refuse(ledger, index, detail, true);
             }
             Some("pending") if reconcile => return self.check_target(ledger, index),
             Some("unknown") => *state = TargetState::Unknown,
@@ -3268,16 +3385,19 @@ impl Composer {
             return;
         }
         let refused = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Refused { .. }));
+        let retry = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Refused { retryable: true, .. }));
         let legacy_lost = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::LegacyLost));
         let unknown = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Checking | TargetState::Unknown));
         let phase = if refused {
             let detail = self.failures(&ledger.targets);
-            let suffix = if unknown || legacy_lost {
-                "Delivery unknown for other targets. Retry sends only to the refused targets."
-            } else {
-                "Retry sends only to those targets."
+            let suffix = match (unknown || legacy_lost, retry) {
+                (true, true) => "Delivery unknown for other targets. Retry sends only to the refused targets.",
+                (false, true) => "Retry sends only to the refused targets.",
+                (true, false) => "Delivery unknown for other targets.",
+                (false, false) => "",
             };
-            Phase::NotDelivered { detail: format!("{detail}. {suffix}") }
+            let detail = if suffix.is_empty() { detail } else { format!("{}. {suffix}", detail.trim_end_matches('.')) };
+            Phase::NotDelivered { detail }
         } else if legacy_lost {
             Phase::Unconfirmed {
                 detail: "Unsupported host: delivery unknown. Resending may run the prompt twice.".into(),
@@ -3302,7 +3422,7 @@ impl Composer {
             let legacy = ledger.targets.iter().all(|(_, state)| matches!(state, TargetState::Delivered { legacy: true, .. }));
             Phase::Delivered { receipt, legacy }
         };
-        self.report(ledger, phase, refused);
+        self.report(ledger, phase, retry);
         if !ledger.restored && (refused || legacy_lost) {
             ledger.restored = true;
             self.restore(Restoring { saved: ledger.draft.clone(), batch: Some(ledger.id) });
@@ -3329,7 +3449,7 @@ impl Composer {
         let handle = Rc::clone(self.submitted.as_ref().expect("approved ledger"));
         let mut ledger = handle.borrow_mut();
         for target in approved.targets {
-            ledger.targets[target].1 = TargetState::Refused { detail: detail.into() };
+            ledger.targets[target].1 = TargetState::Refused { detail: detail.into(), retryable: true };
         }
         self.report(&ledger, Phase::NotDelivered { detail: detail.into() }, true);
         ledger.restored = true;
@@ -3541,6 +3661,7 @@ impl Composer {
 
     fn point_picker_at(&mut self, row: usize) {
         self.cursor = row;
+        if let Some(scroll) = &self.picker_scroll { scroll.scroll_to_item(row); }
         self.paste_picker = None;
     }
 
@@ -4084,26 +4205,29 @@ impl super::Viewer {
             let mut pending = std::collections::VecDeque::from(calls);
             while let Some(mut call) = pending.pop_front() {
                 let reconcile = matches!(call.kind, CallKind::Reconcile { .. });
-                let mut unread = None;
+                let mut mentions = None;
                 if !call.written.is_empty() {
-                    let Ok(mentions) = this.update(cx, |viewer, cx| viewer.prompt_mentions(&call, cx)) else { return };
-                    match mentions.await {
-                        Ok(text) => {
-                            if this.update(cx, |viewer, _| viewer.composer.write_mentions(&mut call, text)).is_err() {
-                                return;
-                            }
-                        }
-                        Err(why) => unread = Some(why),
-                    }
+                    let Ok(read) = this.update(cx, |viewer, cx| viewer.prompt_mentions(&call, cx)) else { return };
+                    mentions = Some(read.await);
                 }
-                let Ok(current) = this.update(cx, |viewer, _| {
-                    viewer.link == generation && viewer.host.is_some()
+                let Ok((current, preserve_command, unread)) = this.update(cx, |viewer, _| {
+                    let current = viewer.link == generation && viewer.host.is_some();
+                    let preserve_command = current && viewer.scene.as_ref().is_some_and(|scene| call.writes_managed_command(scene));
+                    let mut unread = None;
+                    if current && !preserve_command {
+                        match mentions {
+                            Some(Ok(text)) => viewer.composer.write_mentions(&mut call, text),
+                            Some(Err(why)) => unread = Some(why),
+                            None => {}
+                        }
+                    }
+                    (current, preserve_command, unread)
                 }) else {
                     return;
                 };
                 let result = if let Some(why) = unread {
                     Err(TransportError::Server { code: "unavailable".into(), message: why.into() })
-                } else if current {
+                } else if current && !preserve_command {
                     prompt
                         .call(
                             format!("composer-{}", composer_rpc()),
@@ -4116,6 +4240,7 @@ impl super::Viewer {
                     Err(TransportError::Unsent)
                 };
                 let (fault, dead) = match result {
+                    _ if preserve_command => (Err(Fault::CommandMentions), false),
                     Ok(value) => (Ok(value), false),
                     Err(TransportError::Server { code, message }) => {
                         (Err(Fault::Refused { code, message }), false)

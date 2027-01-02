@@ -1297,8 +1297,7 @@ impl Viewer {
         &self, scene: &easl_desktop::Scene, id: &str, camera: easl_desktop::Camera, window: &Window,
     ) -> Option<easl_desktop::Camera> {
         let object = scene.object(id).filter(|object| object.drawable_frame().is_some())?;
-        let mut viewport = self.viewport(window);
-        viewport.h = (viewport.h - self.composer_dock_height_on(Some(scene))).max(0.);
+        let viewport = self.clear_of_prompt(Some(scene), self.viewport(window));
         nav_history::present(camera, scene, object, viewport, true)
     }
 
@@ -1980,7 +1979,7 @@ impl Viewer {
         if !self.work.open || self.dialogs().into_iter().any(|open| open) {
             return;
         }
-        let (at, board) = (xy(event.position), self.viewport(window));
+        let (at, board) = (xy(event.position), self.canvas_base(window, true));
         if board.contains(at) {
             if self.drawer {
                 self.set_drawer(false);
@@ -1992,7 +1991,7 @@ impl Viewer {
 
     /// Whether `at` is over the panel, whose list scrolls by itself.
     pub(super) fn over_panel(&self, at: [f64; 2], window: &Window) -> bool {
-        let board = self.viewport(window);
+        let board = self.canvas_base(window, self.work.open);
         self.work.open && at[1] < board.h && !(board.x..board.x + board.w).contains(&at[0])
     }
 }

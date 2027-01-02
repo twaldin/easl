@@ -61,12 +61,12 @@ extension Board {
     /// the shell's prompt; `watched`: the user is looking at the terminal; `answersKey`: the user
     /// typed in it within `NotifyingAgent.bellAfterKey`. With a program holding the foreground,
     /// it is the lifecycle of the agent in it (`NotifyingAgent`), except a bell that answers a
-    /// key; otherwise a marker (`raiseTerminalNotice`) unless watched. A terminal an integration
-    /// reports gets neither.
+    /// key or a managed owner's viewer; otherwise a marker (`raiseTerminalNotice`) unless watched.
+    /// A terminal an integration reports gets neither.
     @discardableResult
     public func terminalNotified(_ tile: ObjectID, message: String, bell: Bool, program: String?, watched: Bool, answersKey: Bool = false) -> TerminalNoticeEffect {
         guard let terminal = objects[tile], terminal.type == .terminal, !NotifyingAgent.integrationReports(terminal) else { return .none }
-        if let program, !(bell && answersKey) {
+        if let program, !PromptTarget.managedAttach(terminal), !(bell && answersKey) {
             let kind = (NotifyingAgent.reports(terminal) ? terminal.props["agent"]?["kind"]?.string : nil) ?? NotifyingAgent.kind(program: program)
             if watched { seenSinceWorking.insert(tile) } else { seenSinceWorking.remove(tile) }
             // The agent agent.restart relaunched has reported, even if its notice repeats the
@@ -101,7 +101,13 @@ extension Board {
     /// composer's prompts. One idle or done keeps its answer and dot, but if its integration took
     /// messages it takes none any more: what was queued for it bounces (`messageIntegrationDied`).
     public func terminalProgram(_ tile: ObjectID, is program: String?) {
-        guard program == nil, let terminal = objects[tile] else { return }
+        guard let terminal = objects[tile] else { return }
+        if PromptTarget.managedAttach(terminal) {
+            // The viewer can disappear or restart while the registered owner is still alive.
+            expireManagedLease(tile)
+            return
+        }
+        guard program == nil else { return }
         dropComposerPrompts(of: tile)
         let state = terminal.props["lifecycle"]?["state"]?.string
         let busy = state == LifecycleState.working.rawValue || state == LifecycleState.blocked.rawValue

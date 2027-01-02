@@ -98,7 +98,7 @@ func TestAnAsksExpiryAndArchivingAreMeasuredAsItIsAsked(t *testing.T) {
 	f := newFixture(t)
 	board := f.board.ID()
 	twin := f.twin(nil)
-	due := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	due := time.Date(2100, 1, 2, 3, 4, 5, 0, time.UTC)
 	ask := func(on string) map[string]any {
 		return f.call("object.create", map[string]any{"board": on, "type": "question", "props": questionProps(map[string]any{"expiresAt": due.Format(time.RFC3339)})})
 	}
@@ -139,7 +139,7 @@ func TestAsksExpiringTogetherKeepTheDesktopsReadWithinTheLine(t *testing.T) {
 	f := newFixture(t)
 	board := f.board.ID()
 	twin := f.twin(nil)
-	due := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	due := time.Date(2100, 1, 2, 3, 4, 5, 0, time.UTC)
 	ask := func(on string, i int) map[string]any {
 		return f.call("object.create", map[string]any{"board": on, "type": "question", "props": questionProps(map[string]any{
 			"expiresAt": due.Format(time.RFC3339), "question": fmt.Sprintf("Ship build %02d?", i),

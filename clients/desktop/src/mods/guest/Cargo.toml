@@ -1,0 +1,22 @@
+# The JavaScript engine of mods, built by hand into ../engine.wasm: see build.sh.
+[workspace]
+
+[package]
+name = "easl-mods-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rquickjs = "=0.15.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -340,6 +340,11 @@ impl Relay {
         })
     }
 
+    #[cfg(windows)]
+    pub(super) fn local_program(program: &str, args: &[String]) -> Self {
+        Self { program: program.into(), args: args.into(), endpoint: Endpoint::Custom }
+    }
+
     pub fn program(&self) -> &str {
         &self.program
     }

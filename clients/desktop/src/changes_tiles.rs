@@ -86,7 +86,7 @@ impl Viewer {
         if let Some((id, frame)) = matching_review(self.scene.as_ref().unwrap(), base, root.as_deref()) {
             let id = id.to_owned();
             self.edits.notice = None;
-            self.show_link_target_in(&id, frame, self.navigation_viewport(window));
+            self.show_link_target_with_prompt(&id, frame, window, true);
             self.changes.refresh(&id);
             return;
         }

@@ -30,6 +30,10 @@ mod callouts;
 mod draws_on;
 #[path = "scroll_bars.rs"]
 mod scroll_bars;
+#[path = "mod_chrome.rs"]
+mod mod_chrome;
+#[path = "mod_controls.rs"]
+mod mod_controls;
 #[path = "settings_window.rs"]
 mod settings_window;
 #[path = "footer.rs"]
@@ -343,6 +347,8 @@ pub(crate) struct Viewer {
     attention: attention::Attention,
     walk: walkthrough::Walk,
     tile_bar: tile_bar::TileBar,
+    mod_chrome: mod_chrome::ModChrome,
+    mods_subscription: Option<gpui::Subscription>,
     link_notice: Option<(String, &'static str)>,
     reveal: Option<scene_chrome::Reveal>,
     selection: Selection,
@@ -392,7 +398,11 @@ pub(crate) struct Viewer {
     preferences_pending: Option<smol::channel::Receiver<()>>,
     preference_write: Option<smol::Task<()>>,
     settings_window: Option<settings_window::SettingsWindow>,
-    setting_write: Option<Task<()>>,
+    desktop_reset: settings_window::DesktopReset,
+    settings_watch: Option<Task<()>>,
+    settings_reload: Option<smol::channel::Sender<()>>,
+    setting_write: Option<Task<Vec<settings::Change>>>,
+    setting_write_revision: u64,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
@@ -460,10 +470,20 @@ impl<'a> StepKeyId<'a> {
     }
 }
 
+struct HeldTileStep {
+    id: StepKeyId<'static>,
+    key_up: StepKeyId<'static>,
+    #[cfg(target_os = "linux")]
+    x11_code: Option<u8>,
+    action: Action,
+    from_text: bool,
+}
+
 #[derive(Default)]
 struct StepKeys {
     captured: Vec<StepKeyId<'static>>,
     picker: Vec<(StepKeyId<'static>, u64)>,
+    tile_steps: Vec<HeldTileStep>,
 }
 
 impl StepKeys {
@@ -472,7 +492,62 @@ impl StepKeys {
     }
 
     fn capture(&mut self, id: StepKeyId<'_>) {
-        self.captured.push(Self::owned(id));
+        let id = Self::owned(id);
+        if !self.captured.contains(&id) {
+            self.captured.push(id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.captured.clear();
+        self.tile_steps.clear();
+    }
+
+    fn own_tile_step(&mut self, held: HeldTileStep) {
+        self.tile_steps.retain(|entry| entry.id != held.id && entry.key_up != held.key_up);
+        self.tile_steps.push(held);
+    }
+
+    fn tile_step(&self, id: &StepKeyId<'_>) -> Option<(Action, bool)> {
+        self.tile_steps
+            .iter()
+            .find(|entry| entry.id == *id || entry.key_up == *id)
+            .map(|entry| (entry.action, entry.from_text))
+    }
+
+    fn take_tile_step(&mut self, id: &StepKeyId<'_>) -> Option<HeldTileStep> {
+        let i = self.tile_steps.iter().position(|entry| entry.id == *id || entry.key_up == *id)?;
+        Some(self.tile_steps.swap_remove(i))
+    }
+
+    fn release_tile_step(&mut self, id: &StepKeyId<'_>) -> bool {
+        let count = self.tile_steps.len();
+        self.tile_steps.retain(|entry| entry.id != *id && entry.key_up != *id);
+        self.tile_steps.len() != count
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn set_last_x11_code_for_test(&mut self, code: u8) {
+        if let Some(last) = self.tile_steps.last_mut() {
+            last.x11_code = Some(code);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prune_x11_tile_steps(&mut self, is_down: impl Fn(u8) -> bool) -> bool {
+        let mut pruned = false;
+        let mut i = 0;
+        while i < self.tile_steps.len() {
+            if self.tile_steps[i].x11_code.is_some_and(|code| !is_down(code)) {
+                // Keep one-shot key-up suppression until GPUI delivers the release or a fresh press arrives.
+                let held = self.tile_steps.swap_remove(i);
+                self.capture(held.key_up);
+                pruned = true;
+            } else {
+                i += 1;
+            }
+        }
+        pruned
     }
 
     fn owned(id: StepKeyId<'_>) -> StepKeyId<'static> {
@@ -600,6 +675,7 @@ fn open_with_config(
             if !active {
                 viewer.attention.focus_tile = None;
                 viewer.space_down = false;
+                viewer.exit_mod_keys(cx);
                 viewer.shortcuts.cancel_recording();
                 if viewer.close_menu() || viewer.shortcuts.is_open() {
                     cx.notify();
@@ -614,9 +690,15 @@ fn open_with_config(
                     cx.notify();
                 }
                 viewer.answering.blur();
-                viewer.step_keys.captured.clear();
-            } else if viewer.terminals.return_to_window(viewer.selection.single()) | viewer.changes.look_now() {
-                cx.notify();
+                viewer.step_keys.clear();
+                viewer.tile_bar.end_key_run();
+            } else {
+                if viewer.terminals.return_to_window(viewer.selection.single()) | viewer.changes.look_now() {
+                    cx.notify();
+                }
+                if viewer.mods_subscription.is_some() {
+                    viewer.ask_mods(easl_desktop::mods::Ask::Read, cx);
+                }
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
@@ -637,6 +719,9 @@ fn open_with_config(
             let (ready, pending) = smol::channel::bounded(1);
             viewer.preferences_pending = Some(pending);
             viewer.follow_settings(dir.clone(), ready.clone(), cx);
+            if served {
+                viewer.mods_subscription = Some(viewer.start_mods(dir.clone(), cx));
+            }
             cx.spawn_in(window, async move |this, cx| {
                 let (expanded, chrome, diagonal, lasso) = smol::unblock(move || {
                     let read = |name| connect::read_preference(&dir, name);
@@ -762,6 +847,8 @@ impl Viewer {
             attention: attention::Attention::default(),
             walk: walkthrough::Walk::default(),
             tile_bar: Default::default(),
+            mod_chrome: Default::default(),
+            mods_subscription: None,
             link_notice: None,
             reveal: None,
             selection: Selection::default(),
@@ -803,7 +890,11 @@ impl Viewer {
             preferences_pending: None,
             preference_write: None,
             settings_window: None,
+            desktop_reset: Default::default(),
+            settings_watch: None,
+            settings_reload: None,
             setting_write: None,
+            setting_write_revision: 0,
             config_dir,
             ink: InkTiles::default(),
             generation: 0,
@@ -2699,6 +2790,7 @@ impl Viewer {
         let notifications = self.notifications.stop();
         let preferences = self.preference_write.take();
         let setting = self.setting_write.take();
+        self.settings_watch = None;
         self.code_input = CodeInput::default();
         #[cfg(target_os = "linux")]
         {
@@ -2785,22 +2877,30 @@ impl Viewer {
     }
 
     fn canvas_for(&self, window: &Window, panel: bool) -> Frame {
+        self.mod_layout(self.canvas_base(window, panel)).board
+    }
+
+    fn canvas_base(&self, window: &Window, panel: bool) -> Frame {
         let size = window.viewport_size();
         let width = f64::from(size.width);
         let panel = if panel { self.work.open_width(width) } else { 0. };
         canvas(width, size.height.into(), panel, self.work.side(), self.footer_height(size.width))
     }
 
-    /// What the prompt bar and the tile bar take of the board, also of the one that is about to open.
-    fn composer_dock_height(&self) -> f64 {
-        self.composer_dock_height_on(None)
+    /// The top and bottom taken by the Prompt and tile bar, including on a board about to open.
+    fn composer_insets(&self, scene: Option<&Scene>, viewport: Frame) -> [f64; 2] {
+        let shown = (scene.is_some() || self.scene.is_some()) && self.composer_wanted();
+        let above = shown.then(|| self.top_prompt(scene, viewport)).flatten();
+        let bar = self.tile_bar_height(scene, shown && above.is_none());
+        if !shown { return [0., bar]; }
+        let row = self.mod_prompt_height(viewport).map_or(0., f64::from);
+        let prompt = self.composer.height(scene, self.chrome_text()) + row;
+        if let Some(top) = above { [top - viewport.y + prompt, bar] } else { [0., prompt + bar] }
     }
 
-    /// The same over `scene`, a board that is about to be shown.
-    fn composer_dock_height_on(&self, scene: Option<&Scene>) -> f64 {
-        let board = scene.is_some() || self.scene.is_some();
-        let prompt = if board && self.composer_wanted() { self.composer.height(scene, self.chrome_text()) } else { 0. };
-        prompt + self.tile_bar_height(scene)
+    fn clear_of_prompt(&self, scene: Option<&Scene>, viewport: Frame) -> Frame {
+        let [top, bottom] = self.composer_insets(scene, viewport);
+        Frame { y: viewport.y + top, h: (viewport.h - top - bottom).max(0.), ..viewport }
     }
 
     fn composer_visible(&self) -> bool {
@@ -2819,9 +2919,7 @@ impl Viewer {
     }
 
     fn navigation_viewport(&self, window: &Window) -> Frame {
-        let mut viewport = self.viewport(window);
-        viewport.h = (viewport.h - self.composer_dock_height()).max(0.);
-        viewport
+        self.clear_of_prompt(None, self.viewport(window))
     }
 
     /// The part of `viewport` that no toolbar and no prompt bar is over.
@@ -2831,8 +2929,9 @@ impl Viewer {
 
     /// The same over `scene`, a board that is about to be shown.
     fn clear_of_chrome_on(&self, scene: Option<&Scene>, viewport: Frame) -> Frame {
-        let top = self.toolbar_bottom(viewport);
-        Frame { y: viewport.y + top, h: (viewport.h - top - self.composer_dock_height_on(scene)).max(0.), ..viewport }
+        let [top, bottom] = self.composer_insets(scene, viewport);
+        let top = top.max(self.toolbar_bottom(viewport));
+        Frame { y: viewport.y + top, h: (viewport.h - top - bottom).max(0.), ..viewport }
     }
 
     fn sync_previews(&mut self, window: &mut Window) {
@@ -3049,14 +3148,20 @@ impl Viewer {
     }
 
     fn show_link_target(&mut self, id: &str, frame: Frame, window: &Window) {
-        self.show_link_target_in(id, frame, self.viewport(window));
+        self.show_link_target_with_prompt(id, frame, window, false);
     }
 
-    fn show_link_target_in(&mut self, id: &str, frame: Frame, viewport: Frame) {
+    fn show_link_target_with_prompt(&mut self, id: &str, frame: Frame, window: &Window, reserve_prompt: bool) {
         self.clear_walk();
+        let board = self.viewport(window);
+        let viewport = if reserve_prompt || self.composer_visible() && self.top_prompt(None, board).is_some() {
+            self.clear_of_prompt(None, board)
+        } else { board };
         let mut destination = nav_history::reveal(self.camera, frame, viewport);
         let shown = destination.screen_frame(frame);
-        if let Some(clear) = self.view_below_toolbar(viewport, shown) {
+        if let Some(toolbar) = self.view_below_toolbar(board, shown) {
+            let y = toolbar.y.max(viewport.y);
+            let clear = Frame { y, h: (viewport.y + viewport.h - y).max(0.), ..viewport };
             if shown.w <= clear.w && shown.h <= clear.h {
                 // It keeps its zoom, though it has less room around it: the text of a tile is sharpest at 100%.
                 destination.center_on(frame, clear);
@@ -3573,7 +3678,7 @@ impl Viewer {
         if self.point_key(&event.keystroke.key, cx) {
             return cx.stop_propagation();
         }
-        let Some(held) = self.held(event) else {
+        let Some((held, key_id)) = self.held(event) else {
             if self.step_keys.contains(&StepKeyId::new(event.native_key_code, &event.keystroke.key))
                 || self.dialogs().into_iter().any(|open| open)
                 || self.composer.focused()
@@ -3588,6 +3693,13 @@ impl Viewer {
             }
             return;
         };
+        if held && self.repeat_tile_step_key(event, &key_id, self.keyboard.is_focused(window), window, cx) {
+            return;
+        }
+        // Mod buttons keep the viewer's focus and pass every key through held(), including X11.
+        if self.mod_key(event, held, window, cx) {
+            return cx.stop_propagation();
+        }
         if self.confirmation.is_some() {
             cx.stop_propagation();
             if !held && self.confirmation_key(&event.keystroke, cx) {
@@ -3615,6 +3727,10 @@ impl Viewer {
         if dialog_open && !held && !self.shortcuts.is_open() && self.app_shortcut(key) == Some(Action::Quit) {
             cx.stop_propagation();
             return window.remove_window();
+        }
+        // Their own chords type nothing, so they also act from a text. One that the user set might.
+        if self.default_tile_step_key(event, held, key_id.clone(), self.keyboard.is_focused(window), window, cx) {
+            return;
         }
         if !dialog_open && !composing && self.question_text_key(event, cx) {
             return;
@@ -3766,7 +3882,7 @@ impl Viewer {
             self.shortcut_key(key, held, cx);
         } else if self.settings_window.is_some() {
             cx.stop_propagation();
-            self.settings_key(key, window, cx);
+            self.settings_key(key, held, window, cx);
         } else if self.menu.is_some() {
             cx.stop_propagation();
             self.menu_key(&event.keystroke, held, window, cx);
@@ -3801,6 +3917,12 @@ impl Viewer {
                     return;
                 }
             }
+            // Rebound tile-step chords must not steal physical editing shortcuts or AltGr text from a focused tile.
+            let action = action.filter(|action| {
+                !action.goes_through_tiles()
+                    || (matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+                        && !self.tile_editing_shortcut(key, window))
+            });
             let zoom = matches!(action, Some(Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom));
             // From a terminal only what acts there got this far.
             let tile_command = zoom || action == Some(Action::LeaveTile)
@@ -3828,7 +3950,11 @@ impl Viewer {
                     || action == Action::Quit && self.answering.typing_note().is_none())
             {
                 cx.stop_propagation();
-                if !held && !self.answering.repeats(key) {
+                if action.goes_through_tiles() {
+                    if !held {
+                        self.begin_tile_step_key(event, key_id, action, false, window, cx);
+                    }
+                } else if !held && !self.answering.repeats(key) {
                     self.app_action(action, window, cx);
                 }
             } else {
@@ -3848,6 +3974,115 @@ impl Viewer {
         }
     }
 
+    /// Owns repeats of a physical key that began a tile-step or preset-zoom chord until key-up,
+    /// so lifting modifiers early never leaks bare or partial keys into a focused surface.
+    fn repeat_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        key_id: &StepKeyId<'_>,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((action, from_text)) = self.step_keys.tile_step(key_id) else {
+            return false;
+        };
+        cx.stop_propagation();
+        let dialog_open = self.dialogs().into_iter().any(|open| open);
+        let chord_matches = !dialog_open
+            && self.confirmation.is_none()
+            && self.browsers.dialog().is_none()
+            && focused
+            && if from_text {
+                self.app_shortcut(&event.keystroke) == Some(action)
+                    && self.shortcuts.is_default(action)
+            } else {
+                (self.app_shortcut(&event.keystroke) == Some(action)
+                    || self.shortcuts.lookup_from_terminal(&event.keystroke) == Some(action))
+                    && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+                    && !self.tile_editing_shortcut(&event.keystroke, window)
+                    && !self.composer.focused()
+                    && self.edits.texts.open.is_none()
+                    && !self.code_input.finding()
+                    && !self.filters_changes()
+                    && matches!(self.answering.keys(), Keys::Browse)
+            };
+        if chord_matches {
+            self.step_key(action, true, window, cx);
+        } else {
+            self.demote_tile_step_key(event, key_id);
+        }
+        true
+    }
+
+    /// Runs a default Hyper+arrow tile/preset-zoom shortcut from any focused board, text, or link surface.
+    fn default_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        held: bool,
+        key_id: StepKeyId<'static>,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.dialogs().into_iter().any(|open| open)
+            || self.confirmation.is_some()
+            || self.browsers.dialog().is_some()
+            || !focused
+        {
+            return false;
+        }
+        let Some(action) = self
+            .app_shortcut(&event.keystroke)
+            .filter(|action| action.goes_through_tiles())
+            .filter(|&action| self.shortcuts.is_default(action))
+        else {
+            return false;
+        };
+        cx.stop_propagation();
+        if !held {
+            self.begin_tile_step_key(event, key_id, action, true, window, cx);
+        }
+        true
+    }
+
+    fn begin_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        id: StepKeyId<'static>,
+        action: Action,
+        from_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_glide();
+        self.step_key(action, false, window, cx);
+        // Leaving a note editor latches its closing key; keep an owned repeating chord unlatched.
+        self.answering.lift();
+        #[cfg(target_os = "linux")]
+        let x11_code = self.keys.as_mut().and_then(|keys| {
+            keys.unlatch_last();
+            keys.last_press()
+        });
+        let key_up = StepKeys::owned(StepKeyId::new(event.native_key_code, &event.keystroke.key));
+        self.step_keys.own_tile_step(HeldTileStep {
+            id,
+            key_up,
+            #[cfg(target_os = "linux")]
+            x11_code,
+            action,
+            from_text,
+        });
+    }
+
+    fn demote_tile_step_key(&mut self, event: &gpui::KeyDownEvent, id: &StepKeyId<'_>) {
+        if let Some(held) = self.step_keys.take_tile_step(id) {
+            self.step_keys.capture(held.key_up);
+            self.tile_bar.end_key_run();
+        }
+        self.capture_navigation_key(event);
+    }
+
     fn tile_editing_shortcut(&self, key: &gpui::Keystroke, window: &Window) -> bool {
         let selected = self.selection.single();
         if self.terminals.typing().is_some_and(|id| Some(id) == selected) {
@@ -3865,7 +4100,13 @@ impl Viewer {
 
     fn key_up(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        if self.step_keys.release(&StepKeyId::new(event.native_key_code, &key.key)) {
+        let id = StepKeyId::new(event.native_key_code, &key.key);
+        let tile_step_up = self.step_keys.release_tile_step(&id);
+        if tile_step_up {
+            self.tile_bar.end_key_run();
+        }
+        let step_up = self.step_keys.release(&id);
+        if tile_step_up || step_up {
             cx.stop_propagation();
         } else {
             self.browser_key_up(key, window, cx);
@@ -3904,7 +4145,7 @@ impl Viewer {
     /// repeats nothing lifts the answers' latch from the key that it held: that key came up, or
     /// another went down. Elsewhere the platform reports repeats, and Step captures match
     /// only the native key code (or the exact name for events without a code).
-    fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<bool> {
+    fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<(bool, StepKeyId<'static>)> {
         let step_key = StepKeyId::new(event.native_key_code, &event.keystroke.key);
         let picker = self.find.as_ref().and_then(Find::go_to_session);
         #[cfg(target_os = "linux")]
@@ -3924,24 +4165,32 @@ impl Viewer {
                     if press.latched {
                         return None;
                     }
+                    let id = StepKeyId::Physical(event.native_key_code.unwrap_or(u32::from(press.code)));
                     if !press.repeat {
+                        if self.step_keys.release_tile_step(&id) || self.step_keys.release_tile_step(&step_key) {
+                            self.tile_bar.end_key_run();
+                        }
                         self.step_keys.release(&step_key);
                         self.answering.lift();
                     }
-                    let id = StepKeyId::Physical(event.native_key_code.unwrap_or(u32::from(press.code)));
-                    return self.step_keys.picker_press(id, picker, press.repeat).then_some(press.repeat);
+                    return self.step_keys.picker_press(id.clone(), picker, press.repeat)
+                        .then_some((press.repeat, id));
                 }
                 _ if event.keystroke.key == "space" => self.space_key = None,
                 _ => {}
             }
         }
+        let id = StepKeys::owned(step_key);
         if !event.is_held {
-            self.step_keys.release(&step_key);
-        } else if self.step_keys.contains(&step_key) {
+            if self.step_keys.release_tile_step(&id) {
+                self.tile_bar.end_key_run();
+            }
+            self.step_keys.release(&id);
+        } else if self.step_keys.contains(&id) {
             return None;
         }
-        (self.step_keys.picker_press(step_key, picker, event.is_held)
-            && !self.answering.latched(&event.keystroke)).then_some(event.is_held)
+        (self.step_keys.picker_press(id.clone(), picker, event.is_held)
+            && !self.answering.latched(&event.keystroke)).then_some((event.is_held, id))
     }
 
     /// Takes the releases that the window's own record of its keys has before its next press or
@@ -3961,6 +4210,11 @@ impl Viewer {
             follow(keys)?;
             Ok(space.is_some_and(|code| !keys.is_down(code)))
         });
+        if let Some(keys) = &self.keys
+            && self.step_keys.prune_x11_tile_steps(|code| keys.is_down(code))
+        {
+            self.tile_bar.end_key_run();
+        }
         self.browser_releases();
         if up == Some(true) {
             self.space_key = None;
@@ -5201,32 +5455,36 @@ impl Viewer {
     /// Shows the settings in `dir` now, which `ready` tells, and after every change.
     fn follow_settings(&mut self, dir: PathBuf, ready: smol::channel::Sender<()>, cx: &mut Context<Self>) {
         let mut ready = Some(ready);
-        #[cfg(target_os = "linux")]
-        let changes = settings::watch(dir.clone());
-        cx.spawn(async move |this, cx| loop {
-            let from = dir.clone();
-            let read = smol::unblock(move || settings::load(&from, &crate::ghostty::Places::here())).await;
-            let shown = this.update(cx, |viewer, cx| match read {
-                // What is dragged goes to the file, and comes back from there, when it is let go.
-                Ok(_) if viewer.settings_window.as_ref().is_some_and(|window| window.dragged()) => {}
-                Ok(read) => viewer.show_settings(read, cx),
-                Err(error) => {
-                    viewer.edits.notice = Some(error.into());
-                    cx.notify();
-                }
-            });
-            if shown.is_err() {
-                return;
+        let (settings_reload, reload) = smol::channel::bounded(1);
+        self.settings_reload = Some(settings_reload);
+        self.settings_watch = Some(cx.spawn(async move |this, cx| {
+            let mut watch = settings::watch(dir.clone(), settings::WatchFiles::Settings).await;
+            loop {
+                let from = dir.clone();
+                let (refreshed, read) = smol::unblock(move || {
+                    if let Some((watch, _)) = &mut watch { watch.refresh(); }
+                    (watch, settings::load(&from, &crate::ghostty::Places::here()))
+                }).await;
+                watch = refreshed;
+                let shown = this.update(cx, |viewer, cx| match read {
+                    // A drag writes when it ends. Do not replace its appearance mid-gesture.
+                    Ok(_) if viewer.settings_window.as_ref().is_some_and(|window| window.dragged()) => {}
+                    Ok(read) => viewer.show_settings(read, cx),
+                    Err(error) => {
+                        viewer.edits.notice = Some(error.into());
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() { return; }
+                ready.take();
+                let changed = if let Some((_, changes)) = &watch {
+                    smol::future::or(changes.recv(), reload.recv()).await
+                } else {
+                    reload.recv().await
+                };
+                if changed.is_err() { return; }
             }
-            ready.take();
-            #[cfg(target_os = "linux")]
-            let changed = changes.recv().await.is_ok();
-            #[cfg(not(target_os = "linux"))]
-            let changed = false;
-            if !changed {
-                return;
-            }
-        }).detach();
+        }));
     }
 
     fn show_settings(&mut self, settings: settings::Settings, cx: &mut Context<Self>) {
@@ -5311,6 +5569,20 @@ impl Viewer {
         match self.selected_frame() {
             Some(frame) => self.camera = nav_history::show_at(self.camera, frame, self.clear_of_chrome(viewport), zoom),
             None => self.camera.zoom_to(zoom, center(viewport)),
+        }
+    }
+
+    /// Shows the selection, or else what is in the middle of `viewport`, at the next of a few round levels.
+    pub(super) fn zoom_to_preset(&mut self, larger: bool, viewport: Frame) {
+        const PERCENT: [f64; 9] = [25., 50., 75., 100., 125., 150., 200., 300., 400.];
+        let now = (self.camera.zoom() * 100.).round();
+        let next = if larger {
+            PERCENT.into_iter().find(|&level| level > now)
+        } else {
+            PERCENT.into_iter().rev().find(|&level| level < now)
+        };
+        if let Some(level) = next {
+            self.zoom_level(level / 100., viewport);
         }
     }
 
@@ -5659,7 +5931,7 @@ impl Viewer {
                     }
                 }
                 if page {
-                    self.web.passes(object, far.then_some(scale));
+                    self.web.passes(object, far.then_some(zoom * f64::from(scale)));
                     if far && object.kind == Kind::Html {
                         // A page's first frame may not have all of it.
                         self.browsers.draw_on(object);
@@ -5707,7 +5979,8 @@ impl Viewer {
                     }
                     if rendered {
                         let undrawn = self.web.draws() || self.images.undrawn(&object.id);
-                        if let Some(local) = self.web.observe(object, zoom * f64::from(scale), scale, undrawn) {
+                        let display = if far { 0. } else { scale };
+                        if let Some(local) = self.web.observe(object, zoom * f64::from(scale), display, undrawn) {
                             art = local;
                         } else if matches!(art, ImageArt::Static) && self.images.asking() {
                             art = ImageArt::Local(None, Some("Loading…".into()));
@@ -6226,8 +6499,10 @@ impl Render for Viewer {
         };
         self.answering.follow_selection(self.selection.single());
         self.follow_work_settings();
-        let viewport = self.viewport(window);
-        self.keep_board_fitted(viewport, window.viewport_size());
+        let mods = self.prepare_mod_chrome(self.canvas_base(window, self.work.open), cx);
+        let viewport = mods.board;
+        let mod_docks = self.mod_fit_docks();
+        self.keep_board_fitted(viewport, board_tabs::FitRoom { window: window.viewport_size(), mod_docks });
         if let Some((started, from)) = self.zoom_clamp {
             let remaining = 1. - started.elapsed().as_secs_f64() / 0.14;
             if remaining <= 0. || self.camera.zoom() <= 1. {
@@ -6278,10 +6553,11 @@ impl Render for Viewer {
         self.sync_work(cx);
         self.refresh_work();
         let panel_width = self.work.width(window_width.into());
-        let mut beside = [0.; 2];
+        let beside = [viewport.x as f32, (f64::from(window_width) - viewport.x - viewport.w) as f32];
+        let below = f64::from(window.viewport_size().height) - viewport.y - viewport.h;
+        let top_prompt = self.composer_visible() && self.top_prompt(None, viewport).is_some();
         if self.work.open {
             board = board.child(self.work_panel(panel_width, window, cx));
-            beside[usize::from(self.work.side() == Side::Right)] = panel_width as f32;
         }
         self.follow_question_times(cx);
         self.renew_menu(window);
@@ -6382,6 +6658,7 @@ impl Render for Viewer {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                viewer.exit_mod_keys(cx);
                 viewer.agent_calls.acted();
                 if viewer.point_press(event, window, cx) || viewer.press_again(event, window, cx) {
                     return cx.stop_propagation();
@@ -6433,6 +6710,7 @@ impl Render for Viewer {
                     viewer.scroll_board(event, false, window, cx);
                 }
             }))
+            .children(self.begin_mod_buttons(window, cx))
             .child(board)
             .children(slim)
             .children(status.map(|(tabs, status, asks)| {
@@ -6478,8 +6756,7 @@ impl Render for Viewer {
                         div().flex().items_center().gap_2().text_size(chrome.px(11.))
                             .children(self.menu_strip(window_width, cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
-                                .children(self.edits.footer_notice()
-                                    .or_else(|| self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)))
+                                .children(self.footer_notice()
                                     .or_else(|| drawer_hint(self.drawer, asks > 0, self.answer_mode()).map(SharedString::from))
                                     .or_else(|| edit_hint(None, self.tool)))),
                     )
@@ -6493,15 +6770,18 @@ impl Render for Viewer {
                 .then(|| input_handler(cx)))
             .children(self.terminal_input(cx))
             .children(self.browser_input(window, cx))
-            .children(self.prompt_and_tile_bars(footer_height, beside, pixels(viewport.h), cx))
+            .children((!top_prompt).then(|| self.prompt_and_tile_bars(below, beside, viewport, cx)).flatten())
             .children(self.lit_bar(cx))
             .children(self.drawing_overlay(viewport, cx))
-            .children(self.way_back(viewport, footer_height, cx))
-            .children(self.tile_preview(window))
+            .children(self.mod_overlays(mods, cx))
+            .children(top_prompt.then(|| self.prompt_and_tile_bars(below, beside, viewport, cx)).flatten())
+            .children(self.way_back(viewport, below, cx).map(|pill| pill.child(self.cover_mod_buttons())))
+            .children(self.tile_preview(window).map(|tip| tip.child(self.cover_mod_buttons())))
+            .children(self.mod_key_ring())
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
-            .children(self.lifecycle.render(chrome, cx))
+            .children(self.lifecycle.render(self.connection.local(), chrome, cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(chrome, cx)))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
@@ -7143,7 +7423,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     pub(super) fn tile_bar_middle(viewer: &Viewer, window: &Window) -> gpui::Point<Pixels> {
         let view = viewer.viewport(window);
-        gpui::point(pixels(view.x + view.w / 2.), pixels(view.y + view.h - viewer.composer_dock_height() + 17.))
+        gpui::point(pixels(view.x + view.w / 2.), pixels(view.y + view.h - viewer.composer_insets(None, view)[1] + 17.))
     }
 
     #[cfg(target_os = "linux")]
@@ -7285,21 +7565,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_fitted_board_fits_a_resized_window_until_the_user_moves_the_view() {
+    fn a_fitted_board_fits_changed_chrome_and_windows_until_the_user_moves_the_view() {
         with_keyboard_board(json!([
             {"id":"obj_note", "type":"note", "rev":1, "z":0, "frame":{"x":0, "y":0, "w":3000, "h":2000}, "props":{}},
         ]), |cx, handle| {
             handle.update(cx, |viewer, _, _| {
                 let resize = |viewer: &mut Viewer, w: f64| {
-                    viewer.keep_board_fitted(Frame { x: 0., y: 0., w, h: 900. }, gpui::size(pixels(w), px(944.)));
+                    viewer.keep_board_fitted(Frame { x: 0., y: 0., w, h: 900. },
+                        board_tabs::FitRoom { window: gpui::size(pixels(w), px(900.)), mod_docks: [false; 5] });
                     viewer.camera.zoom()
                 };
                 viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
                 let narrow = resize(viewer, 700.);
                 let wide = resize(viewer, 1400.);
                 assert!(wide > 1.5 * narrow, "{narrow} -> {wide}");
+                let frame = Frame { x: 0., y: 0., w: 1400., h: 600. };
+                let window = gpui::size(px(1400.), px(900.));
+                let wide_at = viewer.camera.offset;
+                viewer.hide_board_chrome = true;
+                viewer.keep_board_fitted(frame, board_tabs::FitRoom { window, mod_docks: [false; 5] });
+                assert_eq!((viewer.camera.zoom(), viewer.camera.offset), (wide, wide_at), "ordinary chrome moved the board");
+                viewer.hide_board_chrome = false;
+                // A mod dock takes space without resizing the window.
+                viewer.keep_board_fitted(frame, board_tabs::FitRoom { window, mod_docks: [false, true, false, false, false] });
+                let above_dock = viewer.camera.zoom();
+                assert!(above_dock < wide);
                 viewer.camera.pan([8., 0.]);
-                assert_eq!(resize(viewer, 700.), wide, "the user's own view changed");
+                let panned = viewer.camera.offset;
+                assert_eq!(resize(viewer, 700.), above_dock, "the user's own view changed");
+                assert_eq!(viewer.camera.offset, panned);
                 // The window gets its size after the board came and before it is drawn.
                 viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
                 assert_eq!(resize(viewer, 1400.), wide);

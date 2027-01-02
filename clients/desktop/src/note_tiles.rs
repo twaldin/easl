@@ -455,6 +455,8 @@ impl Entry {
     }
 }
 
+type ReleasedPictures = (channel::Sender<Arc<RenderImage>>, Receiver<Arc<RenderImage>>);
+
 #[derive(Default)]
 pub(super) struct NoteTiles {
     pub(super) link: Option<Link>,
@@ -478,7 +480,7 @@ pub(super) struct NoteTiles {
     quoting: usize,
     quote_serial: u64,
     picture_serial: u64,
-    released_pictures: OnceCell<(channel::Sender<Arc<gpui::RenderImage>>, Receiver<Arc<gpui::RenderImage>>)>,
+    released_pictures: OnceCell<ReleasedPictures>,
 }
 
 impl NoteTiles {
