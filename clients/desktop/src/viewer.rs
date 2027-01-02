@@ -5979,7 +5979,8 @@ impl Viewer {
                     }
                     if rendered {
                         let undrawn = self.web.draws() || self.images.undrawn(&object.id);
-                        if let Some(local) = self.web.observe(object, zoom * f64::from(scale), scale, undrawn) {
+                        let display = if far { 0. } else { scale };
+                        if let Some(local) = self.web.observe(object, zoom * f64::from(scale), display, undrawn) {
                             art = local;
                         } else if matches!(art, ImageArt::Static) && self.images.asking() {
                             art = ImageArt::Local(None, Some("Loading…".into()));

@@ -483,21 +483,37 @@ impl WebTiles {
     /// Keep visible overview previews in the cache at the density the canvas needs.
     pub(super) fn passes(&mut self, object: &BoardObject, overview: Option<f64>) {
         if let Some(density) = overview
-            && self.draws() && object.kind == Kind::Html
+            && self.draws()
         {
-            let size = body_size(object);
-            let scale = tier(size, density);
-            match self.entries.get_mut(&object.id) {
-                Some(entry) if entry.seen == self.frame => {}
-                Some(entry) if entry.rev >= object.rev && entry.size == size && !entry.again
-                    && entry.still.as_ref().is_some_and(|still| still.scale.is_none_or(|drawn| drawn >= scale - 0.01)) =>
-                {
-                    (entry.seen, entry.scale) = (self.frame, scale);
+            match object.kind {
+                Kind::Html => {
+                    let size = body_size(object);
+                    let scale = tier(size, density);
+                    match self.entries.get_mut(&object.id) {
+                        Some(entry) if entry.seen == self.frame => {}
+                        Some(entry) if entry.rev >= object.rev && entry.size == size && !entry.again
+                            && entry.still.as_ref().is_some_and(|still| still.scale.is_none_or(|drawn| drawn >= scale - 0.01)) =>
+                        {
+                            (entry.seen, entry.scale) = (self.frame, scale);
+                        }
+                        _ => {
+                            // The overview's picture only needs to be sharp at its own zoom, not at 100%.
+                            self.observe(object, density, 0., true);
+                        }
+                    }
                 }
-                _ => {
-                    // The overview's picture only needs to be sharp at its own zoom, not at 100%.
-                    self.observe(object, density, 0., true);
+                Kind::Video => {
+                    if let Some(entry) = self.entries.get_mut(&object.id)
+                        && entry.seen != self.frame
+                    {
+                        if entry.still.is_some() {
+                            (entry.seen, entry.scale) = (self.frame, tier(entry.size, density));
+                        } else if self.jobs.iter().any(|job| job.id == object.id && job.renews.is_none()) {
+                            entry.seen = self.frame;
+                        }
+                    }
                 }
+                _ => {}
             }
         }
         if let Some(entry) = self.entries.get_mut(&object.id) {
@@ -1858,10 +1874,23 @@ mod tests {
     #[test]
     fn an_overview_keeps_its_html_previews_and_sharpens_them_on_zoom() {
         let mut tiles = WebTiles::default();
+        let uncached_video: BoardObject = serde_json::from_str(&json!({
+            "id": "obj_video_new", "type": "video", "rev": 1, "z": 5,
+            "frame": {"x": 5250, "y": 0, "w": 1050, "h": 1050}, "props": {"path": "clip.mp4"}
+        }).to_string()).unwrap();
         let objects: Vec<BoardObject> = (0..5).map(|at| serde_json::from_str(&json!({
-            "id": format!("obj_page{at}"), "type": "html", "rev": 1, "z": at,
-            "frame": {"x": at * 1050, "y": 0, "w": 1050, "h": 1050}, "props": {"html": "Hi"}
+            "id": format!("obj_page{at}"),
+            "type": if at == 0 { "video" } else { "html" },
+            "rev": 1, "z": at,
+            "frame": {"x": at * 1050, "y": 0, "w": 1050, "h": 1050},
+            "props": if at == 0 { json!({"path": "clip.mp4"}) } else { json!({"html": "Hi"}) }
         }).to_string()).unwrap()).collect();
+
+        // An uncached visible video does not queue new work from passes().
+        tiles.begin([0.; 2]);
+        tiles.passes(&uncached_video, Some(0.2));
+        assert!(tiles.wanted.is_empty());
+
         let large = drawn(2048, 1).image.unwrap();
         tiles.begin([0.; 2]);
         for object in &objects[..4] {
@@ -1871,9 +1900,12 @@ mod tests {
         }
 
         tiles.begin([0.; 2]);
+        tiles.passes(&uncached_video, Some(0.2));
         for object in &objects {
             tiles.passes(object, Some(0.2));
         }
+        assert_eq!((tiles.entries[&objects[0].id].seen, tiles.entries[&objects[0].id].scale), (tiles.frame, 0.25));
+        assert!(tiles.wanted.iter().all(|wanted| wanted.id != objects[0].id && wanted.id != uncached_video.id));
         let smaller = tiles.choose(|_| false).unwrap();
         assert_ne!(smaller.id, objects[4].id, "make room rather than evict a visible page");
         assert_eq!(smaller.scale, 0.25);
@@ -1881,6 +1913,7 @@ mod tests {
 
         for _ in 0..2 {
             tiles.begin([0.; 2]);
+            tiles.passes(&uncached_video, Some(0.2));
             for object in &objects {
                 tiles.passes(object, Some(0.2));
             }
@@ -1890,12 +1923,94 @@ mod tests {
             }
         }
         assert!(objects.iter().all(|object| tiles.still(&object.id).is_some()));
+        assert!(tiles.still(&uncached_video.id).is_none());
         assert!(tiles.choose(|_| false).is_none(), "a still board kept scheduling captures");
 
         let object = &objects[4];
         tiles.begin([0.; 2]);
-        assert!(matches!(tiles.observe(object, 2., 2., true), Some(Art::Local(Some(_), _))));
+        assert!(matches!(tiles.observe(object, 2., 2., true), Some(Art::Local(Some(_), None))));
         assert_eq!(tiles.choose(|_| false).unwrap().scale, tier(body_size(object), 2.));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fitted_overview_sketch_and_direct_render_keep_screen_density_and_sharpen_on_zoom() {
+        use super::super::overview::{Bar, Contents};
+        use super::super::tests::with_keyboard_board;
+        use super::super::tile_frame;
+        use std::borrow::Cow;
+
+        fn sketch(viewer: &mut Viewer, zoom: f64, density: f32, object: &BoardObject, window: &Window) -> bool {
+            let chrome = viewer.chrome_text();
+            let bar = Bar {
+                title: Cow::Borrowed(object.title()), mark: tile_frame::mark(object, None),
+                says: None, author: None, place: None, percent: None, cross: false,
+            };
+            Contents {
+                notes: &mut viewer.notes, code: &mut viewer.code, changes: &mut viewer.changes,
+                images: &mut viewer.images, web: &mut viewer.web, browsers: &viewer.browsers,
+                graphs: &mut viewer.graphs, terminals: &viewer.terminals, chrome, zoom, density, live: true,
+            }.sketch(object, &bar, window).is_ok()
+        }
+
+        let objects = json!([
+            {"id": "obj_html", "type": "html", "rev": 1, "z": 0, "frame": {"x": 0, "y": 0, "w": 640, "h": 506}, "props": {"html": "Hi"}},
+            {"id": "obj_video", "type": "video", "rev": 1, "z": 1, "frame": {"x": 700, "y": 0, "w": 640, "h": 506}, "props": {"path": "clip.mp4"}}
+        ]);
+        with_keyboard_board(objects, |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let html = viewer.scene.as_ref().unwrap().object("obj_html").unwrap().clone();
+                let video = viewer.scene.as_ref().unwrap().object("obj_video").unwrap().clone();
+                let html_small = drawn(160, 1).image.unwrap();
+                let video_small = drawn(160, 2).image.unwrap();
+
+                // Retina overview sketch + passes stays at 0.25x and does not re-queue after 0.25x stills land.
+                viewer.web.begin([0.; 2]);
+                let _ = sketch(viewer, 0.1, 2., &html, window);
+                let _ = sketch(viewer, 0.1, 2., &video, window);
+                viewer.web.passes(&html, Some(0.2));
+                viewer.web.passes(&video, Some(0.2));
+                assert!(viewer.web.wanted.iter().all(|wanted| wanted.scale == 0.25));
+
+                viewer.web.keep(&html.id, body_size(&html), Some(0.25), Drawn { image: Some(html_small.clone()), ..drawn(1, 1) }, |_| ());
+                viewer.web.keep(&video.id, body_size(&video), Some(0.25), Drawn { image: Some(video_small.clone()), ..drawn(1, 2) }, |_| ());
+                viewer.web.begin([0.; 2]);
+                assert!(sketch(viewer, 0.1, 2., &html, window) && sketch(viewer, 0.1, 2., &video, window));
+                viewer.web.passes(&html, Some(0.2));
+                viewer.web.passes(&video, Some(0.2));
+                assert!(viewer.web.wanted.is_empty());
+
+                // Reading-zoom miniature sketch keeps HTML at display density and video at BODY_ZOOM * display.
+                viewer.web.begin([0.; 2]);
+                assert!(sketch(viewer, 1., 2., &html, window) && sketch(viewer, 1., 2., &video, window));
+                let html_read = viewer.web.wanted.iter().find(|wanted| wanted.id == html.id).unwrap();
+                let video_read = viewer.web.wanted.iter().find(|wanted| wanted.id == video.id).unwrap();
+                assert_eq!((html_read.scale, html_read.sharper), (tier(body_size(&html), 2.), true));
+                assert_eq!((video_read.scale, video_read.sharper), (tier(body_size(&video), BODY_ZOOM * 2.), true));
+
+                // Full draw_board at fit zoom (far && itself) stays at 0.25x and sharpens cleanly on zoom-in.
+                viewer.camera = Default::default();
+                viewer.camera.zoom_to(0.1, [0.; 2]);
+                viewer.web.entries.clear();
+                let viewport = viewer.viewport(window);
+                let _ = viewer.draw_board(viewport, Default::default(), window, cx);
+                assert!(viewer.web.wanted.iter().any(|wanted| wanted.id == html.id));
+                assert!(viewer.web.wanted.iter().all(|wanted| wanted.scale == 0.25));
+
+                viewer.web.keep(&html.id, body_size(&html), Some(0.25), Drawn { image: Some(html_small.clone()), ..drawn(1, 3) }, |_| ());
+                viewer.web.keep(&video.id, body_size(&video), Some(0.25), Drawn { image: Some(video_small.clone()), ..drawn(1, 4) }, |_| ());
+                let _ = viewer.draw_board(viewport, Default::default(), window, cx);
+                assert!(viewer.web.wanted.is_empty());
+                assert_eq!((viewer.web.entries[&html.id].seen, viewer.web.entries[&video.id].seen), (viewer.web.frame, viewer.web.frame));
+
+                viewer.camera.zoom_to(1., [0.; 2]);
+                let _ = viewer.draw_board(viewport, Default::default(), window, cx);
+                assert!(Arc::ptr_eq(viewer.web.still(&html.id).unwrap(), &html_small));
+                assert!(viewer.web.entries[&html.id].label.is_none());
+                let zoom_in = viewer.web.wanted.iter().find(|wanted| wanted.id == html.id).unwrap();
+                assert_eq!((zoom_in.scale, zoom_in.sharper), (tier(body_size(&html), f64::from(window.scale_factor())), true));
+            }).unwrap();
+        });
     }
 
     #[cfg(unix)]
