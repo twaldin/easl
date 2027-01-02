@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.33
+
+**Fixed**
+- Jumping to a tall tile via Find (`/`) or Go to now frames its title bar and top links clear of the floating drawing toolbar, narrow callout pill row, and top Prompt bar, keeping the tile at readable interactive zoom on short windows.
+
 ## desktop-v0.3.32
 
 **Added**
