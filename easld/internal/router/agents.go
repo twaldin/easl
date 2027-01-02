@@ -763,7 +763,8 @@ func (r *Router) executePrompt(ctx context.Context, rid any, p map[string]any, b
 	if err != nil {
 		return nil, err
 	}
-	if _, restarting := r.restarts[terminal.ID]; restarting {
+	composer := boolParam(p, "composer")
+	if _, restarting := r.restarts[terminal.ID]; restarting && (composer || !board.ManagedAttach(terminal)) {
 		return nil, restartingFailure(terminal.ID)
 	}
 	// A message integration killed since it last reported is found here, before anything is
@@ -771,9 +772,12 @@ func (r *Router) executePrompt(ctx context.Context, rid any, p map[string]any, b
 	if r.noteIntegrationGone(b, terminal.ID) || b.AgentExited(terminal.ID) {
 		return nil, agentExited(terminal)
 	}
-	composer := boolParam(p, "composer")
+	terminal = b.Objects()[terminal.ID] // An expired lease may have just been suspended.
 	if !composer && board.TakesMessages(terminal) {
 		return r.queueMessage(ctx, rid, text, terminal, b, mentions, caller, label, when, id)
+	}
+	if board.ManagedAttach(terminal) && !board.TakesMessages(terminal) {
+		return nil, fail(api.CodeUnavailable, "%s has no active owner integration; use the viewer's own editor between launches", terminal.ID)
 	}
 	if when == "next-turn" && stateOf(terminal) == "working" {
 		return nil, fail(api.CodeConflict, "%s is in its turn and its integration takes no messages, so typed text would join that turn; agent.wait for it and send again, or send with when: \"now\"", terminal.ID)
@@ -1165,6 +1169,18 @@ func (r *Router) restart(rid any, p map[string]any) (any, error) {
 		return nil, typingFailure(terminal.ID)
 	}
 	agent := asMap(terminal.Props["agent"])
+	viewer := board.ManagedAttach(terminal)
+	if viewer {
+		if mode != "fresh" {
+			return nil, fail(api.CodeUnavailable, "%s's owner is managed by its supervisor; fresh restarts only the viewer", terminal.ID)
+		}
+		if !board.OwnerViewerCommand(terminal) {
+			return nil, fail(api.CodeUnavailable, "%s has no configured T-Stack viewer command to restart", terminal.ID)
+		}
+		if len(strings_(p["args"])) > 0 {
+			return nil, invalid("restarting an owner viewer does not take agent arguments")
+		}
+	}
 	if !boolParam(p, "force") {
 		if err := r.restartRefusal(b, terminal, agent); err != nil {
 			return nil, err
@@ -1183,7 +1199,7 @@ func (r *Router) restart(rid any, p map[string]any) (any, error) {
 	}
 	// A terminal easld owns runs in easld's own session: easld restarts it, no client needed.
 	if owned {
-		return r.restartOwned(rid, b, terminal, mode, args, boolParam(p, "force"))
+		return r.restartOwned(rid, b, terminal, mode, args, boolParam(p, "force"), viewer)
 	}
 	params := copyParams(p)
 	params["target"] = terminal.ID
@@ -1200,9 +1216,12 @@ func (r *Router) restart(rid any, p map[string]any) (any, error) {
 	if !ok {
 		return nil, fail(api.CodeUnavailable, "%s runs no known agent and has no command to relaunch", terminal.ID)
 	}
-	relaunched, err := b.Relaunched(terminal.ID, launch.Command, relaunchedAgent(agent, mode))
-	if err != nil {
-		return nil, err
+	relaunched := terminal
+	if !viewer {
+		relaunched, err = b.Relaunched(terminal.ID, launch.Command, relaunchedAgent(agent, mode))
+		if err != nil {
+			return nil, err
+		}
 	}
 	result := restartResult(r.agentEntry(relaunched, b), launch.Argv)
 	if err := replyFits(b, rid, result); err != nil {
@@ -1219,8 +1238,10 @@ func (r *Router) restart(rid any, p map[string]any) (any, error) {
 		r.serveInbox(terminal.ID, b)
 		return nil, err
 	}
-	delete(r.pendingPrompts, terminal.ID)
-	b.EndAgentSession(terminal.ID)
+	if !viewer {
+		delete(r.pendingPrompts, terminal.ID)
+		b.EndAgentSession(terminal.ID)
+	}
 	r.serveInbox(terminal.ID, b)
 	result["agent"] = observed(result["agent"].(map[string]any), answered)
 	return result, nil
@@ -1241,6 +1262,9 @@ func typingFailure(tile string) error {
 // reports is one the user may have. (The app also refuses while the user may be typing in it:
 // easld has no window to have keyboard focus.)
 func (r *Router) restartRefusal(b *board.Board, terminal model.Object, agent map[string]any) error {
+	if board.ManagedAttach(terminal) && board.TakesMessages(terminal) {
+		return nil // The viewer does not own the attached agent, editor or queue.
+	}
 	switch stateOf(terminal) {
 	case "blocked":
 		blocker := ""
@@ -1295,7 +1319,9 @@ func (r *Router) drain(rid any, p map[string]any) (any, error) {
 	prompt, _ := optStr(p, "prompt")
 	var result map[string]any
 	if err := b.Sending(func() error {
-		resolved, context := b.Drain(boolParam(p, "peek"), caller, prompt, true)
+		// The daemon has no shared-tray target. Managed input may claim its own composer
+		// submission, not the board's unaddressed tray.
+		resolved, context := b.Drain(boolParam(p, "peek"), caller, prompt, !board.ManagedAttach(b.Objects()[caller]))
 		mentions := make([]any, len(resolved))
 		for i, m := range resolved {
 			mentions[i] = m.JSON()

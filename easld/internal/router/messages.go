@@ -198,7 +198,7 @@ func (r *Router) queueMessage(ctx context.Context, rid any, text string, termina
 		if queued, ok := queuedMessage(b, terminal.ID, id); ok {
 			return r.duplicateMessage(rid, queued, terminal, b)
 		}
-		if _, restarting := r.restarts[terminal.ID]; restarting {
+		if _, restarting := r.restarts[terminal.ID]; restarting && !board.ManagedAttach(terminal) {
 			return nil, restartingFailure(terminal.ID)
 		}
 		if r.noteIntegrationGone(b, terminal.ID) || b.AgentExited(terminal.ID) {
@@ -248,6 +248,10 @@ func queuedMessage(b *board.Board, terminal, id string) (board.Message, bool) {
 // request; this one is refused all the same.
 func (r *Router) noteIntegrationGone(b *board.Board, tile string) bool {
 	terminal, ok := b.Objects()[tile]
+	if ok && board.ManagedLeaseExpired(terminal, time.Now()) {
+		_ = b.Sending(func() error { return b.ExpireManagedLease(tile) }, nil)
+		return false // The viewer remains, but there is no live peer integration.
+	}
 	if !ok || !board.TakesMessages(terminal) || board.TerminalHost(terminal) != "" {
 		return false
 	}
@@ -409,7 +413,11 @@ func (r *Router) inbox(id any, p map[string]any, c Conn) (any, error) {
 // takes and no open connection holds, now held by h; none while agent.restart has a client
 // kill and relaunch it (restarts).
 func (r *Router) offer(tile string, b *board.Board, h holder, protocol int, wakeOnly bool) []board.Message {
-	if _, restarting := r.restarts[tile]; restarting {
+	terminal := b.Objects()[tile]
+	if _, restarting := r.restarts[tile]; restarting && !board.ManagedAttach(terminal) {
+		return nil
+	}
+	if board.ManagedAttach(terminal) && !board.TakesMessages(terminal) {
 		return nil
 	}
 	pending := pendingFor(tile, b, protocol, wakeOnly)
@@ -560,10 +568,11 @@ func (r *Router) deliverable(tile string, b *board.Board) error {
 	if _, err := r.availableBoard(b); err != nil {
 		return err
 	}
-	if _, ok := b.Objects()[tile]; !ok {
+	terminal, ok := b.Objects()[tile]
+	if !ok {
 		return fail(api.CodeNotFound, "terminal %s was closed", tile)
 	}
-	if _, restarting := r.restarts[tile]; restarting {
+	if _, restarting := r.restarts[tile]; restarting && !board.ManagedAttach(terminal) {
 		return errRestarting
 	}
 	return nil
@@ -854,7 +863,7 @@ func (r *Router) serveInboxKnowing(tile string, b *board.Board, labels *board.La
 	}
 	clear(r.inboxWaiters[len(kept):])
 	r.inboxWaiters = kept
-	if _, restarting := r.restarts[tile]; restarting {
+	if _, restarting := r.restarts[tile]; restarting && !board.ManagedAttach(b.Objects()[tile]) {
 		return
 	}
 	boards, senders := r.reg.SortedBoards(), board.NewSenders(labels)

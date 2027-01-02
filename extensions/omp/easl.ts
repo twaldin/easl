@@ -73,7 +73,9 @@ export default function canvas(pi: ExtensionAPI): void {
   if ((mode !== "1" && mode !== "managed-omp") || !tile || !process.env.EASL_SOCKET) return;
 
   // A supervisor owns this OMP session; Easl may rerun its viewer command, never resume OMP.
-  const kind = mode === "managed-omp" ? "omp-managed" : "omp";
+  const managed = mode === "managed-omp";
+  const kind = managed ? "omp-managed" : "omp";
+  const terminalInput = managed ? process.env.EASL_MANAGED_INPUT === "omp" : undefined;
   const guidance = canvasGuidance("omp", tile);
   // Messages from other agents and scripts look as omp's own IRC messages (Peer messages, below).
   pi.registerMessageRenderer(EASL_MESSAGE, renderCard);
@@ -82,6 +84,11 @@ export default function canvas(pi: ExtensionAPI): void {
   // Lifecycle reports it isn't there to take are spooled for it to replay (agent-hooks/report.ts).
   const client = new CanvasClient({ timeoutMs: 1500, reconnectTimeoutMs: 0 });
   let seq = Date.now() * 1000;
+  // T-Stack finishes one launch before starting the next; the original launch number never
+  // changes on heartbeats or a viewer restart.
+  const lease = managed ? seq : undefined;
+  let registered = false;
+  let heartbeatAt = 0;
   let active = false;
   // omp runs subagents in this process with this extension rebound to each, headless (no UI).
   // They share our tile, but only the session with a UI is the tile's agent: a subagent's
@@ -127,6 +134,8 @@ export default function canvas(pi: ExtensionAPI): void {
         protocol: REPORT_PROTOCOL,
         draft,
         pid: process.pid,
+        lease,
+        terminalInput,
       };
       const deliver = async () => {
         if (generation !== reportGeneration) return;
@@ -137,6 +146,20 @@ export default function canvas(pi: ExtensionAPI): void {
           delete params.turnEndedAt;
           params.error = legacyError;
           params.protocol = PROTOCOL;
+        }
+        if (managed) {
+          heartbeatAt = Date.now();
+          try {
+            await client.api.agent.report(params);
+          } catch {
+            // An older server cannot fence a managed release, so never register with it.
+            return;
+          }
+          if (generation !== reportGeneration || registered) return;
+          registered = true;
+          if (sessionCtx) void reportSession(sessionCtx);
+          void pollInbox();
+          return;
         }
         return report(client, params, async () => {
           try {
@@ -205,7 +228,7 @@ export default function canvas(pi: ExtensionAPI): void {
   // nothing. An omp without the method, or a write that fails, reports as before. The session's
   // id and path are read once it is written: writing can move it to a new id and file.
   function reportSession(ctx: ExtensionContext): Promise<unknown> {
-    if (!reporting) return Promise.resolve();
+    if (!reporting || (managed && !registered)) return Promise.resolve();
     const runs = runsWith(ctx);
     tried = runs;
     triedAt = Date.now();
@@ -213,11 +236,11 @@ export default function canvas(pi: ExtensionAPI): void {
     const session = watched;
     const manager = ctx.sessionManager as Partial<Pick<SessionManager, "ensureOnDisk">>;
     return Promise.resolve()
-      .then(() => manager.ensureOnDisk?.())
+      .then(() => managed ? undefined : manager.ensureOnDisk?.())
       .catch(() => undefined)
       .then(() => {
         if (!reporting || session !== watched) return;
-        const params = { tile: tile!, kind, sessionId: ctx.sessionManager.getSessionId(), sessionPath: ctx.sessionManager.getSessionFile(), ...runs };
+        const params = { tile: tile!, kind, lease, sessionId: ctx.sessionManager.getSessionId(), sessionPath: managed ? undefined : ctx.sessionManager.getSessionFile(), ...runs };
         return client.api.agent.report_session(params).then(
           () => {
             // A later report's answer is the one that counts.
@@ -255,9 +278,12 @@ export default function canvas(pi: ExtensionAPI): void {
     if (now !== draft) {
       draft = now;
       publish();
+    } else if (managed && Date.now() - heartbeatAt >= SESSION_RETRY_MS) {
+      publish();
     }
+    if (managed && !registered) return;
     const runs = runsWith(ctx);
-    if (acked?.model === runs.model && acked?.thinking === runs.thinking) return;
+    if (acked && acked.model === runs.model && acked.thinking === runs.thinking) return;
     const changed = tried?.model !== runs.model || tried?.thinking !== runs.thinking;
     if (changed || Date.now() - triedAt >= SESSION_RETRY_MS) void reportSession(ctx);
   }
@@ -377,14 +403,14 @@ export default function canvas(pi: ExtensionAPI): void {
     blockers.clear();
     staged = [];
     if (reporting) watchApprovals(ctx.ui);
-    heedSignals(reporting);
+    heedSignals(reporting && !managed);
     if (reporting) launch.session ??= ctx.sessionManager.getSessionId();
     watchSession(ctx);
     void reportSession(ctx);
     publish();
     if (reporting) {
       adopt(ctx);
-      void pollInbox();
+      if (!managed) void pollInbox();
     }
   });
 
@@ -407,21 +433,22 @@ export default function canvas(pi: ExtensionAPI): void {
     closeInbox();
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", async () => {
     heedSignals(false);
     // A debounced idle still pending would land after the release (and replay after it).
     stopWatchingSession();
     clearTimeout(idleTimer);
-    // Hung up or terminated, the tile keeps its agent for the session that resumes it (`hungUp`).
-    if (reporting && !hungUp) {
-      reportGeneration++;
-      void release(client, { tile: tile!, kind, source: SOURCE }, ++seq);
-    }
-    // Nothing reports for the tile again (an easl coming back) until a session starts.
+    const retiring = reporting && (managed || !hungUp);
+    reportGeneration++;
     reporting = false;
-    // Ends the long poll; what this session never recorded bounces with a release, else stays
-    // queued for the resumed session.
+    // Stop taking work before retiring. An unanswered registration may already have applied;
+    // a fenced release is safe even in that case and on an older daemon (which rejects it).
     closeInbox();
+    clearTimeout(recordCheck);
+    recordCheck = undefined;
+    if (!retiring) return;
+    const retired = release(client, { tile: tile!, kind, source: SOURCE, lease }, ++seq);
+    if (managed) await retired;
   });
 
   pi.on("agent_start", () => {
@@ -598,13 +625,14 @@ export default function canvas(pi: ExtensionAPI): void {
         if (reporting) await Bun.sleep(INBOX_RETRY_MS);
         continue;
       }
-      if (first.length === 0) continue;
+      if (!reporting || first.length === 0) continue;
       coalescing = first;
       const firstIds = new Set(first.map(messageKey));
       const firstFits = acceptHeld(heldMessages().filter((message) => !firstIds.has(messageKey(message))), first).leave.length === 0;
       let more: AgentMessage[] = [];
       if (firstFits) {
         await Bun.sleep(COALESCE_MS);
+        if (!reporting) break;
         more = await readInbox().then(
           (reply) => {
             acceptsHtml &&= reply.acceptsHtml;
@@ -628,7 +656,7 @@ export default function canvas(pi: ExtensionAPI): void {
   }
 
   function receive(messages: readonly AgentMessage[], acceptsHtml: boolean): boolean {
-    if (switching) return false;
+    if (!reporting || switching) return false;
     const eligible = messages.filter((message) => !isHtmlMessage(message) || (acceptsHtml && noticeIds(message) !== undefined));
     const receipts = eligible.filter((message) => recorded.has(messageKey(message)));
     ack(receipts, false);
@@ -814,7 +842,7 @@ export default function canvas(pi: ExtensionAPI): void {
   // The turn ended: held `next-turn` messages go in as a new turn once omp is idle, unless another
   // turn started first (they wait for that one's end).
   function releaseAfterTurn(): void {
-    if (active || afterTurn.length === 0) return;
+    if (!reporting || active || afterTurn.length === 0) return;
     if (session && !session.isIdle()) {
       setTimeout(releaseAfterTurn, 100);
       return;
@@ -832,7 +860,7 @@ export default function canvas(pi: ExtensionAPI): void {
   // result's `details.easl.message` for a handler after this one that sends it another way. A
   // server older than message ids (NO_MESSAGE_IDS) gets the message without one.
   pi.on("tool_result", async (event) => {
-    if (event.toolName !== "write" || !event.isError) return;
+    if ((managed && !registered) || event.toolName !== "write" || !event.isError) return;
     const target = peerAddress(String(event.input?.path ?? ""));
     const text = typeof event.input?.content === "string" ? event.input.content.trim() : "";
     if (!target || !text) return;
@@ -871,7 +899,7 @@ export default function canvas(pi: ExtensionAPI): void {
   // Each submission keeps what it drained: prompts submitted while omp works (steering) wait in
   // its queue, each with its own.
   pi.on("input", async (event) => {
-    if (event.source !== "interactive") return;
+    if (event.source !== "interactive" || (managed && (!registered || !terminalInput))) return;
     const text = event.text.trim();
     if (!text || /^[/!$]/.test(text)) return; // slash commands and shell escapes aren't prompts
     staged = staged.filter((entry) => !entry.committed);

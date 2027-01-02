@@ -77,7 +77,25 @@ public enum PromptTarget {
     /// drains there); any other target needs Hyper-V to paste them, an agent that only reports by
     /// notification included.
     public static func drains(_ terminal: CanvasObject) -> Bool {
-        runsAgent(terminal) && !NotifyingAgent.reports(terminal)
+        let agent = terminal.props["agent"]
+        return runsAgent(terminal) && !NotifyingAgent.reports(terminal) &&
+            (agent?["kind"]?.string != "omp-managed" || agent?["terminalInput"]?.bool == true && !managedLeaseExpired(terminal))
+    }
+
+    /// The supervisor's viewer remains present between launches, when no agent is registered.
+    static func managedAttach(_ terminal: CanvasObject) -> Bool {
+        terminal.props["agent"]?["kind"]?.string == "omp-managed" || ownerViewerCommand(terminal)
+    }
+
+    static func ownerViewerCommand(_ terminal: CanvasObject) -> Bool {
+        let words = terminal.props["command"]?.array?.compactMap(\.string) ?? []
+        return words.count == 4 && (words[0] as NSString).lastPathComponent == "tstack-v2" &&
+            words[1] == "owner" && (words[2] == "attach" || words[2] == "terminal")
+    }
+
+    static func managedLeaseExpired(_ terminal: CanvasObject, now: Date = Date()) -> Bool {
+        let agent = terminal.props["agent"]
+        return agent?["kind"]?.string == "omp-managed" && (agent?["leaseUntil"]?.number ?? 0) <= now.timeIntervalSince1970
     }
 
     /// `text` isn't a prompt to `terminal`'s integration, which drains nothing when it is
@@ -123,6 +141,9 @@ public enum PromptTarget {
     public static func foreignProgram(kind: String?, program: String?) -> String? {
         guard let kind = kind?.lowercased(), !kind.isEmpty, let program, !program.isEmpty else { return nil }
         let words = program.lowercased().split(separator: " ").map { $0.split(separator: ".").first.map(String.init) ?? String($0) }
+        if kind == "omp-managed", let executable = words.first, ["omp", "tstack-v2", "zmx", "bun"].contains(executable) {
+            return nil // The registered OMP runs behind the supervisor's viewer and zmx.
+        }
         return words.contains(kind) ? nil : program
     }
 

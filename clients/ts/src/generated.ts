@@ -398,6 +398,12 @@ export type TerminalProps = {
     draft?: boolean;
     /** the agent's process id, as its integration last reported it (agent.report `pid`) */
     pid?: number;
+    /** the externally managed OMP launch that owns this registration */
+    lease?: number;
+    /** Unix time in seconds when a managed registration expires unless refreshed */
+    leaseUntil?: number;
+    /** the supervisor leaves interactive prose on OMP's input path, so the integration can deliver mentions */
+    terminalInput?: boolean;
   };
   lifecycle?: Lifecycle;
   /** follow mode: false after the user closes the terminal's follow tile (or turns Follow Files off); follow.report is then ignored until it is true again */
@@ -2121,6 +2127,10 @@ export type AgentReportParams = {
   draft?: boolean;
   /** the agent's process id (kept as `props.agent.pid`; a report without it forgets it): agent.list `pid` */
   pid?: number;
+  /** for omp-managed only: the launch's increasing lease number, unchanged on all its reports */
+  lease?: number;
+  /** for omp-managed only: interactive prose proceeds through OMP without supervisor interception */
+  terminalInput?: boolean;
 };
 export type AgentReportResult = Record<string, unknown>;
 
@@ -2133,6 +2143,8 @@ export type AgentReportSessionParams = {
   model?: string;
   /** the thinking level, as the agent's own option takes it (omp `--thinking`: off, minimal, low, medium, high, xhigh, max, auto) */
   thinking?: string;
+  /** for omp-managed only: the launch's current lease from agent.report; another launch's metadata is ignored */
+  lease?: number;
 };
 export type AgentReportSessionResult = Record<string, unknown>;
 
@@ -2140,6 +2152,8 @@ export type AgentReleaseParams = {
   tile: Id;
   kind: string;
   source?: string;
+  /** for omp-managed only: retire this launch's registration without clearing a replacement */
+  lease?: number;
 };
 export type AgentReleaseResult = Record<string, unknown>;
 

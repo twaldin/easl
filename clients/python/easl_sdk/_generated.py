@@ -680,19 +680,19 @@ class AgentApi:
         params = {}
         return self._call("agent.prompt_epoch", params, [])
 
-    def report(self, *, tile: "Id", kind: str, state: Literal["working", "blocked", "idle", "unknown"], message: str | None = None, seq: int | None = None, source: str | None = None, call: str | None = None, final: str | None = None, serial: bool | None = None, error: str | None = None, turn_outcome: Literal["success", "error", "aborted"] | None = None, turn_ended_at: str | None = None, protocol: int | None = None, draft: bool | None = None, pid: int | None = None) -> dict[str, Any]:
+    def report(self, *, tile: "Id", kind: str, state: Literal["working", "blocked", "idle", "unknown"], message: str | None = None, seq: int | None = None, source: str | None = None, call: str | None = None, final: str | None = None, serial: bool | None = None, error: str | None = None, turn_outcome: Literal["success", "error", "aborted"] | None = None, turn_ended_at: str | None = None, protocol: int | None = None, draft: bool | None = None, pid: int | None = None, lease: int | None = None, terminal_input: bool | None = None) -> dict[str, Any]:
         """Report lifecycle state for the agent running in a terminal tile. Stale `seq` values from the same source are ignored. With `call`, `blocked` means that tool call waits for the user's approval and `working` that it finished: while any reported call waits, the tile stays `blocked` (with the oldest waiting call's message) whatever other calls finish; finishing it re-raises the next one. With `serial`, a `blocked` call replaces every earlier wait (agents that ask one approval at a time), so the message always names the request on screen. `working` without `call` (a new prompt) and `idle` end every wait. `unknown`: an agent without a lifecycle integration runs in the tile (a wrapper such as `bin/aider` reports it as the agent starts): the tile counts as an agent for the tray and `agent.wait`, and its terminal notifications report when it waits (lifecycle `via: "notifications"`)."""
-        params = {"tile": tile, "kind": kind, "state": state, "message": message, "seq": seq, "source": source, "call": call, "final": final, "serial": serial, "error": error, "turnOutcome": turn_outcome, "turnEndedAt": turn_ended_at, "protocol": protocol, "draft": draft, "pid": pid}
+        params = {"tile": tile, "kind": kind, "state": state, "message": message, "seq": seq, "source": source, "call": call, "final": final, "serial": serial, "error": error, "turnOutcome": turn_outcome, "turnEndedAt": turn_ended_at, "protocol": protocol, "draft": draft, "pid": pid, "lease": lease, "terminalInput": terminal_input}
         return self._call("agent.report", params, [])
 
-    def report_session(self, *, tile: "Id", kind: str, session_id: str | None = None, session_path: str | None = None, model: str | None = None, thinking: str | None = None) -> dict[str, Any]:
+    def report_session(self, *, tile: "Id", kind: str, session_id: str | None = None, session_path: str | None = None, model: str | None = None, thinking: str | None = None, lease: int | None = None) -> dict[str, Any]:
         """Report the agent's native session identity so the tile can resume it after a reboot, and the model and thinking level it runs, which agent.restart relaunches it with. Report again when either changes; a field left out keeps its last value. Another session where one was recorded (a new conversation, or another agent) ends the one before: the messages still queued for it bounce (agent.inbox)."""
-        params = {"tile": tile, "kind": kind, "sessionId": session_id, "sessionPath": session_path, "model": model, "thinking": thinking}
+        params = {"tile": tile, "kind": kind, "sessionId": session_id, "sessionPath": session_path, "model": model, "thinking": thinking, "lease": lease}
         return self._call("agent.report_session", params, [])
 
-    def release(self, *, tile: "Id", kind: str, source: str | None = None) -> dict[str, Any]:
+    def release(self, *, tile: "Id", kind: str, source: str | None = None, lease: int | None = None) -> dict[str, Any]:
         """The agent in this tile exited; clear its lifecycle authority and its recorded session (`agent.report_session`), so after a reboot the tile runs its `command` (a plain shell when it has none) instead of resuming that session. The messages its integration never took bounce (agent.inbox)."""
-        params = {"tile": tile, "kind": kind, "source": source}
+        params = {"tile": tile, "kind": kind, "source": source, "lease": lease}
         return self._call("agent.release", params, [])
 
     def list(self) -> dict[str, Any]:

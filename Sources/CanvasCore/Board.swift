@@ -1306,8 +1306,8 @@ public final class Board {
     /// messages were queued for (`endAgentSession`).
     public func reportLifecycle(tile: ObjectID, kind: String, state: LifecycleState, message: String?, seq: Int?, source: String?, call: String? = nil, final: String? = nil,
                                 serial: Bool = false, error: String? = nil, turnOutcome: TurnOutcome? = nil, turnEndedAt: String? = nil, protocol version: Int? = nil,
-                                draft: Bool? = nil, pid: Int? = nil) throws {
-        let terminal = try object(tile)
+                                draft: Bool? = nil, pid: Int? = nil, lease: Int? = nil, terminalInput: Bool = false) throws {
+        var terminal = try object(tile)
         guard terminal.type == .terminal else { throw BoardError.invalidParams("\(tile) is not a terminal tile") }
         guard final == nil || state == .idle else { throw BoardError.invalidParams("final comes only with state idle: the answer of the turn that just ended") }
         let failed = error.flatMap(Self.boundedTurnError)
@@ -1336,11 +1336,26 @@ public final class Board {
                 endedAt = normalized
             }
         }
+        var newLease = false
+        if kind == "omp-managed" {
+            guard let lease, lease > 0 else { throw BoardError.invalidParams("omp-managed needs a lease") }
+            let previous = terminal.props["agent"]
+            if previous?["lease"]?.int != lease {
+                let key = Self.managedLeaseKey(tile)
+                guard lease > (lifecycleSeq[key] ?? 0) else { throw BoardError.invalidParams("omp-managed lease was retired or replaced") }
+                if previous?["kind"]?.string == "omp-managed" {
+                    try releaseAgent(tile: tile)
+                    terminal = try object(tile)
+                }
+                lifecycleSeq[key] = lease
+                newLease = true
+            }
+        }
         let before = terminal.props["agent"]
         let outcomeAware = (version ?? 0) >= 4 || turnOutcome != nil
         let key = "\(tile)|\(source ?? kind)"
         if let seq {
-            if let last = lifecycleSeq[key], seq <= last {
+            if let last = lifecycleSeq[key], seq <= last, !newLease {
                 if state == .working, let call { resolveApproval(tile, call: call) }
                 return
             }
@@ -1406,8 +1421,14 @@ public final class Board {
             }
         }
         if state == .unknown { lifecycle["via"] = .string(NotifyingAgent.via) }
-        let reported: [String: JSONValue] = ["kind": .string(kind), "protocol": (version ?? 0) > 0 ? .number(Double(version!)) : .null]
-        let agent = (before ?? .object([:])).merging(.object(reported.merging(Self.reportedAgentState(draft: draft, pid: pid)) { _, new in new }))
+        let reported: [String: JSONValue] = [
+            "kind": .string(kind), "protocol": (version ?? 0) > 0 ? .number(Double(version!)) : .null,
+            "lease": kind == "omp-managed" ? lease.map { .number(Double($0)) } ?? .null : .null,
+            "leaseUntil": kind == "omp-managed" ? .number(floor(Date().timeIntervalSince1970) + 30) : .null,
+            "terminalInput": kind == "omp-managed" ? .bool(terminalInput) : .null,
+        ]
+        var agent = (before ?? .object([:])).merging(.object(reported.merging(Self.reportedAgentState(draft: draft, pid: pid)) { _, new in new }))
+        if kind == "omp-managed" { agent = agent.merging(.object(["sessionPath": .null])) }
         try update(tile, props: .object(["lifecycle": .object(lifecycle), "agent": agent]), caller: tile)
         exitedAgents.remove(tile)
         relaunchedAgents.remove(tile)
@@ -1497,13 +1518,16 @@ public final class Board {
     /// The agent's session (`agent.report_session`), and the model and thinking level it runs.
     /// Another session where one was recorded (a new conversation, or a replacement agent) ends
     /// the agent session its messages were queued for (`endAgentSession`).
-    public func reportSession(tile: ObjectID, kind: String, sessionId: String?, sessionPath: String?, model: String? = nil, thinking: String? = nil) throws {
+    public func reportSession(tile: ObjectID, kind: String, sessionId: String?, sessionPath: String?, model: String? = nil, thinking: String? = nil, lease: Int? = nil) throws {
         let terminal = try object(tile)
         var agent = terminal.props["agent"]?.object ?? [:]
+        if kind == "omp-managed", lease == nil || lease != agent["lease"]?.int {
+            throw BoardError.invalidParams("omp-managed session report needs its registered lease")
+        }
         let previous = agent["sessionId"]?.string
         agent["kind"] = .string(kind)
         if let sessionId { agent["sessionId"] = .string(sessionId) }
-        if let sessionPath { agent["sessionPath"] = .string(sessionPath) }
+        if kind != "omp-managed", let sessionPath { agent["sessionPath"] = .string(sessionPath) }
         if let model, !model.isEmpty { agent["model"] = .string(model) }
         if let thinking, !thinking.isEmpty { agent["thinking"] = .string(thinking) }
         try update(tile, props: .object(["agent": .object(agent)]), caller: tile)
@@ -1527,7 +1551,38 @@ public final class Board {
         if let value = p["turnEndedAt"], value.string == nil { throw BoardError.invalidParams("turnEndedAt must be a string") }
         try reportLifecycle(tile: tile, kind: kind, state: state, message: p["message"]?.string, seq: p["seq"]?.int, source: p["source"]?.string,
                             call: p["call"]?.string, final: p["final"]?.string, serial: p["serial"]?.bool ?? false, error: p["error"]?.string, turnOutcome: outcome, turnEndedAt: p["turnEndedAt"]?.string,
-                            protocol: p["protocol"]?.int, draft: p["draft"]?.bool, pid: p["pid"]?.int)
+                            protocol: p["protocol"]?.int, draft: p["draft"]?.bool, pid: p["pid"]?.int,
+                            lease: p["lease"]?.number.flatMap { Int(exactly: $0) }, terminalInput: p["terminalInput"]?.bool ?? false)
+    }
+
+    private static func managedLeaseKey(_ tile: ObjectID) -> String { "\(tile)|omp-managed:lease" }
+
+    func releaseAgent(tile: ObjectID, kind: String?, lease: Int?) throws {
+        let terminal = try object(tile)
+        let agent = terminal.props["agent"]
+        if kind != "omp-managed", agent?["kind"]?.string != "omp-managed" {
+            try releaseAgent(tile: tile)
+            return
+        }
+        guard kind == "omp-managed", let lease, lease > 0 else { return }
+        let key = Self.managedLeaseKey(tile)
+        lifecycleSeq[key] = max(lifecycleSeq[key] ?? 0, lease)
+        guard agent?["kind"]?.string == "omp-managed", agent?["lease"]?.int == lease else { return }
+        try releaseAgent(tile: tile)
+    }
+
+    /// Suspend a missing owner's registration without fencing out a live launch recovering after
+    /// a disconnection. A clean release is different: that launch can never register again.
+    func expireManagedLease(_ tile: ObjectID) {
+        guard !isRemote, let terminal = objects[tile], PromptTarget.managedLeaseExpired(terminal),
+              terminal.props["lifecycle"] != nil else { return }
+        let agent = terminal.props["agent"]?.merging(.object(["protocol": .null, "pid": .null, "draft": .null])) ?? .null
+        do {
+            try update(tile, props: .object(["lifecycle": .null, "agent": agent]), caller: tile)
+        } catch { return }
+        endAgentSession(tile)
+        dropComposerPrompts(of: tile)
+        onEvent?(.agentLifecycle(tile: tile, lifecycle: .null))
     }
 
     /// The agent exited (`agent.release`): the tile is a plain shell again. Its lifecycle and the

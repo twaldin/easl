@@ -87,6 +87,80 @@ func TestAnOwnedTerminalRestartsWithoutAClient(t *testing.T) {
 	}
 }
 
+func TestManagedViewerRestartsWithoutEndingTheOwnerLease(t *testing.T) {
+	f, _ := owning(t)
+	command := []any{"/bin/tstack-v2", "owner", "terminal", "project"}
+	tile := f.agentTerminal("", map[string]any{"name": "owner", "command": command})
+	report := map[string]any{"tile": tile, "kind": "omp-managed", "state": "working", "protocol": 4.0, "lease": 100.0}
+	f.result("agent.report", report)
+	f.result("agent.report_session", map[string]any{"tile": tile, "kind": "omp-managed", "lease": 100.0, "sessionId": "shared", "sessionPath": "/owned/by/supervisor"})
+	send := map[string]any{"target": tile, "text": "message to the running owner"}
+	if got := f.result("agent.prompt", send)["delivery"]; got != "message" {
+		t.Fatalf("delivery = %v", got)
+	}
+	if code, _ := errorOf(f.call("agent.restart", map[string]any{"target": tile, "mode": "resume", "force": true})); code != "unavailable" {
+		t.Fatalf("resume: %s", code)
+	}
+	got := f.result("agent.restart", map[string]any{"target": tile, "mode": "fresh"})
+	if !reflect.DeepEqual(got["command"], command) {
+		t.Fatalf("viewer restart changed the command: %v", got)
+	}
+	agent := f.agentProps(tile).(map[string]any)
+	if agent["sessionId"] != "shared" || agent["sessionPath"] != nil || agent["lease"] != 100.0 || len(f.board.Messages(tile)) != 1 {
+		t.Fatalf("viewer restart changed owner/queue: %v %v", agent, f.board.Messages(tile))
+	}
+	// A new owner launch may continue the exact same transcript. Its old queue must still bounce.
+	report["lease"] = 200.0
+	f.result("agent.report", report)
+	f.result("agent.report_session", map[string]any{"tile": tile, "kind": "omp-managed", "lease": 200.0, "sessionId": "shared"})
+	send["text"] = "message for the replacement"
+	f.result("agent.prompt", send)
+	release := map[string]any{"tile": tile, "kind": "omp-managed", "lease": 100.0}
+	f.result("agent.release", release)
+	f.board.Replay([]board.SpoolEntry{{Tile: tile, Seq: 999, Method: "agent.release", Params: release}})
+	if code, _ := errorOf(f.call("agent.report_session", map[string]any{"tile": tile, "kind": "omp-managed", "lease": 100.0, "sessionId": "old metadata"})); code != "invalid_params" {
+		t.Fatalf("stale report_session: %s", code)
+	}
+	if messages := f.board.Messages(tile); len(messages) != 1 || messages[0].Text != send["text"] {
+		t.Fatalf("old release affected the replacement queue: %v", messages)
+	}
+	release["lease"] = 200.0
+	f.result("agent.release", release)
+	if f.agentProps(tile) != nil || len(f.board.Messages(tile)) != 0 || len(f.bounced()) != 2 {
+		t.Fatalf("release did not retire and bounce: %v %v", f.agentProps(tile), f.bounced())
+	}
+	if code, _ := errorOf(f.call("agent.report", report)); code != "invalid_params" {
+		t.Fatalf("retired lease reported again: %s", code)
+	}
+	if code, _ := errorOf(f.call("agent.prompt", send)); code != "unavailable" {
+		t.Fatalf("peer fell back to typing into the between-turn viewer: %s", code)
+	}
+}
+
+func TestManagedLeaseExpiresWithoutAnExitReportAndCanRenew(t *testing.T) {
+	f := newFixture(t)
+	tile := f.agentTerminal("", map[string]any{"name": "owner", "command": []any{"tstack-v2", "owner", "terminal", "project"}})
+	report := map[string]any{"tile": tile, "kind": "omp-managed", "state": "working", "protocol": 4.0, "lease": 100.0}
+	f.result("agent.report", report)
+	send := map[string]any{"target": tile, "text": "message during the turn"}
+	f.result("agent.prompt", send)
+	// A viewer can remain foreground while its owner's heartbeat disappears.
+	agent := f.agentProps(tile).(map[string]any)
+	agent["leaseUntil"] = 1.0
+	f.result("object.update", map[string]any{"id": tile, "props": map[string]any{"agent": agent}})
+	if code, _ := errorOf(f.call("agent.prompt", send)); code != "unavailable" {
+		t.Fatalf("expired peer delivery: %s", code)
+	}
+	if len(f.board.Messages(tile)) != 0 || len(f.bounced()) != 1 {
+		t.Fatalf("expired lease stranded a message: %v %v", f.board.Messages(tile), f.bounced())
+	}
+	report["seq"] = 101.0
+	f.result("agent.report", report)
+	if got := f.result("agent.prompt", send)["delivery"]; got != "message" {
+		t.Fatalf("renewed owner got %v", got)
+	}
+}
+
 func TestOwnedPlainShellRestartReplacesTheSessionInItsOriginalDirectory(t *testing.T) {
 	f, state := owning(t)
 	cwd := t.TempDir()

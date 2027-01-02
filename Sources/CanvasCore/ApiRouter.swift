@@ -1113,10 +1113,14 @@ public final class ApiRouter {
         // The foreground program now: a message integration killed since it last reported is
         // found here (`Board.terminalProgram`), before anything is queued for it.
         _ = terminalStatus?(board, resolved.id)
+        board.expireManagedLease(resolved.id)
         guard let terminal = board.objects[resolved.id] else { throw Failure("not_found", "terminal \(resolved.id) was closed") }
         if board.agentExited(terminal.id) { throw Self.agentExited(terminal) }
         if PromptTarget.takesMessages(terminal) {
             return try await queueMessage(text, to: terminal, on: board, mentions: mentions, caller: caller, label: label, when: when, id: id)
+        }
+        if PromptTarget.managedAttach(terminal) {
+            throw Failure("unavailable", "\(terminal.id) has no active owner integration; peer messages are never typed into an owner viewer")
         }
         if when == .nextTurn, Self.state(of: terminal) == LifecycleState.working.rawValue {
             throw Failure("conflict", "\(terminal.id) is in its turn and its integration takes no messages, so typed text would join that turn; agent.wait for it and send again, or send with when: \"now\"")
@@ -1138,7 +1142,7 @@ public final class ApiRouter {
     /// terminal's text comes over ssh) finds it either way.
     private func queueMessage(_ text: String, to terminal: CanvasObject, on board: Board, mentions: [JSONValue], caller: ObjectID?, label: String?, when: AgentMessage.When, id: String?) async throws -> JSONValue {
         if let queued = Self.queued(id, for: terminal.id, on: board) { return try messageResult(queued, to: terminal, on: board, duplicate: true) }
-        if restarting.contains(terminal.id) { throw Self.restartingFailure(terminal.id) }
+        if restarting.contains(terminal.id), !PromptTarget.managedAttach(terminal) { throw Self.restartingFailure(terminal.id) }
         let attached = try board.messageMentions(try mentions.map { try HandoffMention(json: $0).target(on: board) })
         let sender = caller.flatMap { caller in registry.boards.values.contains { $0.objects[caller]?.type == .terminal } ? caller : nil }
         let message = AgentMessage(id: id ?? IDs.make("msg"), text: text, from: sender, label: label, when: when, mentions: attached)
@@ -1150,7 +1154,7 @@ public final class ApiRouter {
         guard HtmlSendBudget.responseBytes([rendered]) <= HtmlSendBudget.inboxBytes else {
             throw Failure("invalid_params", HtmlSendBudget.inboxBytesReason + "; nothing was queued")
         }
-        if restarting.contains(terminal.id) { throw Self.restartingFailure(terminal.id) }
+        if restarting.contains(terminal.id), !PromptTarget.managedAttach(current) { throw Self.restartingFailure(terminal.id) }
         try available(board)
         if board.agentExited(terminal.id) { throw Self.agentExited(current) }
         guard PromptTarget.takesMessages(current), board.agentSession(of: terminal.id) == session else {
@@ -1261,7 +1265,8 @@ public final class ApiRouter {
     /// inbox batch. The rest stay free for the next poll. None while agent.restart kills and
     /// relaunches it (`restarting`).
     private func offer(_ tile: ObjectID, on board: Board, to connection: SocketServer.Connection, protocolVersion: Int, wakeOnly: Bool) -> [AgentMessage] {
-        guard !restarting.contains(tile) else { return [] }
+        guard !restarting.contains(tile) || board.objects[tile].map(PromptTarget.managedAttach) == true else { return [] }
+        if let terminal = board.objects[tile], PromptTarget.managedAttach(terminal), !PromptTarget.takesMessages(terminal) { return [] }
         let acceptsHtml = wakeOnly ? protocolVersion >= PromptTarget.pageNoticeProtocol : protocolVersion >= PromptTarget.pageDataProtocol
         let pending = acceptsHtml ? board.pendingMessages(for: tile) : (board.messages[tile] ?? [])
         let free = pending.lazy.filter {
@@ -1317,7 +1322,6 @@ public final class ApiRouter {
     /// Each pending delivery goes to the oldest eligible poll. Notice and data holds are independent.
     func serveInbox(_ tile: ObjectID, on board: Board) {
         inboxWaiters.removeAll { !$0.connection.isOpen }
-        guard !restarting.contains(tile) else { return }
         var index = 0
         while index < inboxWaiters.count {
             let waiter = inboxWaiters[index]
@@ -1454,6 +1458,10 @@ public final class ApiRouter {
 
     private func submitPrompt(_ text: String, to terminal: CanvasObject, on board: Board, attached: Attached, caller sender: ObjectID?, force: Bool) async throws -> JSONValue {
         if restarting.contains(terminal.id) { throw Self.restartingFailure(terminal.id) }
+        if PromptTarget.managedAttach(terminal), !PromptTarget.takesMessages(terminal) {
+            board.expireManagedLease(terminal.id)
+            throw Failure("unavailable", "\(terminal.id) is between owner launches; submit with the viewer's own editor")
+        }
         // From here until its turn reports an unforced restart waits for it (`promptPending`).
         // The agent session it is for: one that ends meanwhile (released, replaced, restarted,
         // forced or not) gets nothing typed.
@@ -1478,7 +1486,11 @@ public final class ApiRouter {
         // reaches, unless it runs in tmux's active pane.
         if PromptTarget.runsAgent(terminal), !force {
             let kind = terminal.props["agent"]?["kind"]?.string
-            if let program = PromptTarget.foreignProgram(kind: kind, program: terminalStatus?(board, terminal.id).program) {
+            let status = terminalStatus?(board, terminal.id)
+            if kind == "omp-managed", let status, status.program == nil {
+                throw Failure("unavailable", "\(terminal.id)'s owner viewer isn't running in the terminal foreground")
+            }
+            if let program = PromptTarget.foreignProgram(kind: kind, program: status?.program) {
                 let pane = await tmuxPane?(board, terminal.id)
                 if let pane, let other = PromptTarget.foreignProgram(kind: kind, program: pane) {
                     throw Failure("conflict", "\(terminal.id)'s foreground program is \(program), whose active pane runs \(other), not \(kind ?? "the agent"): the text would go to \(other). Leave it to the user, or once the agent's pane is active send again; force: true sends it anyway")
@@ -1503,7 +1515,8 @@ public final class ApiRouter {
         guard let current = board.objects[terminal.id] else { throw Failure("not_found", "terminal \(terminal.id) was closed") }
         if restarting.contains(terminal.id) { throw Self.restartingFailure(terminal.id) }
         try available(board)
-        guard board.agentSession(of: terminal.id) == session else {
+        guard board.agentSession(of: terminal.id) == session,
+              !PromptTarget.managedAttach(current) || PromptTarget.takesMessages(current) else {
             throw Failure("unavailable", "\(terminal.id)'s agent session ended while the prompt was being sent (its agent was released, exited, "
                 + "restarted, or another session took the terminal), so nothing was typed; agent.list shows what runs there now")
         }
@@ -1584,7 +1597,8 @@ public final class ApiRouter {
         let board = try board(p)
         let caller = p["caller"]?.string
         let state = caller == nil ? nil : viewState?(board)
-        let showsTray = state.map { $0.promptTarget == caller } ?? true
+        let managed = caller.flatMap { board.objects[$0] }.map(PromptTarget.managedAttach) ?? false
+        let showsTray = state.map { $0.promptTarget == caller } ?? !managed
         let drained = await board.drain(peek: p["peek"]?.bool ?? false, caller: caller, prompt: p["prompt"]?.string, tray: showsTray)
         var result: [String: JSONValue] = ["mentions": try JSONValue.encode(drained.mentions), "context": .string(drained.context)]
         if !showsTray {
@@ -2075,14 +2089,14 @@ public final class ApiRouter {
         case "agent.report_session":
             let tile = try string(p, "tile")
             try board(forObject: tile).reportSession(tile: tile, kind: try string(p, "kind"), sessionId: p["sessionId"]?.string, sessionPath: p["sessionPath"]?.string,
-                                                     model: p["model"]?.string, thinking: p["thinking"]?.string)
+                                                     model: p["model"]?.string, thinking: p["thinking"]?.string, lease: p["lease"]?.number.flatMap { Int(exactly: $0) })
             // The relaunched agent has reported (`Board.awaitsRelaunchedAgent`): waits on it look again.
             for waiter in waiters where waiter.tile == tile { recheck(waiter.token) }
             return .object([:])
 
         case "agent.release":
             let tile = try string(p, "tile")
-            try board(forObject: tile).releaseAgent(tile: tile)
+            try board(forObject: tile).releaseAgent(tile: tile, kind: try string(p, "kind"), lease: p["lease"]?.number.flatMap { Int(exactly: $0) })
             return .object([:])
 
         case "follow.report":

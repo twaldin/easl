@@ -39,7 +39,7 @@ func idsOf(event model.Event) []string {
 
 func TestManagedOmpComposerDoesNotDrainCommands(t *testing.T) {
 	b, terminal, _ := composerBoard(t)
-	if err := b.ReportLifecycle(Report{Tile: terminal.ID, Kind: "omp-managed", State: "idle"}); err != nil {
+	if err := b.ReportLifecycle(Report{Tile: terminal.ID, Kind: "omp-managed", State: "idle", Lease: 1, TerminalInput: true}); err != nil {
 		t.Fatal(err)
 	}
 	for _, command := range []string{" /model", "!ls", "$ ls"} {

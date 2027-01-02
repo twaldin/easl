@@ -396,7 +396,10 @@
             "model": { "type": "string", "description": "the model it runs, as its integration last reported it (agent.report_session `model`, omp: `provider/id`)" },
             "thinking": { "type": "string", "description": "its thinking level, as its integration last reported it (agent.report_session `thinking`, omp: `off` … `max`)" },
             "draft": { "type": "boolean", "description": "its input editor holds text the user hasn't sent (agent.report `draft`); absent: its integration doesn't say" },
-            "pid": { "type": "integer", "description": "the agent's process id, as its integration last reported it (agent.report `pid`)" }
+            "pid": { "type": "integer", "description": "the agent's process id, as its integration last reported it (agent.report `pid`)" },
+            "lease": { "type": "integer", "description": "the externally managed OMP launch that owns this registration" },
+            "leaseUntil": { "type": "integer", "description": "Unix time in seconds when a managed registration expires unless refreshed" },
+            "terminalInput": { "type": "boolean", "description": "the supervisor leaves interactive prose on OMP's input path, so the integration can deliver mentions" }
           },
           "additionalProperties": false
         },
@@ -2223,7 +2226,9 @@
           "turnEndedAt": { "type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?Z$", "description": "Optional UTC RFC 3339 timestamp with Z suffix and up to nine fractional digits when this dispatched model request ended, allowed only with turnOutcome. omp captures it at assistant message_end, so a later spool replay keeps the original failure time. The first error outcome in a run uses it for lifecycle.errorSince; subsequent failures keep that first timestamp. The host uses receipt time when omitted. Pre-dispatch throws without an assistant response event are excluded." },
           "protocol": { "type": "integer", "minimum": 0, "description": "The integration protocol version, kept as props.agent.protocol. Every report says it; omission means 0. 1 takes ordinary agent.inbox messages. 2 supports explicit HTML data reads. 3 supports ID-only HTML wake notices and authorizes canvasKit.send from tiles this terminal created. 4 reports dispatched-model-request outcomes via turnOutcome. Protocol 4 or later selects outcome-aware failure health for the current report, so integrations send it on every lifecycle report. Capability is not remembered across reports." },
           "draft": { "type": "boolean", "description": "the agent's input editor holds text the user hasn't sent (kept as `props.agent.draft`; every report of an integration that tracks it says it, a report without it means unknown). agent.restart refuses unless it is false. omp's extension reports it when the editor goes from empty to holding text and back, whether the user typed it or omp put it there (a restored draft)" },
-          "pid": { "type": "integer", "minimum": 1, "description": "the agent's process id (kept as `props.agent.pid`; a report without it forgets it): agent.list `pid`" }
+          "pid": { "type": "integer", "minimum": 1, "description": "the agent's process id (kept as `props.agent.pid`; a report without it forgets it): agent.list `pid`" },
+          "lease": { "type": "integer", "minimum": 1, "description": "for omp-managed only: the launch's increasing lease number, unchanged on all its reports" },
+          "terminalInput": { "type": "boolean", "description": "for omp-managed only: interactive prose proceeds through OMP without supervisor interception" }
         },
         "additionalProperties": false
       },
@@ -2240,7 +2245,8 @@
           "sessionId": { "type": "string" },
           "sessionPath": { "type": "string" },
           "model": { "type": "string", "minLength": 1, "description": "the model, as the agent's own `--model` takes it (omp: `provider/id`)" },
-          "thinking": { "type": "string", "minLength": 1, "description": "the thinking level, as the agent's own option takes it (omp `--thinking`: off, minimal, low, medium, high, xhigh, max, auto)" }
+          "thinking": { "type": "string", "minLength": 1, "description": "the thinking level, as the agent's own option takes it (omp `--thinking`: off, minimal, low, medium, high, xhigh, max, auto)" },
+          "lease": { "type": "integer", "minimum": 1, "description": "for omp-managed only: the launch's current lease from agent.report; another launch's metadata is ignored" }
         },
         "additionalProperties": false
       },
@@ -2251,7 +2257,12 @@
       "params": {
         "type": "object",
         "required": ["tile", "kind"],
-        "properties": { "tile": { "$ref": "#/definitions/Id" }, "kind": { "type": "string" }, "source": { "type": "string" } },
+        "properties": {
+          "tile": { "$ref": "#/definitions/Id" },
+          "kind": { "type": "string" },
+          "source": { "type": "string" },
+          "lease": { "type": "integer", "minimum": 1, "description": "for omp-managed only: retire this launch's registration without clearing a replacement" }
+        },
         "additionalProperties": false
       },
       "result": { "type": "object", "properties": {} }

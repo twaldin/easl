@@ -254,12 +254,17 @@ final class ComposerSendTests {
     }
 
     @Test func managedOmpComposerLeavesMentionsStagedForCommandsAndDrainsThemForProse() async throws {
-        let managed = try terminal("managed")
-        try agent(managed, "omp-managed", .idle)
+        let managed = try terminal("managed", agent: false)
+        try board.reportLifecycle(tile: managed, kind: "omp-managed", state: .idle, message: nil, seq: nil, source: nil,
+                                  protocol: 4, lease: 1, terminalInput: true)
+        router.terminalStatus = { _, _ in TerminalStatus(program: "bun tstack-v2") }
         showTray(to: managed)
         try board.stage(line(code("a.py"), "a.py"))
         let staged = board.tray
 
+        let mention = String(decoding: try JSONEncoder().encode(staged[0]), as: UTF8.self)
+        let refused = try await call("agent.prompt", #"{"target":"\#(managed)","text":"/model [1]","composer":true,"viewer":"vw_managed_test","staged":[\#(mention)]}"#)
+        #expect(refused["error"]?["code"] == "invalid_params")
         for command in [" /model ", "!ls ", "$ ls "] {
             var draft = ComposerDraft(text: command)
             draft.insert(staged[0], at: nil)
@@ -269,6 +274,10 @@ final class ComposerSendTests {
         let (sent, _, _) = try await send(draft(["fix"]), to: [managed])
         #expect(sent.takesMentions)
         #expect(try await drain(managed, "[1] fix") == ["[1] a.py"])
+        router.terminalStatus = { _, _ in TerminalStatus(program: "vim") }
+        let otherProgram = try await call("agent.prompt", #"{"target":"\#(managed)","text":"don't type here","composer":true}"#)
+        #expect(otherProgram["error"]?["code"] == "conflict")
+        #expect(typed[managed]?.contains("don't type here") == false)
     }
 
     @Test func peeksAndDrainsWithoutAPromptNeverTouchTheComposersPrompts() async throws {

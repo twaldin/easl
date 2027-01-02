@@ -101,7 +101,13 @@ extension Board {
     /// composer's prompts. One idle or done keeps its answer and dot, but if its integration took
     /// messages it takes none any more: what was queued for it bounces (`messageIntegrationDied`).
     public func terminalProgram(_ tile: ObjectID, is program: String?) {
-        guard program == nil, let terminal = objects[tile] else { return }
+        guard let terminal = objects[tile] else { return }
+        if PromptTarget.managedAttach(terminal) {
+            // The viewer can disappear or restart while the registered owner is still alive.
+            expireManagedLease(tile)
+            return
+        }
+        guard program == nil else { return }
         dropComposerPrompts(of: tile)
         let state = terminal.props["lifecycle"]?["state"]?.string
         let busy = state == LifecycleState.working.rawValue || state == LifecycleState.blocked.rawValue
