@@ -152,13 +152,13 @@ Easl Desktop opens the boards of [easl.app](../../docs/install.md#easlapp), the 
 - Quit easl.app, and Easl Desktop keeps the boards itself a few seconds later. Each board that was open in easl.app has a tab the first time. Terminals that still run go on where they are, and none starts twice. The machines you connected to are in the list.
 - To go back, quit Easl Desktop, then open easl.app. Its tabs are as you left them, with the terminals that you started since.
 
-Only one of the two keeps the boards at a time. easl.app opened while Easl Desktop keeps them quits again: up to 0.3.14 without a word, later ones bring Easl Desktop to the front.
+Only one of the two keeps the boards at a time. easl.app opened while Easl Desktop keeps them quits again: up to 0.3.14 without a word, later ones bring Easl Desktop to the front. With [Serve after quit](#serve-boards-after-quit) on, quitting Easl Desktop is not enough. Turn it off, then quit.
 
 Views, drafts, settings, shortcuts, and logins of web pages stay in easl.app. Keep it until the terminals that it started have ended, because they use the `easl` command in it.
 
 #### Uninstall
 
-Delete the terminals on your boards first, because they keep running without the app. Then delete `easl-desktop.app` and the link `~/.local/share/easl`. Your settings are in `~/Library/Application Support/EaslDesktop`, and your boards in `~/Library/Application Support/Easl`.
+Delete the terminals on your boards first, because they keep running without the app. If **Serve after quit** is on, turn it off and quit. Then delete `easl-desktop.app` and the link `~/.local/share/easl`. Your settings are in `~/Library/Application Support/EaslDesktop`, and your boards in `~/Library/Application Support/Easl`.
 
 ### Linux (x64)
 
@@ -178,13 +178,13 @@ Open **Easl Desktop** from your app menu, or run `easl-desktop`. The archive has
 | `~/.local/bin/easld`, `~/.local/bin/zmx`, `~/.local/bin/easl`, `~/.local/share/easl` | Links to the current version, each only if you had none |
 | `~/.local/share/applications`, `~/.local/share/icons/hicolor` | The app menu entry and its icon |
 
-If you have an `easld`, `zmx`, `easl`, or `~/.local/share/easl` of your own, it stays as it is, and the installer says **Kept** with its path. The installer starts and stops nothing: an `easld` that runs, yours or the app's, keeps running until you restart it or quit the app. To hand one of them over to the installer, delete yours and install again.
+If you have an `easld`, `zmx`, `easl`, or `~/.local/share/easl` of your own, it stays as it is, and the installer says **Kept** with its path. The installer starts and stops nothing: an `easld` that runs, yours or the app's, keeps running until you restart it or quit the app. With [Serve after quit](#serve-boards-after-quit) on, the app's stays after that, until the new app starts. To hand one of them over to the installer, delete yours and install again.
 
 In terminals on boards here, Claude Code, Codex, opencode, and Gemini CLI (before 0.60) report to the board with no setup. For [omp](https://github.com/can1357/oh-my-pi), link the extension once: `ln -s ~/.local/share/easl/extensions/omp/easl.ts ~/.omp/agent/extensions/easl.ts`.
 
 A file named like the app, its menu entry, or its icons that the installer did not make moves aside, to `easl-desktop.before-<version>` for the command. It touches no other file. `XDG_DATA_HOME` replaces `~/.local/share` if you set it, except for `~/.local/share/easl`.
 
-To uninstall, delete the terminals on your boards first, because they keep running without the app. Then run `~/.local/share/easl-desktop/current/install-linux.sh --uninstall`. It removes what it made and nothing else. Your settings stay in `~/.config/easl-desktop`, and your boards in `~/.local/state/easl`.
+To uninstall, delete the terminals on your boards first, because they keep running without the app. If **Serve after quit** is on, turn it off and quit. Then run `~/.local/share/easl-desktop/current/install-linux.sh --uninstall`. It removes what it made and nothing else. Your settings stay in `~/.config/easl-desktop`, and your boards in `~/.local/state/easl`.
 
 The installer names what is missing on your system and prints the `apt`, `dnf`, or `pacman` command for it:
 
@@ -256,9 +256,9 @@ On Linux and macOS there is one window per desktop. If you start the app again, 
 
 The first time, and whenever `$EASL_SOCKET` is set, the app opens the local host instead. On Linux and macOS it tries `$EASL_SOCKET`, then the local `easl.sock`. The default home is `$EASL_HOME` if absolute, otherwise `~/Library/Application Support/Easl` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/easl` on Linux.
 
-On Linux and macOS, if neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to 15 seconds for the socket. It stops only the child it started when you quit. It never manages a system service. It uses the `easld` that came with it, next to `easl-desktop`. An app without one, such as a build from source, looks in the absolute directories on `PATH` and in `~/.local/bin`. To use another, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
+On Linux and macOS, if neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to 15 seconds for the socket. It stops only the `easld` it started when you quit, unless [Serve after quit](#serve-boards-after-quit) is on. It never manages a system service. It uses the `easld` that came with it, next to `easl-desktop`. An app without one, such as a build from source, looks in the absolute directories on `PATH` and in `~/.local/bin`. To use another, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
 
-On Windows, **This Computer** opens the local host using `easld.exe` and `easl-session.exe` next to the desktop executable. It uses an absolute `$EASL_HOME` if set, or `%LOCALAPPDATA%\easl`. The app only stops a host that it started; to keep serving boards after closing the desktop, start `easld.exe --own-terminals` separately first.
+On Windows, **This Computer** opens the local host using `easld.exe` and `easl-session.exe` next to the desktop executable. It uses an absolute `$EASL_HOME` if set, or `%LOCALAPPDATA%\easl`. The app only stops a host that it started; to keep serving boards after closing the desktop, start `easld.exe --own-terminals` separately first. **Serve after quit** is not on Windows.
 
 Without `easld`, **This Computer** says what is missing. If startup fails, **Choose a Machine** shows the reason. Use **Start** to retry or choose another host.
 
@@ -269,6 +269,16 @@ Use Tab and Shift+Tab to move between controls, ↑/↓ to move through recent h
 Click the machine's name at the right end of the footer for its menu. It says whether the app is connected, and lists the boards that are open there and the machines you used, each a click away. **Add Machine…** (also **File ▸ Open Remote…**) connects to a new one, **Connection Settings…** changes the way to the one that shows, and **Forget Machine** takes another one off the list. A machine that you entered by its IP address goes by its own name once the app has reached it.
 
 The launcher keeps up to 12 recent hosts and up to 12 recent board folders per local socket. It saves SSH targets and socket paths, but never saves a custom relay command or the contents of a board. Re-enter the command when you reopen a recent relay. The default file is `~/.config/easl-desktop/recent.json` on Linux (or under `$XDG_CONFIG_HOME`), `~/Library/Application Support/EaslDesktop/recent.json` on macOS, or `%APPDATA%\EaslDesktop\recent.json` on Windows. Set `EASL_DESKTOP_CONFIG_DIR` to an absolute directory to override it. Set it to an empty value or pass `--no-recent` to skip reading and saving recents.
+
+### Serve boards after quit
+
+On Linux and macOS, **Serve after quit**, on the **Board** page of **Easl ▸ Settings…**, leaves the local host running when you close the window or quit. It is off at first, or set `"keepServing": true` in `settings.json`. Another machine can then go on using the boards on this one, and open those that are closed. The app starts nothing at login, so after you log out or restart, open Easl Desktop once.
+
+The next start uses the host that stayed. After an update, or when the app or its `easld` has moved, it saves the boards and starts the new `easld` in its place. The app does this only to a host that it started. One that you started stays as it is.
+
+Only an app with the same config directory stops or replaces that host. Another copy on the same boards, such as one with its own `EASL_DESKTOP_CONFIG_DIR`, uses it and leaves it running. So does an app that cannot read its `settings.json`, and a window started with `--socket` or `--no-recent`. A host that such a window starts stops with it. While the app runs, it does not stop or replace the host that stayed: turning the setting off takes effect when you quit, and an update when you next start the app.
+
+To stop the host, turn **Serve after quit** off and quit Easl Desktop. The host writes what goes wrong to `desktop-host.log` beside its socket.
 
 ### Pass a host on the command line
 
@@ -360,7 +370,8 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
   "tileBar": false,
   "tileKeyRepeat": "medium",
   "footer": "slim",
-  "updates": true
+  "updates": true,
+  "keepServing": false
 }
 ```
 

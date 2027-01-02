@@ -117,8 +117,9 @@ enum Follows<'a> {
     Host(BoardTarget, Commands, &'a Receiver<Edit>),
 }
 
+/// Connects to a private socket whose other end is this user's, within `timeout`.
 #[cfg(unix)]
-pub(super) async fn open_socket(
+pub async fn open_socket(
     socket: &std::path::Path,
     timeout: Duration,
 ) -> Result<smol::net::unix::UnixStream, TransportError> {
