@@ -253,6 +253,24 @@ final class ComposerSendTests {
         #expect(try await drain(opencode, "!x [1]") == ["[1] a.py"])
     }
 
+    @Test func managedOmpComposerLeavesMentionsStagedForCommandsAndDrainsThemForProse() async throws {
+        let managed = try terminal("managed")
+        try agent(managed, "omp-managed", .idle)
+        showTray(to: managed)
+        try board.stage(line(code("a.py"), "a.py"))
+        let staged = board.tray
+
+        for command in [" /model ", "!ls ", "$ ls "] {
+            var draft = ComposerDraft(text: command)
+            draft.insert(staged[0], at: nil)
+            let (sent, _, _) = try await send(draft, to: [managed])
+            #expect(!sent.takesMentions && board.tray == staged && board.composerPrompts[managed] == nil)
+        }
+        let (sent, _, _) = try await send(draft(["fix"]), to: [managed])
+        #expect(sent.takesMentions)
+        #expect(try await drain(managed, "[1] fix") == ["[1] a.py"])
+    }
+
     @Test func peeksAndDrainsWithoutAPromptNeverTouchTheComposersPrompts() async throws {
         let alpha = try terminal("alpha")
         let a = code("a.py"), x = code("x.py")
