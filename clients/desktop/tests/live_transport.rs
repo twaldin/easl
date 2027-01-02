@@ -3582,7 +3582,7 @@ mod previews {
                 "not_found",
             );
 
-            let _answers = host.switch(open_board(second, "Second", None)).unwrap();
+            let _answers = host.switch(open_board(second, "Second", None, None)).unwrap();
             assert!(matches!(
                 updates.recv().await.unwrap(),
                 BoardUpdate::Selected(Some(board)) if board.id == second
