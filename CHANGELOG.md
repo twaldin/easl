@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.23
+
+**Fixed**
+- Board-local Markdown images display inside native notes on local and SSH boards, including after a chart file is replaced.
+
 ## desktop-v0.3.22
 
 **Fixed**
