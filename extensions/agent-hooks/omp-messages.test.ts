@@ -238,8 +238,8 @@ function fakeEasl(batchLimit = Number.POSITIVE_INFINITY) {
 }
 
 /** omp with the extension loaded, its root session (with a UI) idle until `state` says otherwise. */
-function fakeOmp(easl: { socketPath: string }, entries: Params[] = [], sessionId = "ses_1") {
-  Object.assign(process.env, { EASL_ENV: "1", EASL_TILE_ID: TILE, EASL_SOCKET: easl.socketPath, EASL_BOARD_ID: "brd_c" });
+function fakeOmp(easl: { socketPath: string }, entries: Params[] = [], sessionId = "ses_1", mode = "1") {
+  Object.assign(process.env, { EASL_ENV: mode, EASL_TILE_ID: TILE, EASL_SOCKET: easl.socketPath, EASL_BOARD_ID: "brd_c" });
   const handlers = new Map<string, Handler[]>();
   const state = { streaming: false, pending: false, sessionId };
   const omp = {
@@ -328,6 +328,23 @@ function fakeOmp(easl: { socketPath: string }, entries: Params[] = [], sessionId
   cleanups.push(() => omp.emit("session_shutdown"));
   return omp;
 }
+
+test("a managed OMP session takes peers' messages without reporting a relaunchable kind", async () => {
+  const easl = fakeEasl();
+  const omp = fakeOmp(easl, [], "the-owner", "managed-omp");
+  await omp.emit("session_start");
+  await until(() => easl.calls.some(({ method }) => method === "agent.report_session"));
+  expect(easl.calls.find(({ method }) => method === "agent.report_session")?.params).toMatchObject({ kind: "omp-managed", sessionId: "the-owner" });
+  await until(() => easl.reports.length > 0);
+  expect(easl.reports.at(-1)).toMatchObject({ kind: "omp-managed", protocol: 4 });
+
+  easl.send(message("A real handoff for the owner"));
+  await until(() => omp.delivered.length > 0);
+  expect(omp.delivered[0]?.message.content).toContain("A real handoff for the owner");
+  await omp.emit("session_shutdown");
+  await until(() => easl.calls.some(({ method }) => method === "agent.release"));
+  expect(easl.calls.find(({ method }) => method === "agent.release")?.params.kind).toBe("omp-managed");
+});
 
 for (const method of ["approve", "select"] as const) {
   for (const rejected of [false, true]) {

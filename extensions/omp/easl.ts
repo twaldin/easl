@@ -1,4 +1,4 @@
-// easl integration for omp. Active only inside an easl terminal tile (EASL_ENV=1).
+// easl integration for omp. Active for OMP sessions with an Easl terminal tile.
 //  - drains the selection tray into the prompt you submit (hidden context, two-phase so a
 //    prompt omp never prepares loses nothing; steering prompts each get their own)
 //  - reports lifecycle (working / blocked / idle), each turn's final answer, and session identity for resume
@@ -69,8 +69,11 @@ type ThinkingChange = { timestamp: string; thinkingLevel?: string | null; config
 
 export default function canvas(pi: ExtensionAPI): void {
   const tile = process.env.EASL_TILE_ID;
-  if (process.env.EASL_ENV !== "1" || !tile || !process.env.EASL_SOCKET) return;
+  const mode = process.env.EASL_ENV;
+  if ((mode !== "1" && mode !== "managed-omp") || !tile || !process.env.EASL_SOCKET) return;
 
+  // A supervisor owns this OMP session; Easl may rerun its viewer command, never resume OMP.
+  const kind = mode === "managed-omp" ? "omp-managed" : "omp";
   const guidance = canvasGuidance("omp", tile);
   // Messages from other agents and scripts look as omp's own IRC messages (Peer messages, below).
   pi.registerMessageRenderer(EASL_MESSAGE, renderCard);
@@ -112,7 +115,7 @@ export default function canvas(pi: ExtensionAPI): void {
       const legacyError = settled ? failure : undefined;
       const params: Parameters<typeof report>[1] = {
         tile: tile!,
-        kind: "omp",
+        kind,
         state,
         message: firstBlocker,
         seq: ++seq,
@@ -214,7 +217,7 @@ export default function canvas(pi: ExtensionAPI): void {
       .catch(() => undefined)
       .then(() => {
         if (!reporting || session !== watched) return;
-        const params = { tile: tile!, kind: "omp", sessionId: ctx.sessionManager.getSessionId(), sessionPath: ctx.sessionManager.getSessionFile(), ...runs };
+        const params = { tile: tile!, kind, sessionId: ctx.sessionManager.getSessionId(), sessionPath: ctx.sessionManager.getSessionFile(), ...runs };
         return client.api.agent.report_session(params).then(
           () => {
             // A later report's answer is the one that counts.
@@ -412,7 +415,7 @@ export default function canvas(pi: ExtensionAPI): void {
     // Hung up or terminated, the tile keeps its agent for the session that resumes it (`hungUp`).
     if (reporting && !hungUp) {
       reportGeneration++;
-      void release(client, { tile: tile!, kind: "omp", source: SOURCE }, ++seq);
+      void release(client, { tile: tile!, kind, source: SOURCE }, ++seq);
     }
     // Nothing reports for the tile again (an easl coming back) until a session starts.
     reporting = false;
