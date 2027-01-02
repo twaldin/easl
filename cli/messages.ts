@@ -645,12 +645,27 @@ function hasAnyOverlapWithGroup(objects: CanvasObject[], group: CanvasObject): b
 
 async function applyMoves(client: CanvasClient, board: string, moves: MessageMove[]): Promise<boolean> {
   if (moves.length === 0) return true;
+  const ops = buildMoveBatchOps(moves);
   try {
-    await client.api.object.batch({ board, ops: buildMoveBatchOps(moves) });
+    await client.api.object.batch({ board, ops });
     return true;
   } catch (error) {
     if (error instanceof CanvasError && error.code === "conflict") return false;
-    throw error;
+    if (ops.length <= 1) throw error;
+    // Large batches of long notes can exceed easld's single-reply line limit; apply one op at a time.
+    for (const op of ops) {
+      try {
+        if (op.method === "layout.translate") {
+          await client.api.layout.translate({ board, ...op.params });
+        } else if (op.method === "object.update") {
+          await client.api.object.update({ board, overlap: "allow", ...op.params });
+        }
+      } catch (stepError) {
+        if (stepError instanceof CanvasError && stepError.code === "conflict") return false;
+        throw stepError;
+      }
+    }
+    return true;
   }
 }
 
@@ -724,28 +739,40 @@ export async function messages(args: string[]): Promise<unknown> {
       props,
     });
 
-    // Settle after creation if reflow was needed or if any concurrent write changed the board.
-    // Best-effort once the note exists so post-create errors never trigger duplicate retries.
+    // Settle after creation and re-verify the live board so a neighbor moving mid-repair is caught.
+    // Keep the created post id if settling cannot complete, flagging layoutSettled: false.
+    let layoutSettled = false;
+    let settleWarning: string | undefined;
     try {
       const needsReflow = (plan?.moves.length ?? 0) > 0;
       const movedByHost =
         plan?.frame !== undefined &&
         (object.frame.x !== plan.frame.x || object.frame.y !== plan.frame.y);
-      for (let attempt = 0; attempt < 5; attempt++) {
+      for (let attempt = 0; attempt < 6; attempt++) {
         const latest = await client.api.board.get({ board });
         if (!needsReflow && !movedByHost && attempt === 0 && latest.revision === initialBoard.revision + 1) {
+          layoutSettled = true;
           break;
         }
         const latestGroup = latest.objects.find((o) => o.id === group.id);
-        if (!latestGroup || !hasAnyOverlapWithGroup(latest.objects, latestGroup)) break;
+        if (!latestGroup || !hasAnyOverlapWithGroup(latest.objects, latestGroup)) {
+          layoutSettled = true;
+          break;
+        }
+        if (attempt === 5) break;
         const settle = planMessagePlacement(latest.objects, latestGroup);
         if (!settle || settle.moves.length === 0) break;
-        if (await applyMoves(client, board, settle.moves)) break;
+        await applyMoves(client, board, settle.moves);
       }
-    } catch {
-      // The post is already created; do not report failure and risk duplicate posts.
+      if (!layoutSettled) {
+        settleWarning = "Post was created, but Messages layout could not be settled clear of overlaps after retries.";
+      }
+    } catch (error) {
+      settleWarning = `Post was created, but Messages layout verification failed: ${error instanceof Error ? error.message : String(error)}`;
     }
-    return { board, group: group.id, post: object.id };
+    return layoutSettled
+      ? { board, group: group.id, post: object.id }
+      : { board, group: group.id, post: object.id, layoutSettled: false, warning: settleWarning };
   } finally {
     client.close();
   }
