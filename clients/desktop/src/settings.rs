@@ -12,7 +12,7 @@ use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, PoisonError, RwLock},
@@ -654,12 +654,9 @@ pub(crate) fn load(dir: &Path, places: &Places) -> Result<Settings, String> {
         let ghostty = || Arc::new(ghostty::read(places));
         let draft = read_config(&file, BYTES).map_err(|error| error.to_string());
         let error = match draft {
-            Ok(None) => {
-                if guard.is_some() {
-                    let _ = recovery_result(&last_good, forget(&last_good));
-                }
-                return parse(b"{}", themes, ghostty);
-            }
+            // Editors can move the old file away before writing a replacement. Do not lose
+            // recovery during that gap; a valid save or an explicit reset replaces the backup.
+            Ok(None) => return parse(b"{}", themes, ghostty),
             Ok(Some(bytes)) => match parse(&bytes, themes.clone(), ghostty) {
                 Ok(settings) => {
                     if guard.is_some() {
@@ -839,38 +836,76 @@ pub(crate) fn ensure_file(dir: &Path) -> io::Result<PathBuf> {
 #[derive(Clone, Copy)]
 pub(crate) enum WatchFiles { Settings, Mods }
 
+#[derive(Default)]
+struct WatchTargets {
+    themes: Option<PathBuf>,
+    files: BTreeSet<PathBuf>,
+}
+
+pub(crate) struct ConfigWatch {
+    native: notify::RecommendedWatcher,
+    root: PathBuf,
+    targets: Arc<RwLock<WatchTargets>>,
+    extra: BTreeSet<PathBuf>,
+}
+
+/// Watch a linked file's directory, not its inode: atomic saves replace the inode.
+fn linked_file(path: &Path) -> Option<PathBuf> {
+    let target = path.parent()?.join(fs::read_link(path).ok()?);
+    target.canonicalize().ok().or_else(|| Some(target.parent()?.canonicalize().ok()?.join(target.file_name()?)))
+}
+
+impl ConfigWatch {
+    /// Re-resolve links after a change, without walking unrelated configuration directories.
+    /// Runs off the UI thread, before reading the new configuration.
+    pub(crate) fn refresh(&mut self) {
+        use notify::{RecursiveMode, Watcher};
+        let themes = self.root.join(themes::FOLDER).canonicalize().ok().filter(|path| path.is_dir());
+        let files: BTreeSet<_> = linked_file(&self.root.join(FILE)).into_iter().chain(
+            themes.iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    (path.extension()? == "json").then(|| linked_file(&path)).flatten()
+                }),
+        ).collect();
+        let desired: BTreeSet<_> = themes.iter().map(PathBuf::as_path).chain(files.iter().filter_map(|file| file.parent()))
+            .filter(|&dir| dir != self.root.as_path()).map(Path::to_path_buf).collect();
+        *self.targets.write().unwrap_or_else(PoisonError::into_inner) = WatchTargets { themes, files };
+        self.extra.retain(|former| {
+            if desired.contains(former) { return true; }
+            let _ = self.native.unwatch(former);
+            false
+        });
+        for dir in desired {
+            if !self.extra.contains(&dir) && self.native.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                self.extra.insert(dir);
+            }
+        }
+    }
+}
+
 /// Keep the watcher with its receiver for as long as the window needs changes. No polling.
-pub(crate) async fn watch(dir: PathBuf, files: WatchFiles) -> Option<(notify::RecommendedWatcher, smol::channel::Receiver<()>)> {
+pub(crate) async fn watch(dir: PathBuf, files: WatchFiles) -> Option<(ConfigWatch, smol::channel::Receiver<()>)> {
     use notify::{Config, Event, RecursiveMode, Watcher};
     smol::unblock(move || {
         fs::create_dir_all(&dir).ok()?;
-        let dir = dir.canonicalize().ok()?;
+        let root = dir.canonicalize().ok()?;
         let (changed, changes) = smol::channel::bounded(1);
-        let root = dir.clone();
-        let linked = match files {
-            WatchFiles::Settings => dir.join(themes::FOLDER).canonicalize().ok().filter(|actual| !actual.starts_with(&dir)),
-            WatchFiles::Mods => None,
-        };
-        let theme_path = linked.clone();
-        let mut watcher = notify::RecommendedWatcher::new(move |event: notify::Result<Event>| {
-            if event.is_ok_and(|event| config_changed(&root, files, theme_path.as_deref(), &event)) {
+        let targets = Arc::new(RwLock::new(WatchTargets::default()));
+        let (event_root, event_targets) = (root.clone(), targets.clone());
+        let mut native = notify::RecommendedWatcher::new(move |event: notify::Result<Event>| {
+            if event.is_ok_and(|event| config_changed(&event_root, files, &event_targets.read().unwrap_or_else(PoisonError::into_inner), &event)) {
                 let _ = changed.try_send(());
             }
-        }, Config::default()).ok()?;
-        let depth = match files {
-            WatchFiles::Settings => RecursiveMode::Recursive,
-            WatchFiles::Mods => RecursiveMode::NonRecursive,
-        };
-        watcher.watch(&dir, depth).ok()?;
-        if let Some(linked) = linked {
-            // FSEvents does not see changes beyond the root through a symlink.
-            let _ = watcher.watch(&linked, RecursiveMode::NonRecursive);
-        }
-        Some((watcher, changes))
+        }, Config::default().with_follow_symlinks(false)).ok()?;
+        native.watch(&root, RecursiveMode::NonRecursive).ok()?;
+        let mut watch = ConfigWatch { native, root, targets, extra: BTreeSet::new() };
+        if matches!(files, WatchFiles::Settings) { watch.refresh(); }
+        Some((watch, changes))
     }).await
 }
 
-fn config_changed(root: &Path, files: WatchFiles, linked_theme: Option<&Path>, event: &notify::Event) -> bool {
+fn config_changed(root: &Path, files: WatchFiles, targets: &WatchTargets, event: &notify::Event) -> bool {
     use notify::{EventKind, event::{AccessKind, AccessMode, ModifyKind}};
     if event.need_rescan() { return true; }
     match event.kind {
@@ -879,8 +914,9 @@ fn config_changed(root: &Path, files: WatchFiles, linked_theme: Option<&Path>, e
         EventKind::Modify(ModifyKind::Data(_)) if cfg!(target_os = "linux") => return false,
         _ => {}
     }
-    let linked = linked_theme.is_some_and(|dir| event.paths.iter().any(|path| path == dir
-        || path.parent() == Some(dir) && path.extension().is_some_and(|ext| ext == "json")));
+    let linked = event.paths.iter().any(|path| targets.files.contains(path)
+        || targets.themes.as_ref().is_some_and(|dir| path == dir
+            || path.parent() == Some(dir) && path.extension().is_some_and(|ext| ext == "json")));
     linked || event.paths.iter().filter_map(|path| path.strip_prefix(root).ok()).any(|relative| match files {
         WatchFiles::Settings => relative == Path::new(FILE)
             || relative == Path::new(themes::FOLDER)
@@ -902,17 +938,18 @@ mod tests {
         let root = Path::new("config");
         let replace = |from: &str, to: &str| Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
             .add_path(root.join(from)).add_path(root.join(to));
+        let targets = WatchTargets::default();
         for path in [".settings.json.14.tmp", "settings.lock", "prompts/draft.json", "mods/palette.js", "update.json"] {
-            assert!(!config_changed(root, WatchFiles::Settings, None, &replace("draft.tmp", path)));
+            assert!(!config_changed(root, WatchFiles::Settings, &targets, &replace("draft.tmp", path)));
         }
         for path in ["settings.json", "themes", "themes/forest.json"] {
-            assert!(config_changed(root, WatchFiles::Settings, None, &replace("draft.tmp", path)));
+            assert!(config_changed(root, WatchFiles::Settings, &targets, &replace("draft.tmp", path)));
         }
         for path in ["palette.js", ".kept.json"] {
-            assert!(config_changed(root, WatchFiles::Mods, None, &replace("draft.tmp", path)));
+            assert!(config_changed(root, WatchFiles::Mods, &targets, &replace("draft.tmp", path)));
         }
         for path in [".lock", ".kept.json.14.new", "notes.txt", ".swap.js"] {
-            assert!(!config_changed(root, WatchFiles::Mods, None, &replace("draft.tmp", path)));
+            assert!(!config_changed(root, WatchFiles::Mods, &targets, &replace("draft.tmp", path)));
         }
     }
 
@@ -936,6 +973,54 @@ mod tests {
             fs::write(theme, br##"{"background":"#000000","accent":"#ffffff"}"##).unwrap();
             assert!(observed(&changes).await, "linked theme edit was not observed");
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeting_a_theme_directory_and_linked_file_keeps_edits_live() {
+        let config = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let first = config.path().join("first");
+        let second = config.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let link = config.path().join(themes::FOLDER);
+        let settings_file = external.path().join("prefs");
+        let theme_dir = external.path().join("theme-sources");
+        fs::create_dir(&theme_dir).unwrap();
+        let theme_file = theme_dir.join("theme");
+        for path in [&settings_file, &theme_file] { fs::write(path, b"{}").unwrap(); }
+        std::os::unix::fs::symlink(first, &link).unwrap();
+        std::os::unix::fs::symlink(&settings_file, config.path().join(FILE)).unwrap();
+        std::os::unix::fs::symlink(&theme_file, second.join("forest.json")).unwrap();
+        smol::block_on(async {
+            let (mut watcher, changes) = watch(config.path().to_owned(), WatchFiles::Settings).await.unwrap();
+            fs::write(&settings_file, br#"{"theme":"paper"}"#).unwrap();
+            assert!(observed(&changes).await, "linked settings edit was not observed");
+            let draft = config.path().join("new-link");
+            std::os::unix::fs::symlink(second, &draft).unwrap();
+            fs::rename(draft, &link).unwrap();
+            assert!(observed(&changes).await, "retargeting the theme directory was not observed");
+            watcher.refresh();
+            while changes.try_recv().is_ok() {}
+            fs::write(theme_file, br##"{"background":"#923132"}"##).unwrap();
+            assert!(observed(&changes).await, "linked theme file edit in the new directory was not observed");
+        });
+    }
+
+    #[test]
+    fn a_gap_before_an_invalid_save_does_not_erase_the_last_good() {
+        let config = tempfile::tempdir().unwrap();
+        let places = Places::at(config.path());
+        let path = config.path().join(FILE);
+        fs::write(&path, br#"{"theme":"paper"}"#).unwrap();
+        assert_eq!(load(config.path(), &places).unwrap().theme(), "paper");
+        fs::rename(&path, path.with_extension("bak")).unwrap();
+        assert_eq!(load(config.path(), &places).unwrap().theme(), "graphite");
+        fs::write(&path, b"{broken").unwrap();
+        let accepted = load(config.path(), &places).unwrap();
+        assert_eq!(accepted.theme(), "paper");
+        assert!(accepted.recovery.unwrap().contains("Using last good"));
     }
 
     #[test]

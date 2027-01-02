@@ -180,7 +180,11 @@ impl Mods {
     }
 
     fn take(&mut self, ask: Ask) {
-        let locked = open_lock(&self.dir);
+        let locked = if matches!(&ask, Ask::Reset { .. }) {
+            fs::create_dir_all(&self.dir).and_then(|()| open_lock(&self.dir))
+        } else {
+            open_lock(&self.dir)
+        };
         let disk = locked.as_ref().map_err(io::Error::to_string)
             .and_then(|_| read_kept(&self.dir).map_err(|error| error.to_string()));
         let fresh = disk.is_ok();

@@ -169,10 +169,25 @@ struct Fonts {
     scroll: UniformListScrollHandle,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsFocus {
+    Row(Row),
+    ResetDesktop,
+}
+
+impl SettingsFocus {
+    fn index(self, rows: &[Row], reset: bool) -> Option<usize> {
+        match self {
+            Self::Row(row) => rows.iter().position(|&shown| shown == row),
+            Self::ResetDesktop => reset.then_some(rows.len()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SettingsWindow {
     tab: Tab,
-    cursor: usize,
+    cursor: Option<SettingsFocus>,
     /// The keys chose last, so that the row they are on shows.
     keys: bool,
     fonts: Option<Fonts>,
@@ -183,13 +198,12 @@ pub(super) struct SettingsWindow {
     /// The digits typed so far for a color.
     typed: Option<(Seed, String)>,
     error: Option<SharedString>,
-    reset: DesktopReset,
     mod_buttons: RefCell<ModButtons>,
     scroll: ScrollHandle,
 }
 
 #[derive(Default)]
-enum DesktopReset {
+pub(super) enum DesktopReset {
     #[default]
     Idle,
     Pending,
@@ -541,7 +555,7 @@ impl SettingsWindow {
             None => scroll.child(div().flex().flex_col().children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
                 div().py(px(2.)).when(at > 0, |line| line.border_t_1().border_color(rgb(HAIRLINE)))
                     .child(div().flex().items_center().justify_between().gap_4().px_2().mx(px(-8.)).min_h(chrome.px(44.)).rounded(control())
-                        .when(self.at_keys(at), |row| row.bg(rgb(RAISED)))
+                        .when(self.at_keys(SettingsFocus::Row(row)), |row| row.bg(rgb(RAISED)))
                         .child(div().flex_none().text_size(chrome.px(13.)).child(row.label()))
                         .child(viewer.setting(row, chrome, cx)))
             })).px_2()),
@@ -552,7 +566,7 @@ impl SettingsWindow {
             .children(settings::get().recovery.clone().map(|status| {
                 div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(status)
             }))
-            .children(self.reset.message().map(|(status, color)| {
+            .children(reset.then(|| viewer.desktop_reset.message()).flatten().map(|(status, color)| {
                 div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(color)).child(status)
             }))
             .children(self.error.clone().map(|error| {
@@ -563,7 +577,7 @@ impl SettingsWindow {
                 let focused = if self.tab == Tab::Mods {
                     self.mod_buttons.borrow_mut().draw(&ModButton::ResetDesktop, ModLocation::Footer, &mut mod_focus, &self.scroll)
                 } else {
-                    self.at_keys(self.tab.rows().len())
+                    self.at_keys(SettingsFocus::ResetDesktop)
                 };
                 let button = super::connect::button(ModButton::RESET_LABEL, focused, false)
                     .id("reset-desktop-configuration").h(chrome.px(30.)).text_size(chrome.px(13.))
@@ -632,8 +646,8 @@ impl SettingsWindow {
         body
     }
 
-    fn at_keys(&self, at: usize) -> bool {
-        self.keys && at == self.cursor
+    fn at_keys(&self, focus: SettingsFocus) -> bool {
+        self.keys && self.cursor == Some(focus)
     }
 
     fn theme_page(&self, viewer: &Viewer, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
@@ -650,12 +664,12 @@ impl SettingsWindow {
                 .on_mouse_down(MouseButton::Left, choose(Pick { row: Row::Theme, at }, cx))
         });
         let page = div().flex().flex_col().gap_4()
-            .child(div().p(px(2.)).rounded(control()).when(self.at_keys(0), |cards| cards.bg(rgb(RAISED)))
+            .child(div().p(px(2.)).rounded(control()).when(self.at_keys(SettingsFocus::Row(Row::Theme)), |cards| cards.bg(rgb(RAISED)))
                 .child(div().grid().grid_cols(4).gap_2().children(cards)));
         let rows = self.tab.rows();
         let row = |at: usize| {
             div().flex().items_center().gap_2().px_2().h(chrome.px(28.)).rounded(control()).text_size(chrome.px(12.))
-                .when(self.at_keys(at), |row| row.bg(rgb(RAISED)))
+                .when(self.at_keys(SettingsFocus::Row(rows[at])), |row| row.bg(rgb(RAISED)))
                 .child(div().flex_none().min_w(chrome.px(60.)).child(rows[at].label()))
         };
         let Some(seeds) = now.look.seeds.as_ref().filter(|_| now.theme() == settings::CUSTOM) else {
@@ -743,11 +757,7 @@ impl Viewer {
             self.shortcuts.open();
         } else {
             self.shortcuts.close();
-            let mut next = SettingsWindow::at(tab);
-            if let Some(previous) = self.settings_window.take() {
-                next.reset = previous.reset;
-            }
-            self.settings_window = Some(next);
+            self.settings_window = Some(SettingsWindow::at(tab));
         }
     }
 
@@ -857,9 +867,7 @@ impl Viewer {
             window.error = None;
             window.keys = false;
             window.typed = None;
-            if let Some(at) = window.tab.rows().iter().position(|&one| one == row) {
-                window.cursor = at;
-            }
+            window.cursor = Some(SettingsFocus::Row(row));
         }
         if let Some(path) = row.font() {
             let fonts = self.settings_window.as_mut().and_then(|window| window.fonts.take());
@@ -941,7 +949,7 @@ impl Viewer {
         let Some(window) = &mut self.settings_window else { return };
         window.keys = false;
         window.typed = None;
-        window.cursor = at(window.tab.rows(), &row);
+        window.cursor = Some(SettingsFocus::Row(row));
         if settings::get().recovery.is_some() {
             window.drag = Some((row, changes));
         } else if let Ok(settings) = settings::with(changes.clone()) {
@@ -962,7 +970,7 @@ impl Viewer {
     fn type_color(&mut self, seed: Seed) {
         if let Some(window) = &mut self.settings_window {
             window.keys = false;
-            window.cursor = at(window.tab.rows(), &Row::Color(seed));
+            window.cursor = Some(SettingsFocus::Row(Row::Color(seed)));
             window.typed = Some((seed, String::new()));
         }
     }
@@ -994,40 +1002,33 @@ impl Viewer {
             window.error = None;
             window.typed = None;
             window.drag = None;
-            window.reset = DesktopReset::Pending;
         }
+        self.desktop_reset = DesktopReset::Pending;
         self.setting_write_revision += 1;
-        let revision = self.setting_write_revision;
         let previous = self.setting_write.take();
         self.setting_write = Some(cx.spawn(async move |this, cx| {
             let pending = if let Some(previous) = previous { previous.await } else { Vec::new() };
             let (appearance, shortcuts, pending) = smol::unblock(move || {
-                let appearance = settings::reset_appearance(&dir, &crate::ghostty::Places::here());
+                let appearance = settings::reset_appearance(&dir, &crate::ghostty::Places::here()).map(drop);
                 let pending = if appearance.is_ok() { Vec::new() } else { pending };
                 (appearance, shortcut_reset.write(), pending)
             }).await;
+            if appearance.is_ok() {
+                let _ = this.update(cx, |viewer, _| {
+                    if let Some(reload) = &viewer.settings_reload {
+                        let _ = reload.try_send(());
+                    }
+                });
+            }
             let mods = mod_reset.await;
             let _ = this.update(cx, |viewer, cx| {
                 let shortcut_error = shortcuts.as_ref().err().map(ToString::to_string);
                 if viewer.shortcuts.finish_save(shortcuts) {
                     viewer.refresh_shortcut_menu(cx);
                 }
-                let appearance_error = match appearance {
-                    Ok(settings) => {
-                        if viewer.setting_write_revision == revision
-                            && !viewer.settings_window.as_ref().is_some_and(SettingsWindow::dragged)
-                        {
-                            viewer.show_settings(settings, cx);
-                        }
-                        None
-                    }
-                    Err(error) => Some(error),
-                };
-                if let Some(window) = &mut viewer.settings_window {
-                    window.reset = DesktopReset::receipt(
-                        appearance_error.as_deref(), shortcut_error.as_deref(), mods.as_ref().err().map(AsRef::as_ref),
-                    );
-                }
+                viewer.desktop_reset = DesktopReset::receipt(
+                    appearance.as_ref().err().map(String::as_str), shortcut_error.as_deref(), mods.as_ref().err().map(AsRef::as_ref),
+                );
                 cx.notify();
             });
             pending
@@ -1038,9 +1039,9 @@ impl Viewer {
     fn change_settings(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
         if let Some(window) = &mut self.settings_window {
             window.error = None;
-            if !matches!(window.reset, DesktopReset::Pending) {
-                window.reset = DesktopReset::Idle;
-            }
+        }
+        if !matches!(self.desktop_reset, DesktopReset::Pending) {
+            self.desktop_reset = DesktopReset::Idle;
         }
         // The file may have been repaired since we last read it, even without a watcher.
         if settings::get().recovery.is_none() {
@@ -1102,7 +1103,7 @@ impl Viewer {
         }).detach();
     }
 
-    pub(super) fn settings_key(&mut self, stroke: &Keystroke, on: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn settings_key(&mut self, stroke: &Keystroke, held: bool, on: &mut Window, cx: &mut Context<Self>) {
         let Some(window) = &mut self.settings_window else { return };
         cx.notify();
         if let Some(fonts) = &mut window.fonts {
@@ -1154,7 +1155,7 @@ impl Viewer {
             match stroke.key.as_str() {
                 "up" => buttons.choose(false),
                 "down" => buttons.choose(true),
-                "enter" | "space" => {
+                "enter" | "space" if !held => {
                     if let Some(action) = buttons.activate(&window.scroll) {
                         action.run(self, cx);
                     }
@@ -1166,9 +1167,9 @@ impl Viewer {
         window.keys = true;
         let rows = window.tab.rows();
         let reset = window.tab == Tab::Theme && self.config_dir.is_some();
-        let end = rows.len().saturating_sub(usize::from(!reset));
-        window.cursor = window.cursor.min(end);
-        let row = rows.get(window.cursor).copied();
+        let focus = window.cursor.or_else(|| rows.first().copied().map(SettingsFocus::Row));
+        let selected = focus.and_then(|focus| focus.index(rows, reset));
+        let row = selected.and_then(|at| rows.get(at).copied());
         match stroke.key.as_str() {
             "escape" => self.settings_window = None,
             "tab" => {
@@ -1176,9 +1177,15 @@ impl Viewer {
                 let step = if stroke.modifiers.shift { count - 1 } else { 1 };
                 self.show_settings_tab(Tab::ALL[(at + step) % count]);
             }
-            "up" => window.cursor = window.cursor.saturating_sub(1),
-            "down" => window.cursor = (window.cursor + 1).min(end),
-            "enter" | "space" if row.is_none() => self.reset_desktop_configuration(cx),
+            key @ ("up" | "down") => {
+                let end = rows.len().saturating_sub(usize::from(!reset));
+                let index = selected.map_or(0, |at| if key == "up" { at.saturating_sub(1) } else { (at + 1).min(end) });
+                window.cursor = rows.get(index).copied().map(SettingsFocus::Row)
+                    .or_else(|| reset.then_some(SettingsFocus::ResetDesktop));
+            }
+            "enter" | "space" if !held && reset && focus == Some(SettingsFocus::ResetDesktop) => {
+                self.reset_desktop_configuration(cx);
+            }
             "enter" | "space" if let Some(row) = row.filter(|row| row.font().is_some()) => self.open_fonts(row, cx),
             "enter" | "space" if let Some(Row::Color(seed)) = row => self.type_color(seed),
             key @ ("left" | "right") if let Some(row) = row.filter(|row| row.slides()) => {
@@ -1252,6 +1259,15 @@ mod tests {
         let mut previous = buttons.begin_render();
         assert!(buttons.draw(&reset, ModLocation::Footer, &mut previous, &scroll));
         assert!(matches!(buttons.activate(&scroll), Some(ModButton::ResetDesktop)));
+    }
+
+    #[test]
+    fn a_disappearing_theme_row_does_not_select_reset() {
+        let accent = SettingsFocus::Row(Row::Color(Seed::Accent));
+        let common = [Row::Theme, Row::Accent];
+        assert_eq!(accent.index(&common, true), None);
+        assert_eq!(SettingsFocus::ResetDesktop.index(&common, true), Some(common.len()));
+        assert_eq!(SettingsFocus::ResetDesktop.index(&common, false), None);
     }
 
     #[test]

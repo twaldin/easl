@@ -398,6 +398,9 @@ pub(crate) struct Viewer {
     preferences_pending: Option<smol::channel::Receiver<()>>,
     preference_write: Option<smol::Task<()>>,
     settings_window: Option<settings_window::SettingsWindow>,
+    desktop_reset: settings_window::DesktopReset,
+    settings_watch: Option<Task<()>>,
+    settings_reload: Option<smol::channel::Sender<()>>,
     setting_write: Option<Task<Vec<settings::Change>>>,
     setting_write_revision: u64,
     ink: InkTiles<Arc<RenderImage>>,
@@ -821,6 +824,9 @@ impl Viewer {
             preferences_pending: None,
             preference_write: None,
             settings_window: None,
+            desktop_reset: Default::default(),
+            settings_watch: None,
+            settings_reload: None,
             setting_write: None,
             setting_write_revision: 0,
             config_dir,
@@ -2718,6 +2724,7 @@ impl Viewer {
         let notifications = self.notifications.stop();
         let preferences = self.preference_write.take();
         let setting = self.setting_write.take();
+        self.settings_watch = None;
         self.code_input = CodeInput::default();
         #[cfg(target_os = "linux")]
         {
@@ -3800,7 +3807,7 @@ impl Viewer {
             self.shortcut_key(key, held, cx);
         } else if self.settings_window.is_some() {
             cx.stop_propagation();
-            self.settings_key(key, window, cx);
+            self.settings_key(key, held, window, cx);
         } else if self.menu.is_some() {
             cx.stop_propagation();
             self.menu_key(&event.keystroke, held, window, cx);
@@ -5235,11 +5242,17 @@ impl Viewer {
     /// Shows the settings in `dir` now, which `ready` tells, and after every change.
     fn follow_settings(&mut self, dir: PathBuf, ready: smol::channel::Sender<()>, cx: &mut Context<Self>) {
         let mut ready = Some(ready);
-        cx.spawn(async move |this, cx| {
-            let watch = settings::watch(dir.clone(), settings::WatchFiles::Settings).await;
+        let (settings_reload, reload) = smol::channel::bounded(1);
+        self.settings_reload = Some(settings_reload);
+        self.settings_watch = Some(cx.spawn(async move |this, cx| {
+            let mut watch = settings::watch(dir.clone(), settings::WatchFiles::Settings).await;
             loop {
                 let from = dir.clone();
-                let read = smol::unblock(move || settings::load(&from, &crate::ghostty::Places::here())).await;
+                let (refreshed, read) = smol::unblock(move || {
+                    if let Some((watch, _)) = &mut watch { watch.refresh(); }
+                    (watch, settings::load(&from, &crate::ghostty::Places::here()))
+                }).await;
+                watch = refreshed;
                 let shown = this.update(cx, |viewer, cx| match read {
                     // A drag writes when it ends. Do not replace its appearance mid-gesture.
                     Ok(_) if viewer.settings_window.as_ref().is_some_and(|window| window.dragged()) => {}
@@ -5251,10 +5264,14 @@ impl Viewer {
                 });
                 if shown.is_err() { return; }
                 ready.take();
-                let Some((_, changes)) = &watch else { return };
-                if changes.recv().await.is_err() { return; }
+                let changed = if let Some((_, changes)) = &watch {
+                    smol::future::or(changes.recv(), reload.recv()).await
+                } else {
+                    reload.recv().await
+                };
+                if changed.is_err() { return; }
             }
-        }).detach();
+        }));
     }
 
     fn show_settings(&mut self, settings: settings::Settings, cx: &mut Context<Self>) {
