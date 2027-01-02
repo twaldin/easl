@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { CanvasObject, Frame } from "../clients/ts/src/index";
-import { groupFrameAround, planMessagePlacement } from "./messages";
+import { buildMoveBatchOps, groupFrameAround, planMessagePlacement } from "./messages";
 
 function obj(
   id: string,
   type: CanvasObject["type"],
   frame: Frame,
   props: Record<string, unknown> = {},
-  createdAt = 1,
+  createdAt: number | string = 1,
 ): CanvasObject {
   return {
     id,
@@ -23,7 +23,15 @@ function obj(
 }
 
 function overlaps(a: Frame, b: Frame, gap = 0): boolean {
-  return a.x < b.x + b.w + gap && a.x + a.w + gap > b.x && a.y < b.y + b.h + gap && a.y + a.h + gap > b.y;
+  const ax = a.w < 0 ? a.x + a.w : a.x;
+  const ay = a.h < 0 ? a.y + a.h : a.y;
+  const aw = Math.abs(a.w);
+  const ah = Math.abs(a.h);
+  const bx = b.w < 0 ? b.x + b.w : b.x;
+  const by = b.h < 0 ? b.y + b.h : b.y;
+  const bw = Math.abs(b.w);
+  const bh = Math.abs(b.h);
+  return ax < bx + bw + gap && ax + aw + gap > bx && ay < by + bh + gap && ay + ah + gap > by;
 }
 
 function applyPlan(
@@ -56,7 +64,8 @@ function applyPlan(
   const memberFrames = members
     .map((id) => updated.find((o) => o.id === id)!)
     .map((o) => o.frame);
-  const groupFrame = groupFrameAround(memberFrames, 24);
+  const padding = typeof group.props.padding === "number" ? group.props.padding : 24;
+  const groupFrame = groupFrameAround(memberFrames, padding);
   const finalObjects = updated.map((o) =>
     o.id === groupId ? { ...o, frame: groupFrame, props: { ...o.props, members } } : o,
   );
@@ -81,7 +90,6 @@ describe("planMessagePlacement", () => {
     const manifest = obj("obj_manifest", "note", { x: 13064, y: 5432, w: 740, h: 190 }, { key: "region/easl/messages/manifest", title: "Shared project updates" }, 1);
     const rules = obj("obj_rules", "note", { x: 13348, y: 5792, w: 480, h: 344 }, { key: "rules", title: "Project agent workflow" }, 2);
     const widePost = obj("obj_wide", "note", { x: 13064, y: 5638, w: 740, h: 134 }, { key: "region/easl/messages/post/sessions-jan1", title: "Easl" }, 3);
-    // Reproduce the overlapping posts that drifted into Home Wi-Fi and spanned across Yours + Live KPIs.
     const badPosts = [
       obj("obj_p1", "note", { x: 13852, y: 5376, w: 280, h: 182 }, { key: "region/easl/messages/post/p1" }, 4),
       obj("obj_p2", "note", { x: 16804, y: 5488, w: 280, h: 324 }, { key: "region/easl/messages/post/p2" }, 5),
@@ -147,10 +155,82 @@ describe("planMessagePlacement", () => {
     const plan = planMessagePlacement([leftWall, manifest, post1, post2, group], group, { w: 280, h: 180 });
     expect(plan).toBeDefined();
     expect(plan!.moves).toEqual([]);
-    // Must land inside the empty space under manifest (x=1000, y=1210), never drifting left of 1000.
     expect(plan!.frame!.x).toBeGreaterThanOrEqual(1000);
     expect(plan!.frame!.y).toBe(1210);
     const nextGroup = groupFrameAround([manifest.frame, post1.frame, post2.frame, plan!.frame!], 24);
     expect(overlaps(nextGroup, leftWall.frame, 20)).toBe(false);
+  });
+
+  test("empty Messages group with large padding keeps its one-note hull clear of neighbors", () => {
+    const blocker = obj("obj_blocker", "note", { x: 0, y: 0, w: 300, h: 200 }, { title: "Neighbor" });
+    const group = obj("obj_messages", "group", { x: 0, y: 0, w: 100, h: 100 }, {
+      key: "region/easl/messages",
+      title: "Messages",
+      padding: 100,
+      members: [],
+    });
+
+    const plan = planMessagePlacement([blocker, group], group, { w: 280, h: 180 });
+    expect(plan?.frame).toBeDefined();
+    const hull = groupFrameAround([plan!.frame!], 100);
+    expect(overlaps(hull, blocker.frame, 24)).toBe(false);
+  });
+
+  test("fractional obstacle edges round outward so relocation never overlaps", () => {
+    const blocker = obj("obj_frac", "note", { x: -1000.4, y: -1000.4, w: 2000.8, h: 2000.8 }, { title: "Big" });
+    const manifest = obj("obj_manifest", "note", { x: 0, y: 0, w: 280, h: 120 }, { key: "region/easl/messages/manifest" }, 1);
+    const group = obj("obj_messages", "group", groupFrameAround([manifest.frame], 24), {
+      key: "region/easl/messages",
+      title: "Messages",
+      padding: 24,
+      members: [manifest.id],
+    });
+
+    const { groupFrame } = applyPlan([blocker, manifest, group], "obj_messages", { w: 280, h: 180 }, "obj_p1", 2);
+    expect(overlaps(groupFrame, blocker.frame, 24)).toBe(false);
+  });
+
+  test("moves nested groups via layout.translate and ignores unrecognized shape fills", () => {
+    const nestedChild = obj("obj_child", "note", { x: 100, y: 100, w: 200, h: 100 }, { title: "Child" }, 1);
+    const nestedGroup = obj("obj_nested", "group", groupFrameAround([nestedChild.frame], 24), {
+      title: "Nested",
+      padding: 24,
+      members: [nestedChild.id],
+    }, 1);
+    const blocker = obj("obj_blocker", "note", { x: 0, y: 0, w: 500, h: 400 }, { title: "Blocker" });
+    const nonBlockingShape = obj("obj_outline", "shape", { x: 520, y: 0, w: 800, h: 800 }, { kind: "rect", fill: "unknown-fill" });
+    const messagesGroup = obj("obj_messages", "group", groupFrameAround([nestedGroup.frame], 24), {
+      key: "region/easl/messages",
+      title: "Messages",
+      padding: 24,
+      members: [nestedGroup.id],
+    });
+
+    const plan = planMessagePlacement([blocker, nonBlockingShape, nestedChild, nestedGroup, messagesGroup], messagesGroup, { w: 280, h: 160 });
+    expect(plan).toBeDefined();
+    const nestedMove = plan!.moves.find((m) => m.id === "obj_nested");
+    expect(nestedMove?.kind).toBe("translate");
+    const ops = buildMoveBatchOps(plan!.moves);
+    expect(ops.some((op) => op.method === "layout.translate")).toBe(true);
+    const nextHull = groupFrameAround([nestedMove!.frame, plan!.frame!], 24);
+    expect(overlaps(nextHull, blocker.frame, 0)).toBe(false);
+  });
+
+  test("handles inverted frames and low ceilings with distant right obstacles quickly", () => {
+    const inverted = obj("obj_inv", "note", { x: 100, y: 200, w: -100, h: -100 }, { key: "region/easl/messages/manifest" }, 1);
+    const lowFloor = obj("obj_floor", "note", { x: -500, y: 260, w: 2000, h: 200 }, { title: "Floor" });
+    const distantWall = obj("obj_far", "note", { x: 1_000_000_000, y: 0, w: 100, h: 1000 }, { title: "Far" });
+    const group = obj("obj_messages", "group", groupFrameAround([inverted.frame], 24), {
+      key: "region/easl/messages",
+      title: "Messages",
+      padding: 24,
+      members: [inverted.id],
+    });
+
+    expect(groupFrameAround([inverted.frame], 24)).toEqual({ x: -24, y: 44, w: 148, h: 180 });
+    const start = performance.now();
+    const { groupFrame } = applyPlan([inverted, lowFloor, distantWall, group], "obj_messages", { w: 280, h: 300 }, "obj_p1", 2);
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(overlaps(groupFrame, lowFloor.frame, 0)).toBe(false);
   });
 });

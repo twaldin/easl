@@ -4,6 +4,7 @@ import {
   CanvasError,
   type CanvasObject,
   type Frame,
+  type ObjectBatchParams,
   type ObjectCreateResult,
 } from "../clients/ts/src/index";
 
@@ -26,10 +27,16 @@ wins; otherwise look for one on the host's open boards. Use --board to resolve a
 Init explicitly creates the group on one board. Posts and replies are canvas notes, not prompts;
 they expire after seven days and do not wake agents. Use easl tell to message a live agent directly.`;
 
+export type MessageMove =
+  | { kind: "update"; id: string; rev?: number; frame: Frame }
+  | { kind: "translate"; id: string; dx: number; dy: number; frame: Frame };
+
 export type MessagePlacementPlan = {
   frame?: Frame;
-  moves: Array<{ id: string; frame: Frame }>;
+  moves: MessageMove[];
 };
+
+type BatchOp = ObjectBatchParams["ops"][number];
 
 async function findGroup(client: CanvasClient, board: string) {
   try {
@@ -73,6 +80,19 @@ function memberList(group: CanvasObject): string[] {
     : [];
 }
 
+function normalizeFrame(f: Frame): Frame {
+  const x = f.w < 0 ? f.x + f.w : f.x;
+  const y = f.h < 0 ? f.y + f.h : f.y;
+  return { x, y, w: Math.abs(f.w), h: Math.abs(f.h) };
+}
+
+function compareCreatedAt(a: unknown, b: unknown): number {
+  if (typeof a === "number" && typeof b === "number") return a === b ? 0 : a < b ? -1 : 1;
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
 function isHidden(object: CanvasObject): boolean {
   return object.type === "question" && object.props.archived === true;
 }
@@ -88,8 +108,10 @@ function countsForOverlaps(object: CanvasObject): boolean {
   if (object.type === "shape") {
     const kind = object.props.kind;
     if (kind === "ink") return false;
-    const fill = object.props.fill;
-    if ((kind === "rect" || kind === "ellipse") && (fill === undefined || fill === "none")) return false;
+    if (kind === "rect" || kind === "ellipse") {
+      const fill = object.props.fill;
+      return fill === "semi" || fill === "solid";
+    }
   }
   return true;
 }
@@ -99,7 +121,8 @@ export function groupFrameAround(frames: Frame[], padding: number): Frame {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const f of frames) {
+  for (const raw of frames) {
+    const f = normalizeFrame(raw);
     if (f.x < minX) minX = f.x;
     if (f.y < minY) minY = f.y;
     if (f.x + f.w > maxX) maxX = f.x + f.w;
@@ -114,7 +137,9 @@ export function groupFrameAround(frames: Frame[], padding: number): Frame {
 }
 
 function intersects(a: Frame, b: Frame, gap = 0): boolean {
-  return a.x < b.x + b.w + gap && a.x + a.w + gap > b.x && a.y < b.y + b.h + gap && a.y + a.h + gap > b.y;
+  const na = normalizeFrame(a);
+  const nb = normalizeFrame(b);
+  return na.x < nb.x + nb.w + gap && na.x + na.w + gap > nb.x && na.y < nb.y + nb.h + gap && na.y + na.h + gap > nb.y;
 }
 
 function clearOf(rect: Frame, obstacles: Frame[], gap = 0): boolean {
@@ -125,7 +150,8 @@ function clearOf(rect: Frame, obstacles: Frame[], gap = 0): boolean {
 }
 
 function inflate(frame: Frame, gap: number): Frame {
-  return { x: frame.x - gap, y: frame.y - gap, w: frame.w + 2 * gap, h: frame.h + 2 * gap };
+  const f = normalizeFrame(frame);
+  return { x: f.x - gap, y: f.y - gap, w: f.w + 2 * gap, h: f.h + 2 * gap };
 }
 
 function collectExcludedIds(objects: CanvasObject[], group: CanvasObject): Set<string> {
@@ -174,7 +200,7 @@ function compareTuples(a: number[], b: number[]): number {
 }
 
 function uniqueSorted(values: number[]): number[] {
-  return [...new Set(values.filter(Number.isFinite).map((v) => Math.round(v)))].sort((a, b) => a - b);
+  return [...new Set(values.filter(Number.isFinite))].sort((a, b) => a - b);
 }
 
 function findIncrementalSlot(
@@ -198,14 +224,14 @@ function findIncrementalSlot(
   }
 
   const xs = uniqueSorted([
-    minX,
-    maxX + SIBLING_GAP,
-    ...memberFrames.flatMap((m) => [m.x, m.x + m.w + SIBLING_GAP]),
+    Math.ceil(minX),
+    Math.ceil(maxX + SIBLING_GAP),
+    ...memberFrames.flatMap((m) => [Math.round(m.x), Math.ceil(m.x + m.w + SIBLING_GAP)]),
   ]);
   const ys = uniqueSorted([
-    minY,
-    maxY + SIBLING_GAP,
-    ...memberFrames.flatMap((m) => [m.y, m.y + m.h + SIBLING_GAP]),
+    Math.ceil(minY),
+    Math.ceil(maxY + SIBLING_GAP),
+    ...memberFrames.flatMap((m) => [Math.round(m.y), Math.ceil(m.y + m.h + SIBLING_GAP)]),
   ]);
 
   for (const gap of NEIGHBOR_GAPS) {
@@ -267,17 +293,19 @@ function packInBox(
     };
   }
 
+  const postCount = regularPosts.length;
   const colW = Math.max(POST_WIDTH, ...regularPosts.map((p) => p.w));
   const step = colW + SIBLING_GAP;
   const rightStartX = leftPlaced.length > 0 ? minX + leftWidth + SIBLING_GAP : minX;
   const availRight = Number.isFinite(maxWidth) ? minX + maxWidth - rightStartX : Infinity;
-  const maxColsRight = Number.isFinite(availRight)
-    ? Math.max(0, Math.floor((availRight + SIBLING_GAP) / step))
-    : regularPosts.length;
+  const maxColsRight = Math.min(
+    postCount,
+    Number.isFinite(availRight) ? Math.max(0, Math.floor((availRight + SIBLING_GAP) / step)) : postCount,
+  );
   const underCols: Array<{ x: number; y: number }> = [];
   if (leftPlaced.length > 0) {
     const underLimit = maxColsRight > 0 ? rightStartX - SIBLING_GAP : minX + maxWidth;
-    for (let x = minX; x + colW <= underLimit; x += step) {
+    for (let x = minX; underCols.length < postCount && x + colW <= underLimit; x += step) {
       underCols.push({ x, y: leftBottom + SIBLING_GAP });
     }
   }
@@ -307,7 +335,7 @@ function packInBox(
   let best: { items: Array<{ id?: string; frame: Frame }>; groupFrame: Frame } | undefined;
   let bestScore: number[] | undefined;
 
-  for (let c = 1; c <= Math.min(maxColsRight, regularPosts.length); c++) {
+  for (let c = 1; c <= maxColsRight; c++) {
     const cols = Array.from({ length: c }, (_, i) => ({ x: rightStartX + i * step, y: minY }));
     const res = tryColumns(cols);
     if (!res) continue;
@@ -328,24 +356,31 @@ function packInBox(
   return undefined;
 }
 
-function clearOrigin(ideal: Frame, blocked: Frame[]): Frame {
+function clearOrigin(ideal: Frame, blocked: Frame[]): Frame | undefined {
   if (clearOf(ideal, blocked, 0)) return ideal;
-  const xs = uniqueSorted([ideal.x, ...blocked.flatMap((o) => [o.x + o.w, o.x - ideal.w])]);
-  const ys = uniqueSorted([ideal.y, ...blocked.flatMap((o) => [o.y + o.h, o.y - ideal.h])]);
-  let best = ideal;
+  // Round outward away from obstacles so fractional coordinates never clip into a blocker.
+  const xs = uniqueSorted([
+    Math.round(ideal.x),
+    ideal.x,
+    ...blocked.flatMap((o) => [Math.ceil(o.x + o.w), Math.floor(o.x - ideal.w)]),
+  ]);
+  const ys = uniqueSorted([
+    Math.round(ideal.y),
+    ideal.y,
+    ...blocked.flatMap((o) => [Math.ceil(o.y + o.h), Math.floor(o.y - ideal.h)]),
+  ]);
+  let best: Frame | undefined;
   let bestDist = Infinity;
-  let found = false;
   for (const x of xs) {
     for (const y of ys) {
       const dist = Math.hypot(x - ideal.x, y - ideal.y);
-      if (found && (dist > bestDist || (dist === bestDist && (y > best.y || (y === best.y && x >= best.x))))) {
+      if (best && (dist > bestDist || (dist === bestDist && (y > best.y || (y === best.y && x >= best.x))))) {
         continue;
       }
       const cand: Frame = { x, y, w: ideal.w, h: ideal.h };
       if (!clearOf(cand, blocked, 0)) continue;
       best = cand;
       bestDist = dist;
-      found = true;
     }
   }
   return best;
@@ -371,11 +406,11 @@ function findLocalPocketLayout(
 
   const candLefts = uniqueSorted([
     anchor.x,
-    ...near.filter((o) => o.x + o.w <= anchor.x + 600).map((o) => o.x + o.w + padding),
+    ...near.filter((o) => o.x + o.w <= anchor.x + 600).map((o) => Math.ceil(o.x + o.w + padding)),
   ]);
   const candTops = uniqueSorted([
     anchor.y,
-    ...near.filter((o) => o.y + o.h <= anchor.y + 600).map((o) => o.y + o.h + topInset),
+    ...near.filter((o) => o.y + o.h <= anchor.y + 600).map((o) => Math.ceil(o.y + o.h + topInset)),
   ]);
 
   let best: { items: Array<{ id?: string; frame: Frame }>; groupFrame: Frame } | undefined;
@@ -385,11 +420,10 @@ function findLocalPocketLayout(
     for (const minY of candTops) {
       const gx = minX - padding;
       const gy = minY - topInset;
-      // Right bounds from obstacles that sit to the right of gx and reach below gy.
       const rightBounds = uniqueSorted([
         ...inflated
           .filter((o) => o.x > gx && o.y + o.h > gy)
-          .map((o) => o.x - padding),
+          .map((o) => Math.floor(o.x - padding)),
       ]);
       const candidateMaxXs = [...rightBounds, Infinity];
       for (const maxX of candidateMaxXs) {
@@ -408,7 +442,7 @@ function findLocalPocketLayout(
         }
         if (blockedAtTop) continue;
         const maxWidth = Number.isFinite(maxX) ? maxX - minX : Infinity;
-        const maxHeight = Number.isFinite(gMaxY) ? gMaxY - padding - minY : Infinity;
+        const maxHeight = Number.isFinite(gMaxY) ? Math.floor(gMaxY - padding) - minY : Infinity;
         if (maxHeight <= 0) continue;
 
         const packed = packInBox(leftStack, regularPosts, minX, minY, maxWidth, maxHeight, padding);
@@ -426,21 +460,67 @@ function findLocalPocketLayout(
   return best;
 }
 
+function relocatePacked(
+  packed: { items: Array<{ id?: string; frame: Frame }>; groupFrame: Frame },
+  idealOrigin: { x: number; y: number },
+  obstacles: Frame[],
+): { items: Array<{ id?: string; frame: Frame }>; groupFrame: Frame } | undefined {
+  const idealGroup: Frame = {
+    x: idealOrigin.x,
+    y: idealOrigin.y,
+    w: packed.groupFrame.w,
+    h: packed.groupFrame.h,
+  };
+  for (const gap of NEIGHBOR_GAPS) {
+    const placedGroup = clearOrigin(idealGroup, obstacles.map((o) => inflate(o, gap)));
+    if (!placedGroup || !clearOf(placedGroup, obstacles, gap)) continue;
+    const dx = placedGroup.x - packed.groupFrame.x;
+    const dy = placedGroup.y - packed.groupFrame.y;
+    const shifted = {
+      items: packed.items.map((it) => ({
+        id: it.id,
+        frame: { x: it.frame.x + dx, y: it.frame.y + dy, w: it.frame.w, h: it.frame.h },
+      })),
+      groupFrame: { ...packed.groupFrame, x: packed.groupFrame.x + dx, y: packed.groupFrame.y + dy },
+    };
+    if (clearOf(shifted.groupFrame, obstacles, gap)) return shifted;
+  }
+  return undefined;
+}
+
 export function planMessagePlacement(
   objects: CanvasObject[],
   group: CanvasObject,
   noteSize?: { w: number; h: number },
 ): MessagePlacementPlan | undefined {
   const byId = new Map(objects.map((o) => [o.id, o]));
+  const padding = groupPadding(group);
+  const excluded = collectExcludedIds(objects, group);
+  const obstacles = objects
+    .filter((o) => !excluded.has(o.id) && countsForOverlaps(o))
+    .map((o) => normalizeFrame(o.frame));
   const directMembers = memberList(group)
     .map((id) => byId.get(id))
     .filter((o): o is CanvasObject => o !== undefined && isVisibleMember(o));
-  if (directMembers.length === 0) return undefined;
 
-  const padding = groupPadding(group);
-  const excluded = collectExcludedIds(objects, group);
-  const obstacles = objects.filter((o) => !excluded.has(o.id) && countsForOverlaps(o)).map((o) => o.frame);
-  const memberFrames = directMembers.map((m) => m.frame);
+  // Empty Messages group: plan the one-note hull directly so padding + title band stay clear.
+  if (directMembers.length === 0) {
+    if (!noteSize) return { moves: [] };
+    const topInset = padding + GROUP_TITLE_HEIGHT;
+    const packed = packInBox([], [{ w: noteSize.w, h: noteSize.h }], 0, 0, Infinity, Infinity, padding);
+    if (!packed) return undefined;
+    const gf = normalizeFrame(group.frame);
+    const placed = relocatePacked(packed, { x: gf.x, y: gf.y }, obstacles);
+    const chosen = placed?.items[0]?.frame ?? {
+      x: Math.round(gf.x + padding),
+      y: Math.round(gf.y + topInset),
+      w: noteSize.w,
+      h: noteSize.h,
+    };
+    return { frame: chosen, moves: [] };
+  }
+
+  const memberFrames = directMembers.map((m) => normalizeFrame(m.frame));
 
   // Fast path: if the current group is clear and a new note fits cleanly without moving anything.
   if (noteSize) {
@@ -453,24 +533,31 @@ export function planMessagePlacement(
   // Partition members so pinned/wide notes anchor the left stack and regular posts pack cleanly.
   const pinned = directMembers
     .filter((m) => !hasPostKey(m))
-    .sort((a, b) => a.frame.y - b.frame.y || a.frame.x - b.frame.x || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    .sort((a, b) => {
+      const fa = normalizeFrame(a.frame);
+      const fb = normalizeFrame(b.frame);
+      return fa.y - fb.y || fa.x - fb.x || compareCreatedAt(a.createdAt, b.createdAt) || a.id.localeCompare(b.id);
+    });
   const posts = directMembers
     .filter((m) => hasPostKey(m))
-    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-  const widePosts = posts.filter((p) => p.frame.w > POST_WIDTH + 40);
+    .sort((a, b) => compareCreatedAt(a.createdAt, b.createdAt) || a.id.localeCompare(b.id));
+  const widePosts = posts.filter((p) => normalizeFrame(p.frame).w > POST_WIDTH + 40);
   const regularPosts: PackedItem[] = posts
-    .filter((p) => p.frame.w <= POST_WIDTH + 40)
-    .map((p) => ({ id: p.id, w: p.frame.w, h: p.frame.h }));
+    .filter((p) => normalizeFrame(p.frame).w <= POST_WIDTH + 40)
+    .map((p) => {
+      const f = normalizeFrame(p.frame);
+      return { id: p.id, w: f.w, h: f.h };
+    });
   if (noteSize) regularPosts.push({ w: noteSize.w, h: noteSize.h });
 
-  const leftStack: PackedItem[] = [...pinned, ...widePosts].map((m) => ({
-    id: m.id,
-    w: m.frame.w,
-    h: m.frame.h,
-  }));
+  const leftStack: PackedItem[] = [...pinned, ...widePosts].map((m) => {
+    const f = normalizeFrame(m.frame);
+    return { id: m.id, w: f.w, h: f.h };
+  });
 
   const anchorSource = pinned[0] ?? posts[0] ?? directMembers[0]!;
-  const anchor = { x: Math.round(anchorSource.frame.x), y: Math.round(anchorSource.frame.y) };
+  const anchorFrame = normalizeFrame(anchorSource.frame);
+  const anchor = { x: Math.round(anchorFrame.x), y: Math.round(anchorFrame.y) };
 
   let chosen: { items: Array<{ id?: string; frame: Frame }>; groupFrame: Frame } | undefined;
   for (const gap of NEIGHBOR_GAPS) {
@@ -479,47 +566,87 @@ export function planMessagePlacement(
   }
 
   if (!chosen) {
-    // Pocket is full: pack into a balanced rectangle and move to the nearest clear canvas space.
     const packed = packInBox(leftStack, regularPosts, 0, 0, Infinity, Infinity, padding);
     if (!packed) return undefined;
-    const idealGroup: Frame = {
-      x: anchor.x - padding,
-      y: anchor.y - padding - GROUP_TITLE_HEIGHT,
-      w: packed.groupFrame.w,
-      h: packed.groupFrame.h,
-    };
-    let placedGroup = idealGroup;
-    for (const gap of NEIGHBOR_GAPS) {
-      const candidate = clearOrigin(idealGroup, obstacles.map((o) => inflate(o, gap)));
-      if (clearOf(candidate, obstacles, gap)) {
-        placedGroup = candidate;
-        break;
-      }
-    }
-    const dx = Math.round(placedGroup.x - packed.groupFrame.x);
-    const dy = Math.round(placedGroup.y - packed.groupFrame.y);
-    chosen = {
-      items: packed.items.map((it) => ({
-        id: it.id,
-        frame: { x: it.frame.x + dx, y: it.frame.y + dy, w: it.frame.w, h: it.frame.h },
-      })),
-      groupFrame: { ...packed.groupFrame, x: packed.groupFrame.x + dx, y: packed.groupFrame.y + dy },
-    };
+    chosen = relocatePacked(
+      packed,
+      { x: anchor.x - padding, y: anchor.y - padding - GROUP_TITLE_HEIGHT },
+      obstacles,
+    );
+    if (!chosen) return undefined;
   }
 
-  const moves: Array<{ id: string; frame: Frame }> = [];
+  const moves: MessageMove[] = [];
   let newFrame: Frame | undefined;
   for (const item of chosen.items) {
     if (!item.id) {
       newFrame = item.frame;
       continue;
     }
-    const cur = byId.get(item.id)?.frame;
-    if (!cur || cur.x !== item.frame.x || cur.y !== item.frame.y || cur.w !== item.frame.w || cur.h !== item.frame.h) {
-      moves.push({ id: item.id, frame: item.frame });
+    const existing = byId.get(item.id);
+    if (!existing) continue;
+    const cur = normalizeFrame(existing.frame);
+    if (cur.x === item.frame.x && cur.y === item.frame.y && cur.w === item.frame.w && cur.h === item.frame.h) {
+      continue;
+    }
+    if (existing.type === "group") {
+      moves.push({
+        kind: "translate",
+        id: item.id,
+        dx: item.frame.x - cur.x,
+        dy: item.frame.y - cur.y,
+        frame: item.frame,
+      });
+    } else {
+      moves.push({
+        kind: "update",
+        id: item.id,
+        rev: typeof existing.rev === "number" ? existing.rev : undefined,
+        frame: item.frame,
+      });
     }
   }
   return { frame: newFrame, moves };
+}
+
+export function buildMoveBatchOps(moves: MessageMove[]): BatchOp[] {
+  return moves.map((move): BatchOp =>
+    move.kind === "translate"
+      ? { method: "layout.translate", params: { ids: [move.id], dx: move.dx, dy: move.dy } }
+      : { method: "object.update", params: { id: move.id, ...(move.rev !== undefined ? { rev: move.rev } : {}), frame: move.frame } },
+  );
+}
+
+function hasAnyOverlapWithGroup(objects: CanvasObject[], group: CanvasObject): boolean {
+  const byId = new Map(objects.map((o) => [o.id, o]));
+  const padding = groupPadding(group);
+  const excluded = collectExcludedIds(objects, group);
+  const obstacles = objects
+    .filter((o) => !excluded.has(o.id) && countsForOverlaps(o))
+    .map((o) => normalizeFrame(o.frame));
+  const members = memberList(group)
+    .map((id) => byId.get(id))
+    .filter((o): o is CanvasObject => o !== undefined && isVisibleMember(o))
+    .map((o) => normalizeFrame(o.frame));
+  if (members.length === 0) return false;
+  if (!clearOf(groupFrameAround(members, padding), obstacles, 0)) return true;
+  for (let i = 0; i < members.length; i++) {
+    for (let j = i + 1; j < members.length; j++) {
+      if (intersects(members[i]!, members[j]!, 0)) return true;
+    }
+  }
+  return false;
+}
+
+async function applyMoves(client: CanvasClient, board: string, moves: MessageMove[]): Promise<boolean> {
+  if (moves.length === 0) return true;
+  try {
+    await client.api.object.batch({ board, ops: buildMoveBatchOps(moves) });
+    return true;
+  } catch (error) {
+    if (error instanceof CanvasError && error.code === "conflict") return false;
+    throw error;
+  }
 }
 
 async function measureNote(client: CanvasClient, board: string, text: string): Promise<{ w: number; h: number }> {
@@ -558,7 +685,7 @@ export async function messages(args: string[]): Promise<unknown> {
       ]);
       const members = new Set(memberList(group));
       const posts = (objects ?? []).filter((object) => hasPostKey(object) && members.has(object.id))
-        .sort((a, b) => a.createdAt === b.createdAt ? 0 : a.createdAt > b.createdAt ? -1 : 1);
+        .sort((a, b) => compareCreatedAt(b.createdAt, a.createdAt));
       return { board, group: group.id, posts, agents: agents
         .filter((agent) => agent.kind !== "unknown" && (agent.live ?? agent.pid !== undefined))
         .map(({ address, name, kind, board, tile, lifecycle }) => ({ address, name, kind, board, tile, state: lifecycle.state })) };
@@ -573,22 +700,24 @@ export async function messages(args: string[]): Promise<unknown> {
       text = `[In reply to this post](easl:object/${encodeURIComponent(object.id)})\n\n${reply}`;
     }
 
-    const [{ objects }, noteSize] = await Promise.all([
-      client.api.board.get({ board }),
-      measureNote(client, board, text),
-    ]);
-    const liveGroup = objects.find((o) => o.id === group.id) ?? group;
-    const plan = planMessagePlacement(objects, liveGroup, noteSize);
+    const noteSize = await measureNote(client, board, text);
     const props = { key: POSTS + randomUUID(), title: verb === "reply" ? "Reply" : "Agent update", markdown: text };
 
-    if (plan && plan.moves.length > 0 && plan.frame) {
-      const ops = [
-        ...plan.moves.map((move) => ({ method: "object.update", params: { id: move.id, frame: move.frame } })),
-        { method: "object.create", params: { group: group.id, type: "note", expiresIn: "7d", frame: plan.frame, props } },
-      ];
-      const batch = await client.api.object.batch({ board, ops });
-      const created = batch.results[batch.results.length - 1] as ObjectCreateResult;
-      return { board, group: group.id, post: created.object.id };
+    // Plan and apply any reflow moves in a rev-guarded batch (separate from object.create so
+    // markdown text like "$0" is never interpolated as a batch reference).
+    let plan: MessagePlacementPlan | undefined;
+    let preGroupRev = group.rev;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { objects } = await client.api.board.get({ board });
+      const liveGroup = objects.find((o) => o.id === group.id) ?? group;
+      preGroupRev = liveGroup.rev;
+      plan = planMessagePlacement(objects, liveGroup, noteSize);
+      if (!plan || plan.moves.length === 0) break;
+      if (await applyMoves(client, board, plan.moves)) {
+        const refreshed = await client.api.object.get({ board, id: group.id });
+        preGroupRev = refreshed.object.rev;
+        break;
+      }
     }
 
     const { object } = await client.api.object.create({
@@ -599,6 +728,17 @@ export async function messages(args: string[]): Promise<unknown> {
       ...(plan?.frame ? { frame: plan.frame } : {}),
       props,
     });
+
+    // If a concurrent writer modified Messages while we created the note, re-check and settle.
+    const afterGroup = await client.api.object.get({ board, id: group.id });
+    if (typeof preGroupRev === "number" && afterGroup.object.rev > preGroupRev + 1) {
+      const { objects } = await client.api.board.get({ board });
+      const latestGroup = objects.find((o) => o.id === group.id);
+      if (latestGroup && hasAnyOverlapWithGroup(objects, latestGroup)) {
+        const settle = planMessagePlacement(objects, latestGroup);
+        if (settle && settle.moves.length > 0) await applyMoves(client, board, settle.moves);
+      }
+    }
     return { board, group: group.id, post: object.id };
   } finally {
     client.close();
