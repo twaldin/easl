@@ -126,7 +126,7 @@ impl Button {
                 viewer.press_mod(&self.name, self.generation, press, window, cx);
             }
             Target::Agent { scope, terminal, .. } => {
-                viewer.jump_mod_agent(&self.name, self.generation, &self.panels, scope, terminal, window, cx);
+                viewer.jump_mod_agent(self, scope, terminal, window, cx);
             }
         }
     }
@@ -282,16 +282,14 @@ impl Viewer {
 
     fn jump_mod_agent(
         &mut self,
-        name: &Arc<str>,
-        generation: Generation,
-        panels: &Arc<[Panel]>,
+        button: &Button,
         scope: &BoardScope,
         terminal: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mod_current = self.shown_mods(cx).iter().any(|owner| {
-            owner.on && owner.name == *name && owner.generation == generation && Arc::ptr_eq(&owner.panels, panels)
+            owner.on && owner.name == button.name && owner.generation == button.generation && Arc::ptr_eq(&owner.panels, &button.panels)
         });
         if !mod_current || !self.matches_mod_board(scope) {
             self.exit_mod_keys(cx);
