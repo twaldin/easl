@@ -24,7 +24,7 @@ pub use transport::{AttentionLifecycle, BrowserCommand, Drawer, PageLook, browse
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, Media, PreviewError,
     changes_preview, code_preview, expand_tabs, image_original, FileLines, NoteExcerpt, note_excerpts, image_preview, media, media_file, note_preview, tile_render_preview,
-    is_tile_preview, HostFile, api_call, board_scene, copy_host_file, MAX_IMAGE_BYTES, note_bitmap,
+    is_tile_preview, HostFile, api_call, board_scene, copy_host_file, MAX_IMAGE_BYTES, MAX_NOTE_IMAGE_BYTES, note_bitmap, note_bitmap_size,
     FollowPlace, follow_history, reaim_follow_file,
 };
 #[cfg(all(target_os = "linux", feature = "viewer"))]

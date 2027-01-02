@@ -226,7 +226,7 @@ impl Contents<'_> {
                 }
                 None => Some(None),
             },
-            Kind::Note => match self.notes.draw_small(object, &mut pen) {
+            Kind::Note => match self.notes.draw_small(object, &mut pen, self.zoom as f32 * self.density) {
                 Small::Drawn => None,
                 Small::Waits(read) => Some(read.map(|()| Needs::Note)),
             },

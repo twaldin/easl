@@ -2849,6 +2849,7 @@ impl Viewer {
         if retained.is_some() && matches!(self.availability, Availability::Connecting | Availability::Disconnected(_)) {
             self.code.pause();
             self.changes.pause();
+            self.notes.pause_pictures();
         } else {
             for (id, from, to) in self.code.sync(scope, self.generation, scene) {
                 self.code_input.revise(&id, from, to);
@@ -2908,6 +2909,9 @@ impl Viewer {
 
     fn sync_note_previews(&mut self) {
         self.notes.sync(self.link, self.generation, self.scene.as_ref());
+        if !matches!(self.availability, Availability::Live) || self.scene.as_ref().is_some_and(|scene| scene.closed) {
+            self.notes.pause_pictures();
+        }
     }
 
     fn install(&mut self, mut scene: Scene, viewport: Frame) {
@@ -5817,7 +5821,7 @@ impl Viewer {
                 && let Some(layout) = NoteLayout::new(frame, zoom, object.content_zoom)
                 && viewport.intersects(layout.rows)
             {
-                let (body, wanted) = self.notes.observe(object, self.edits.texts.draft(&object.id), layout, self.selection.single() == Some(&object.id), cx);
+                let (body, wanted) = self.notes.observe(object, self.edits.texts.draft(&object.id), layout, scale, self.selection.single() == Some(&object.id), cx);
                 // The text shows as it is typed, over the tile.
                 content = if self.types_in(&object.id) {
                     Some(div())
@@ -5972,6 +5976,10 @@ impl Viewer {
         }
         self.notes.cancel_hidden();
         self.notes.release_pictures(window);
+        let draw_attachments = self.picture.is_some() || window.is_visible();
+        if !draw_attachments {
+            self.notes.pause_pictures();
+        }
         for object in notes.into_iter().rev() {
             if !self.notes.start(board, object, window, cx) {
                 break;
@@ -5983,7 +5991,7 @@ impl Viewer {
             }
         }
         for object in pictures.into_iter().rev() {
-            if !self.notes.start_pictures(board, object, window, cx) {
+            if !draw_attachments || !self.notes.start_pictures(board, object, window, cx) {
                 break;
             }
         }

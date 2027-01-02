@@ -71,7 +71,8 @@ impl InlineArt {
 #[derive(Debug)]
 pub(super) struct Picture {
     pub(super) image: Arc<gpui::RenderImage>,
-    pub(super) natural: [f32; 2],
+    pub(super) natural: [u32; 2],
+    pub(super) stamp: String,
     pub(super) released: smol::channel::Sender<Arc<gpui::RenderImage>>,
 }
 
@@ -83,7 +84,7 @@ impl Drop for Picture {
 
 impl Picture {
     fn fitted(&self, room: u16) -> [f32; 2] {
-        let [w, h] = self.natural;
+        let [w, h] = self.natural.map(|side| side as f32);
         let w_fit = w.min(f32::from(room.max(1)));
         [w_fit, (h * (w_fit / w)).round().max(1.)]
     }
@@ -1191,8 +1192,9 @@ fn cell_width(cell: &Block, header: bool, widths: &Widths, pictures: &Pictures) 
         }
         if let Some((range, picture)) = images.peek().filter(|(range, _)| range.start <= at) {
             if at == range.start {
-                all += picture.natural[0];
-                word += picture.natural[0].min(note_style::LEAST_COLUMN);
+                let width = picture.natural[0] as f32;
+                all += width;
+                word += width.min(note_style::LEAST_COLUMN);
                 longest = longest.max(word);
             }
             continue;
@@ -2575,8 +2577,8 @@ mod tests {
             let mut buffer = std::io::Cursor::new(Vec::new());
             image::RgbaImage::from_pixel(w, h, image::Rgba([242, 77, 35, 255]))
                 .write_to(&mut buffer, image::ImageFormat::Png).unwrap();
-            let (image, natural) = easl_desktop::note_bitmap(buffer.get_ref()).unwrap();
-            Arc::new(Picture { image, natural, released: released.clone() })
+            let (image, natural) = easl_desktop::note_bitmap(buffer.get_ref(), 480, 1., 512 * 512).unwrap();
+            Arc::new(Picture { image, natural, stamp: String::new(), released: released.clone() })
         };
         let pictures = Pictures::from([("chart.png".into(), picture(8, 20)), ("wide.png".into(), picture(400, 160))]);
         let rows = document.wrap_art(480, &[], &pictures);

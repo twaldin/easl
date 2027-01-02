@@ -3,12 +3,12 @@ use super::{
 };
 use super::board_picture::State;
 use super::note_markdown::{self, DiagramResult, DiagramState, Document, Hit, Picture, Pictures, Row, height, last_top};
-use super::web_files::note_image_bytes;
+use super::web_files::{NoteImage, note_image_bytes, note_path};
 use super::note_style::{self, SIDE, TOP};
 use super::miniature::{Pen, Small, whole};
 use super::note_mermaid::{Renderer, Theme};
-use easl_desktop::{BoardObject, Frame, Kind, Link, MAX_IMAGE_BYTES, NoteExcerpt, NoteKind, NoteLines, NotePlace, PreviewError, Scene, TransportError, note_bitmap, note_excerpts, note_preview};
-use gpui::{Context, Div, Window, div, prelude::*};
+use easl_desktop::{BoardObject, Frame, Kind, Link, MAX_NOTE_IMAGE_BYTES, NoteExcerpt, NoteKind, NoteLines, NotePlace, PreviewError, Scene, TransportError, note_bitmap, note_bitmap_size, note_excerpts, note_preview};
+use gpui::{Context, Div, RenderImage, SharedString, Task, Window, div, prelude::*};
 use smol::channel::{self, Receiver};
 use std::{
     borrow::Cow,
@@ -23,7 +23,7 @@ use std::{
 
 const PARALLEL: usize = 2;
 const MAX_PICTURES: usize = 8;
-const PICTURE_PIXELS: usize = 512 * 512 * 2;
+const PICTURE_PIXELS: u32 = 4 * 1024 * 1024;
 /// How many notes ask at once what they quote, so that those that quote the same file change together.
 const QUOTING: usize = 8;
 const CACHE_ENTRIES: usize = 32;
@@ -82,8 +82,8 @@ struct Content {
     fonts: u32,
     rows: Vec<Row>,
     diagrams: Vec<DiagramState>,
-    pictures: Pictures,
-    picture_read: PictureRead,
+    paths: Arc<[SharedString]>,
+    reflows: u64,
     /// Whether it has fences that show code of files.
     quotes: bool,
     /// Whether they show it, as far as the host said.
@@ -94,17 +94,19 @@ struct Content {
 
 impl Content {
     fn new(markdown: &str, width: u16) -> Self {
-        Self::from_document(Document::new(markdown), width)
+        Self::from_document(Document::new(markdown), width, &Pictures::new())
     }
 
-    fn from_document(document: Document, width: u16) -> Self {
-        let rows = document.wrap(width);
+    fn from_document(document: Document, width: u16, pictures: &Pictures) -> Self {
+        let rows = document.wrap_art(width, &[], pictures);
         let diagrams = document.diagrams(width).map(|_| DiagramState::Source).collect();
         let fonts = note_style::widths().version;
         let quotes = document.quotes();
-        let picture_read = if document.images().next().is_some() { PictureRead::Ready } else { PictureRead::Done(None) };
+        let mut seen = HashSet::new();
+        let paths = document.images().filter(|path| note_path(path).is_some() && seen.insert(*path))
+            .take(MAX_PICTURES).cloned().collect();
         Self { whole: None, lines: OnceCell::new(), document: Arc::new(document), width, fonts, rows, diagrams,
-            pictures: Pictures::new(), picture_read, quotes, quoted: false, rendering: None }
+            paths, reflows: 0, quotes, quoted: false, rendering: None }
     }
 
     /// The lines of `markdown`, which this shows.
@@ -112,14 +114,15 @@ impl Content {
         self.lines.get_or_init(|| NoteLines::new(markdown, note_markdown::heads_table))
     }
 
-    fn quote(&mut self, excerpts: &[Arc<NoteExcerpt>]) {
+    fn quote(&mut self, excerpts: &[Arc<NoteExcerpt>], pictures: &Pictures) {
         Arc::make_mut(&mut self.document).quote(excerpts);
         self.rendering = None;
-        self.reflow();
+        self.reflow(pictures);
     }
 
-    fn reflow(&mut self) {
-        self.rows = self.document.wrap_art(self.width, &self.diagrams, &self.pictures);
+    fn reflow(&mut self, pictures: &Pictures) {
+        self.reflows += 1;
+        self.rows = self.document.wrap_art(self.width, &self.diagrams, pictures);
     }
 
     fn ready_diagram(&self) -> Option<usize> {
@@ -130,10 +133,89 @@ impl Content {
     }
 }
 
-enum PictureRead {
-    Ready,
-    Loading(u64),
-    Done(Option<u64>),
+#[derive(Clone, Copy, Default)]
+struct PictureDemand {
+    width: u16,
+    scale: f32,
+}
+
+#[derive(Default)]
+struct Attachments {
+    pictures: Pictures,
+    wanted: PictureDemand,
+    checked: Option<(Arc<[SharedString]>, PictureDemand)>,
+    job: Option<(u64, Task<()>)>,
+    version: Option<u64>,
+}
+
+impl Attachments {
+    fn wants(&self, paths: &[SharedString]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        self.checked.as_ref().is_none_or(|(checked, demand)| {
+            checked.as_ref() != paths || demand.width < self.wanted.width || demand.scale < self.wanted.scale
+        })
+    }
+
+    fn invalidate(&mut self) {
+        self.job = None;
+        self.checked = None;
+    }
+}
+
+async fn read_pictures(
+    link: &Link, root: &str, paths: &[SharedString], old: &Pictures, demand: PictureDemand,
+    revalidate: bool, released: &channel::Sender<Arc<RenderImage>>,
+) -> Pictures {
+    let mut pictures = Pictures::new();
+    let mut left = PICTURE_PIXELS;
+    for (i, path) in paths.iter().enumerate() {
+        smol::future::yield_now().await;
+        let quota = left / (paths.len() - i) as u32;
+        let cached = old.get(path);
+        let known = cached.filter(|picture| {
+            let size = picture.image.size(0);
+            let [w, h] = [size.width.0 as u32, size.height.0 as u32];
+            let [wanted_w, wanted_h] = note_bitmap_size(picture.natural, demand.width, demand.scale, quota);
+            w * h <= quota && w >= wanted_w && h >= wanted_h
+        }).map(|picture| picture.stamp.as_str());
+
+        let picture = if known.is_some() && !revalidate {
+            cached.cloned()
+        } else {
+            let read = || note_image_bytes(link, root, path, MAX_NOTE_IMAGE_BYTES, known);
+            let mut file = read().await;
+            if file.is_err() {
+                smol::Timer::after(RETRY_INITIAL).await;
+                file = read().await;
+            }
+            match file {
+                Ok(NoteImage::Unchanged) => cached.cloned(),
+                Ok(NoteImage::Bytes(bytes, stamp)) => note_bitmap(&bytes, demand.width, demand.scale, quota).ok()
+                    .map(|(image, natural)| Arc::new(Picture { image, natural, stamp, released: released.clone() })),
+                Ok(NoteImage::Missing) => None,
+                Err(_) => cached.map(|picture| {
+                    let size = picture.image.size(0);
+                    let [w, h] = [size.width.0 as u32, size.height.0 as u32];
+                    if w * h <= quota {
+                        return picture.clone();
+                    }
+                    let [w_fit, h_fit] = note_bitmap_size([w, h], u16::MAX, 1., quota);
+                    let bgra = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, picture.image.as_bytes(0).unwrap()).unwrap();
+                    let resized = image::imageops::resize(&bgra, w_fit, h_fit, image::imageops::FilterType::CatmullRom);
+                    let image = Arc::new(RenderImage::new([image::Frame::new(resized)]));
+                    Arc::new(Picture { image, natural: picture.natural, stamp: picture.stamp.clone(), released: released.clone() })
+                }),
+            }
+        };
+        if let Some(picture) = picture {
+            let size = picture.image.size(0);
+            left -= size.width.0 as u32 * size.height.0 as u32;
+            pictures.insert(path.clone(), picture);
+        }
+    }
+    pictures
 }
 
 /// What the fences of a note show of the files that they quote.
@@ -157,7 +239,7 @@ pub(super) fn fitting_height(markdown: &str, width: f64, diagrams: &Renderer) ->
         content.diagrams = content.document.diagrams(content.width)
             .map(|(source, width)| DiagramState::Shown(diagrams.render(source, width, Theme::Dark)))
             .collect();
-        content.reflow();
+        content.reflow(&Pictures::new());
     }
     TILE_HEADER + 2. * TOP + height(&content.rows).max(note_style::Style::of(NoteKind::Prose).line.into()) as f64
 }
@@ -202,6 +284,7 @@ struct Entry {
     draft: Option<u64>,
     read: Read,
     quoted: Quoted,
+    attachments: Attachments,
 }
 
 fn text_key(text: Option<&str>) -> u64 {
@@ -242,6 +325,7 @@ impl Entry {
             draft: None,
             read: if object.listed_start() { Read::Ready(RETRY_INITIAL) } else { Read::Done },
             quoted: Quoted { old: true, ..Quoted::default() },
+            attachments: Attachments::default(),
         }
     }
 
@@ -270,6 +354,13 @@ impl Entry {
         Some(slot)
     }
 
+    fn see(&mut self, frame: u64) {
+        if self.seen + 1 < frame {
+            self.attachments.invalidate();
+        }
+        self.seen = frame;
+    }
+
     fn finish(&mut self, result: Loaded, now: Instant) -> bool {
         let Read::Pending { delay, .. } = self.read else { unreachable!("no pending note read") };
         self.read = Read::Done;
@@ -279,7 +370,7 @@ impl Entry {
                 let content = self.content.as_mut().unwrap();
                 Arc::make_mut(&mut content.document).mark_truncated();
                 content.rendering = None;
-                content.reflow();
+                content.reflow(&self.attachments.pictures);
             }
             Err(PreviewError::Transport(
                 TransportError::AmbiguousNote | TransportError::InvalidReply(_),
@@ -298,19 +389,23 @@ impl Entry {
     }
 
     fn prepare(&mut self, markdown: &str, layout: Layout) -> Option<Prepared<'_>> {
-        let content = self.content.get_or_insert_with(|| {
-            if self.long {
-                Content::from_document(Document::excerpt(markdown), layout.width)
-            } else {
-                Content::new(markdown, layout.width)
-            }
-        });
+        if self.content.is_none() {
+            let document = if self.long { Document::excerpt(markdown) } else { Document::new(markdown) };
+            self.content = Some(Content::from_document(document, layout.width, &self.attachments.pictures));
+        }
+        let content = self.content.as_mut().unwrap();
+        let pictures = &mut self.attachments.pictures;
+        if content.paths.is_empty() && self.draft.is_none() && matches!(self.read, Read::Done) && !pictures.is_empty() {
+            pictures.clear();
+            self.attachments.checked = None;
+            self.attachments.version = None;
+        }
         // The text changed, and what it quotes mostly did not.
         if content.quotes && !std::mem::replace(&mut content.quoted, true) && let Some(excerpts) = &self.quoted.excerpts {
-            content.quote(excerpts);
+            content.quote(excerpts, pictures);
         }
         if let Some(top) = self.top.take() {
-            self.offset = content.document.row_of(top, content.width, &content.diagrams, &content.pictures) as f64;
+            self.offset = content.document.row_of(top, content.width, &content.diagrams, pictures) as f64;
         }
         let held = std::mem::take(&mut self.held);
         let set = (layout.width, note_style::widths().version);
@@ -325,7 +420,7 @@ impl Entry {
                         *state = DiagramState::Old(drawn.clone());
                     }
                 }
-                content.reflow();
+                content.reflow(pictures);
             }
             self.offset = (note_markdown::row_at(&content.rows, place) - held / layout.scale).max(0.);
         }
@@ -377,14 +472,14 @@ pub(super) struct NoteTiles {
     /// How many notes' excerpts are read now.
     quoting: usize,
     quote_serial: u64,
-    picture_reads: usize,
     picture_serial: u64,
     released_pictures: OnceCell<(channel::Sender<Arc<gpui::RenderImage>>, Receiver<Arc<gpui::RenderImage>>)>,
 }
 
 impl NoteTiles {
     pub(super) fn idle(&self) -> bool {
-        self.jobs.iter().all(Option::is_none) && self.quoting == 0 && self.picture_reads == 0
+        self.jobs.iter().all(Option::is_none) && self.quoting == 0
+            && self.entries.values().all(|entry| entry.attachments.job.is_none())
     }
 
     pub(super) fn draws_diagrams(&self) -> bool {
@@ -432,13 +527,13 @@ impl NoteTiles {
                         if let Some(slot) = entry.cancel() {
                             self.jobs[slot].as_mut().unwrap().cancel = None;
                         }
-                        if entry.long != object.listed_start() && entry.draft.is_none() {
-                            // Readmitted under the other kind's bound.
-                            continue;
-                        }
                         let fresh = Entry::new(object, sample, entry.seen);
                         // A move or a zoom leaves the text as it is.
                         let content = entry.content.take().filter(|_| entry.text == fresh.text);
+                        let mut attachments = std::mem::take(&mut entry.attachments);
+                        if content.is_none() {
+                            attachments.job = None;
+                        }
                         // What was read of it before is the rest of what the board lists now.
                         let read = if content.as_ref().is_some_and(|content| content.whole.is_some()) && entry.draft.is_some() {
                             Read::Done
@@ -447,7 +542,7 @@ impl NoteTiles {
                         };
                         let quoted = Quoted { old: true, ..std::mem::take(&mut entry.quoted) };
                         *entry = Entry {
-                            quoted, content, visible: entry.visible, scale: entry.scale, offset: entry.offset, held: entry.held,
+                            quoted, content, attachments, visible: entry.visible, scale: entry.scale, offset: entry.offset, held: entry.held,
                             top: entry.top, read, ..fresh
                         };
                     }
@@ -477,31 +572,36 @@ impl NoteTiles {
             // Pin visible entries before admitting new ones, regardless of painting order.
             for object in candidates {
                 if let Some(entry) = self.entries.get_mut(&object.id) && visible(object) {
-                    entry.seen = self.frame;
+                    entry.see(self.frame);
                 }
             }
-            self.cancel_hidden();
+            for entry in self.entries.values_mut().filter(|entry| entry.seen != self.frame) {
+                if let Some(slot) = entry.cancel() {
+                    self.jobs[slot].as_mut().unwrap().cancel = None;
+                }
+            }
         }
     }
 
     /// The tile `id` is in view, though this frame does not draw it.
     pub(super) fn keep(&mut self, id: &str) {
         if let Some(entry) = self.entries.get_mut(id) {
-            entry.seen = self.frame;
+            entry.see(self.frame);
         }
     }
 
     fn admit(&mut self, object: &BoardObject) -> Option<&mut Entry> {
         if self.entries.contains_key(&object.id) {
             let entry = self.entries.get_mut(&object.id).unwrap();
-            entry.seen = self.frame;
+            entry.see(self.frame);
             return Some(entry);
         }
         let long = object.listed_start();
         let bound = self.extra + if long { CACHE_ENTRIES } else { SHORT_ENTRIES };
-        if self.entries.values().filter(|entry| entry.long == long).count() >= bound {
+        let same_kind_full = self.entries.values().filter(|entry| entry.long == long).count() >= bound;
+        if same_kind_full || self.entries.len() >= CACHE_ENTRIES + SHORT_ENTRIES + 2 * self.extra {
             let evictable = |entry: &Entry| {
-                entry.long == long && entry.seen != self.frame && !matches!(entry.read, Read::Pending { .. })
+                (!same_kind_full || entry.long == long) && entry.seen != self.frame && !matches!(entry.read, Read::Pending { .. })
             };
             let oldest = self.entries.values().filter(|entry| evictable(entry)).map(|entry| entry.seen).min()?;
             self.entries.extract_if(|_, entry| evictable(entry) && entry.seen == oldest).next();
@@ -514,14 +614,13 @@ impl NoteTiles {
             entry.top = self.pending_top.take_if(|(id, _)| *id == object.id).map(|(_, top)| top);
             entry
         });
-        entry.seen = self.frame;
         Some(entry)
     }
 
     /// `draft` is its text that the board does not have yet, and which version of it that is. Tab goes to
     /// its links if it is `selected`.
     pub(super) fn observe(
-        &mut self, object: &BoardObject, draft: Option<(&str, u64)>, layout: Layout, selected: bool, cx: &Context<Viewer>,
+        &mut self, object: &BoardObject, draft: Option<(&str, u64)>, layout: Layout, density: f32, selected: bool, cx: &Context<Viewer>,
     ) -> (Option<Div>, bool) {
         let (zoom, bar) = (layout.scale / object.content_zoom, !self.whole.contains(&object.id));
         if let Some((markdown, version)) = draft
@@ -533,7 +632,9 @@ impl NoteTiles {
                 }
                 let entry = self.entries.get_mut(&object.id).unwrap();
                 entry.text = text_key(Some(&listed(markdown)));
-                entry.content = Some(Content { whole: Some(markdown.into()), ..Content::new(markdown, layout.width) });
+                entry.attachments.job = None;
+                let content = Content::from_document(Document::new(markdown), layout.width, &entry.attachments.pictures);
+                entry.content = Some(Content { whole: Some(markdown.into()), ..content });
                 entry.draft = Some(version);
                 entry.read = Read::Done;
             }
@@ -542,9 +643,10 @@ impl NoteTiles {
             && entry.text != text_key(object.preview())
         {
             // It is not what the board has after all.
-            *entry = Entry { offset: entry.offset, ..Entry::new(object, self.sample, self.frame) };
+            let attachments = std::mem::take(&mut entry.attachments);
+            *entry = Entry { offset: entry.offset, attachments, ..Entry::new(object, self.sample, self.frame) };
         }
-        let (preview, wanted) = self.prepare(object, layout);
+        let (preview, wanted) = self.prepare_at(object, layout, density);
         let body = preview.map(|preview| {
             div().pt(pixels(TOP * zoom)).child(note_markdown::paint(
                 preview.rows, preview.first, layout.count, layout.rows.h, [zoom, layout.scale].map(|zoom| zoom as f32),
@@ -555,11 +657,11 @@ impl NoteTiles {
     }
 
     /// Draws the note in the picture of its tile, once it has its whole text.
-    pub(super) fn draw_small(&mut self, object: &BoardObject, pen: &mut Pen<'_>) -> Small<()> {
+    pub(super) fn draw_small(&mut self, object: &BoardObject, pen: &mut Pen<'_>, density: f32) -> Small<()> {
         let content = object.content_zoom;
         let Some(layout) = Layout::new(whole(object), 1., content) else { return Small::Drawn };
         let loads = self.scope.is_some();
-        if let Some(rows) = self.prepare(object, layout).0 {
+        if let Some(rows) = self.prepare_at(object, layout, density).0 {
             let top = 1. + pen.whole(TILE_HEADER) + pen.whole(TOP);
             note_markdown::draw_small(rows.rows, rows.first, layout.count, [1., top], content, pen);
         } else if object.preview().is_some() && !self.entries.contains_key(&object.id) {
@@ -576,13 +678,22 @@ impl NoteTiles {
         }
     }
 
+    #[cfg(test)]
     fn prepare(&mut self, object: &BoardObject, layout: Layout) -> (Option<Prepared<'_>>, bool) {
+        self.prepare_at(object, layout, 1.)
+    }
+
+    fn prepare_at(&mut self, object: &BoardObject, layout: Layout, density: f32) -> (Option<Prepared<'_>>, bool) {
         let Some(markdown) = object.preview() else {
             return (None, false);
         };
         let retry_at = (self.frame != self.completion_frame).then(Instant::now);
         let Some(entry) = self.admit(object) else { return (None, false) };
         let wanted = entry.request(retry_at);
+        entry.attachments.wanted = PictureDemand {
+            width: layout.width.saturating_add(15) & !15,
+            scale: ((layout.scale as f32 * density * 8.).ceil() / 8.).min(2048.),
+        };
         (entry.prepare(markdown, layout), wanted)
     }
 
@@ -599,7 +710,8 @@ impl NoteTiles {
         if self.renders == PARALLEL {
             return false;
         }
-        let content = self.entries.get_mut(&object.id).unwrap().content.as_mut().unwrap();
+        let entry = self.entries.get_mut(&object.id).unwrap();
+        let content = entry.content.as_mut().unwrap();
         let index = content.ready_diagram().unwrap();
         let (source, width) = content.document.diagrams(content.width).nth(index).unwrap();
         let (source, renderer) = (source.clone(), self.mermaid.clone());
@@ -610,7 +722,7 @@ impl NoteTiles {
         let id = object.id.clone();
         let layout = content.document.clone();
         let mut diagrams = content.diagrams.clone();
-        let pictures = content.pictures.clone();
+        let pictures = entry.attachments.pictures.clone();
         let tile_width = content.width;
         let render = cx.background_executor().spawn(async move {
             let result = renderer.render(&source, width, Theme::Dark);
@@ -637,6 +749,7 @@ impl NoteTiles {
             content.rendering = None;
             content.diagrams[index] = DiagramState::Shown(result);
             content.rows = rows;
+            content.reflows += 1;
         }
         self.scope.is_some()
     }
@@ -652,57 +765,72 @@ impl NoteTiles {
 
     fn pictures_late(&self, entry: &Entry) -> bool {
         self.can_read_pictures() && entry.draft.is_none() && entry.content.as_ref()
-            .is_some_and(|content| !matches!(content.picture_read, PictureRead::Done(_)))
+            .is_some_and(|content| entry.attachments.wants(&content.paths))
     }
 
     pub(super) fn wants_pictures(&self, object: &BoardObject) -> bool {
-        self.can_read_pictures() && self.entries.get(&object.id).is_some_and(|entry| {
-            entry.seen == self.frame && entry.draft.is_none() && matches!(entry.read, Read::Done)
-                && entry.content.as_ref().is_some_and(|content| matches!(content.picture_read, PictureRead::Ready))
+        self.entries.get(&object.id).is_some_and(|entry| {
+            entry.seen == self.frame && entry.attachments.job.is_none() && matches!(entry.read, Read::Done)
+                && self.pictures_late(entry)
         })
     }
 
     pub(super) fn start_pictures(&mut self, board: &Scene, object: &BoardObject, window: &mut Window, cx: &mut Context<Viewer>) -> bool {
-        if self.picture_reads == PARALLEL {
+        if self.entries.values().filter(|entry| entry.attachments.job.is_some()).take(PARALLEL).count() == PARALLEL {
             return false;
         }
-        self.picture_reads += 1;
         self.picture_serial += 1;
         let serial = self.picture_serial;
         let id = object.id.clone();
-        let content = self.entries.get_mut(&id).unwrap().content.as_mut().unwrap();
-        content.picture_read = PictureRead::Loading(serial);
-        let document = content.document.clone();
+        let entry = self.entries.get_mut(&id).unwrap();
+        let content = entry.content.as_ref().unwrap();
+        let paths = content.paths.clone();
+        let (document, diagrams, width, reflows) =
+            (content.document.clone(), content.diagrams.clone(), content.width, content.reflows);
+        let old = entry.attachments.pictures.clone();
+        let demand = entry.attachments.wanted;
+        let revalidate = entry.attachments.checked.is_none();
         let root = board.root.clone();
         let link = self.link.as_ref().unwrap().clone();
         let released = self.released_pictures.get_or_init(channel::unbounded).0.clone();
-        let read = cx.background_executor().spawn(async move {
-            let mut pictures = Pictures::new();
-            let mut asked = HashSet::new();
-            let mut left = PICTURE_PIXELS;
-            for path in document.images().filter(|path| asked.insert(*path)).take(MAX_PICTURES) {
-                let Some(bytes) = note_image_bytes(&link, &root, path, MAX_IMAGE_BYTES as u64).await else { continue };
-                let Ok((image, natural)) = note_bitmap(&bytes) else { continue };
-                let size = image.size(0);
-                let pixels = size.width.0 as usize * size.height.0 as usize;
-                if pixels <= left {
-                    pictures.insert(path.clone(), Arc::new(Picture { image, natural, released: released.clone() }));
-                    left -= pixels;
-                }
-                if left == 0 {
-                    break;
-                }
+        let read = cx.background_executor().spawn({
+            let paths = paths.clone();
+            let document = document.clone();
+            async move {
+                let pictures = read_pictures(&link, &root, &paths, &old, demand, revalidate, &released).await;
+                let rows = (pictures.len() != old.len() || pictures.iter().any(|(path, picture)| {
+                    old.get(path).is_none_or(|old| !Arc::ptr_eq(old, picture))
+                })).then(|| document.wrap_art(width, &diagrams, &pictures));
+                (pictures, rows)
             }
-            pictures
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let pictures = read.await;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let (pictures, rows) = read.await;
             let _ = this.update_in(cx, |viewer, _, cx| {
                 viewer.sync_note_previews();
-                viewer.notes.finish_pictures(&id, serial, pictures);
+                let Some(entry) = viewer.notes.entries.get_mut(&id).filter(|entry| {
+                    entry.attachments.job.as_ref().is_some_and(|(current, _)| *current == serial)
+                }) else { return };
+                entry.attachments.job = None;
+                entry.attachments.checked = Some((paths, demand));
+                if let Some(rows) = rows {
+                    let content = entry.content.as_mut().unwrap();
+                    let place = note_markdown::place(&content.rows, entry.offset);
+                    entry.attachments.pictures = pictures;
+                    entry.attachments.version = Some(serial);
+                    content.rendering = None;
+                    if Arc::ptr_eq(&content.document, &document) && content.reflows == reflows {
+                        content.rows = rows;
+                        content.reflows += 1;
+                    } else {
+                        content.reflow(&entry.attachments.pictures);
+                    }
+                    entry.offset = note_markdown::row_at(&content.rows, place);
+                }
                 cx.notify();
             });
-        }).detach();
+        });
+        entry.attachments.job = Some((serial, task));
         true
     }
 
@@ -711,22 +839,6 @@ impl NoteTiles {
             while let Ok(image) = released.try_recv() {
                 let _ = window.drop_image(image);
             }
-        }
-    }
-
-    fn finish_pictures(&mut self, id: &str, serial: u64, pictures: Pictures) {
-        self.picture_reads -= 1;
-        let Some(entry) = self.entries.get_mut(id) else { return };
-        let Some(content) = entry.content.as_mut().filter(|content| {
-            matches!(content.picture_read, PictureRead::Loading(current) if current == serial)
-        }) else { return };
-        content.picture_read = PictureRead::Done((!pictures.is_empty()).then_some(serial));
-        if !pictures.is_empty() {
-            let place = note_markdown::place(&content.rows, entry.offset);
-            content.rendering = None;
-            content.pictures = pictures;
-            content.reflow();
-            entry.offset = note_markdown::row_at(&content.rows, place);
         }
     }
 
@@ -770,7 +882,7 @@ impl NoteTiles {
             if again {
                 cx.background_executor().timer(RETRY_MAX).await;
                 let _ = this.update(cx, |viewer, cx| {
-                    if viewer.notes.reread(&id) {
+                    if viewer.notes.reread_quotes(&id) {
                         cx.notify();
                     }
                 });
@@ -796,7 +908,7 @@ impl NoteTiles {
         }
         if let Some(content) = &mut entry.content {
             let place = note_markdown::place(&content.rows, entry.offset);
-            content.quote(&excerpts);
+            content.quote(&excerpts, &entry.attachments.pictures);
             content.quoted = true;
             entry.offset = note_markdown::row_at(&content.rows, place);
         }
@@ -816,30 +928,61 @@ impl NoteTiles {
     pub(super) fn version(&self, id: &str) -> Option<u64> {
         let entry = self.entries.get(id)?;
         let quote = entry.quoted.excerpts.as_ref().map(|_| entry.quoted.version);
-        let picture = entry.content.as_ref().and_then(|content| match content.picture_read {
-            PictureRead::Done(version) => version,
-            _ => None,
-        });
+        let picture = entry.attachments.version;
         match (quote, picture) {
             (Some(quote), Some(picture)) => Some(quote ^ picture),
             (quote, picture) => quote.or(picture),
         }
     }
 
-    /// A file that the note `id` quotes is not what it was. Returns whether there is something to read again.
-    pub(super) fn reread(&mut self, id: &str) -> bool {
+    pub(super) fn reread_quotes(&mut self, id: &str) -> bool {
         self.entries.get_mut(id).filter(|entry| entry.content.as_ref().is_some_and(|content| content.quotes))
             .map(|entry| entry.quoted.old = true).is_some()
     }
 
+    /// Recheck an attachment if another visible tile already watches its file.
+    pub(super) fn reread_attachments_at(&mut self, root: &str, file: &str) -> Option<bool> {
+        use std::path::Path;
+        let root = Path::new(root);
+        let mut ready = true;
+        let mut found = false;
+        for entry in self.entries.values_mut().filter(|entry| entry.seen == self.frame) {
+            if entry.content.as_ref().is_some_and(|content| content.paths.iter().any(|source| {
+                note_path(source).is_some_and(|path| root.join(path.as_ref()) == Path::new(file))
+            })) {
+                found = true;
+                // Let a pending read finish before advancing the file watch's stamp.
+                if entry.attachments.job.is_some() {
+                    ready = false;
+                } else {
+                    entry.attachments.invalidate();
+                }
+            }
+        }
+        found.then_some(ready)
+    }
+
     /// The files may all be others by now, as no one watched them.
     pub(super) fn reread_all(&mut self) {
-        self.entries.values_mut().for_each(|entry| entry.quoted.old = true);
+        for entry in self.entries.values_mut() {
+            entry.quoted.old = true;
+            entry.attachments.invalidate();
+        }
+    }
+
+    pub(super) fn pause_pictures(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.attachments.job = None;
+        }
     }
 
     pub(super) fn cancel_hidden(&mut self) {
         for entry in self.entries.values_mut() {
-            if entry.seen != self.frame && let Some(slot) = entry.cancel() {
+            if entry.seen == self.frame {
+                continue;
+            }
+            entry.attachments.job = None;
+            if let Some(slot) = entry.cancel() {
                 self.jobs[slot].as_mut().unwrap().cancel = None;
             }
         }
@@ -861,6 +1004,7 @@ impl NoteTiles {
         let entry = self.entries.get_mut(&id).unwrap();
         let Read::Ready(delay) = entry.read else { unreachable!("only start requested notes") };
         let width = entry.content.as_ref().unwrap().width;
+        let pictures = entry.attachments.pictures.clone();
         let prefix = object.preview().unwrap().strip_suffix('…').unwrap().to_owned();
         let link = self.link.as_ref().unwrap().clone();
         let board = board.board.clone();
@@ -877,7 +1021,8 @@ impl NoteTiles {
                         if note.markdown.len() <= prefix.len() || !note.markdown.starts_with(&prefix) {
                             return Err(PreviewError::Invalid("note preview changed since board snapshot"));
                         }
-                        Ok(Content { whole: Some(note.markdown.as_str().into()), ..Content::new(&note.markdown, width) })
+                        let content = Content::from_document(Document::new(&note.markdown), width, &pictures);
+                        Ok(Content { whole: Some(note.markdown.as_str().into()), ..content })
                     });
                 let _ = send.try_send(result);
             }
@@ -921,7 +1066,8 @@ impl NoteTiles {
         let y = first as f64 + (y - layout.rows.y) / layout.scale;
         // The space beside the text is the tile's, whatever its content zoom.
         let x = (x - layout.rows.x - SIDE * layout.scale / object.content_zoom) / layout.scale;
-        Some(match content.document.hit(markdown, content.width, (&content.diagrams, &content.pictures), [x as f32, y as f32], window) {
+        let pictures = &self.entries[&object.id].attachments.pictures;
+        Some(match content.document.hit(markdown, content.width, (&content.diagrams, pictures), [x as f32, y as f32], window) {
             Hit::Text(at, top) => Hit::Text(at, top - first as f32),
             task => task,
         })
@@ -1005,6 +1151,7 @@ impl NoteTiles {
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        self.pause_pictures();
         let outcomes = self.jobs.each_mut().map(|job| {
             job.as_mut().map(|job| {
                 job.cancel = None;
@@ -1049,6 +1196,56 @@ mod tests {
         tiles.jobs[0] = Some(Job { cancel: Some(cancel), outcome });
         entry.read = Read::Pending { slot: 0, delay };
         send
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn four_note_attachments_share_the_hidpi_budget_and_survive_a_saved_text_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ["wide.png", "tall.png", "square.png", "wide2.png"];
+        for (path, [w, h]) in paths.into_iter().zip([[1800, 400], [720, 1800], [1100, 1100], [1600, 800]]) {
+            image::RgbImage::from_pixel(w, h, image::Rgb([216, 80, 12])).save(root.path().join(path)).unwrap();
+        }
+        let root_path = root.path().to_str().unwrap();
+        let (released, _) = channel::unbounded();
+        let link = Link::Socket(root.path().join("unused.sock"));
+        let markdown = paths.map(|path| format!("![Chart]({path})\n")).join("\n");
+        let first = scene(&markdown, 1, 1, "one");
+        let object = &first.objects[0];
+        let layout = layout(640., 1100.);
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&first));
+        tiles.begin(1, first.objects.iter(), |_| true);
+        tiles.prepare_at(object, layout, 2.);
+        let entry = tiles.entries.get_mut(&object.id).unwrap();
+        let checked = entry.content.as_ref().unwrap().paths.clone();
+        let demand = entry.attachments.wanted;
+        let pictures = smol::block_on(read_pictures(&link, root_path, &checked, &Pictures::new(), demand, true, &released));
+        let size = |path: &str| pictures[path].image.size(0);
+        assert_eq!(pictures.len(), paths.len());
+        assert!(size("wide.png").width.0 >= 1200, "{:?}", size("wide.png"));
+        assert!(size("tall.png").height.0 >= 1500, "{:?}", size("tall.png"));
+        assert!(pictures.values().map(|picture| {
+            let size = picture.image.size(0);
+            size.width.0 as u32 * size.height.0 as u32
+        }).sum::<u32>() <= PICTURE_PIXELS);
+        entry.attachments.pictures = pictures;
+        entry.attachments.checked = Some((checked, demand));
+
+        let next = scene(&format!("# A new title\n\n{markdown}"), 1, 2, "one");
+        tiles.sync(1, 2, Some(&next));
+        tiles.begin(1, next.objects.iter(), |_| true);
+        let (drawn, _) = tiles.prepare_at(&next.objects[0], layout, 2.);
+        assert!(height(drawn.unwrap().rows) > 1000, "saved text replaced the pictures with their labels");
+        let entry = &tiles.entries[&object.id];
+        assert!(!entry.attachments.wants(&entry.content.as_ref().unwrap().paths));
+
+        let long = scene(&format!("{markdown}\n{}…", "x".repeat(400 - markdown.len() - 1)), 1, 3, "one");
+        assert!(long.objects[0].listed_start());
+        tiles.sync(1, 3, Some(&long));
+        tiles.begin(1, long.objects.iter(), |_| true);
+        let (drawn, wanted) = tiles.prepare_at(&long.objects[0], layout, 2.);
+        assert!(wanted && height(drawn.unwrap().rows) > 1000, "the excerpt should keep its known pictures");
     }
 
     #[test]
@@ -1128,7 +1325,7 @@ mod tests {
         assert!(!read(&mut tiles, Err(TransportError::InvalidBoard)));
         // The file changes.
         let before = tiles.version("obj_000");
-        assert!(tiles.reread("obj_000") && show(&mut tiles, &format!("More\n\n{fence}"), 3).1);
+        assert!(tiles.reread_quotes("obj_000") && show(&mut tiles, &format!("More\n\n{fence}"), 3).1);
         assert!(read(&mut tiles, excerpt("let second;")) && tiles.version("obj_000") != before);
         assert!(show(&mut tiles, &format!("More\n\n{fence}"), 3).0.contains("let second;"));
     }
@@ -1351,11 +1548,12 @@ mod tests {
         for (serial, reopen) in [(1, false), (2, true)] {
             tiles.prepare(note, layout(300., 180.));
             assert!(tiles.wants_diagram(note, false));
-            let content = tiles.entries.get_mut(&note.id).unwrap().content.as_mut().unwrap();
+            let entry = tiles.entries.get_mut(&note.id).unwrap();
+            let content = entry.content.as_mut().unwrap();
             let (source, width) = content.document.diagrams(content.width).next().unwrap();
             let result = tiles.mermaid.render(source, width, Theme::Dark);
             assert!(result.is_ok());
-            let rows = content.document.wrap_art(content.width, &[DiagramState::Shown(result.clone())], &content.pictures);
+            let rows = content.document.wrap_art(content.width, &[DiagramState::Shown(result.clone())], &entry.attachments.pictures);
             content.rendering = Some((0, serial));
             tiles.renders = 1;
 

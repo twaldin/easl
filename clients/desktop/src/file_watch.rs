@@ -35,19 +35,19 @@ impl FileWatch {
     /// The tiles whose file is not what it was, with their new stamps.
     /// `first` is told of a tile whose file is looked at for the first time, and says whether it reads that again.
     fn changed(
-        &mut self, files: Vec<(String, String)>, stamps: Vec<String>, mut reread: impl FnMut(&str) -> bool,
-        mut first: impl FnMut(&str) -> bool,
+        &mut self, files: Vec<(String, String)>, stamps: Vec<String>, mut reread: impl FnMut(&str, &str) -> bool,
+        mut first: impl FnMut(&str, &str) -> bool,
     ) -> bool {
         let mut changed = false;
         for (file, stamp) in files.into_iter().zip(stamps) {
             match self.seen.entry(file) {
                 // A tile that is reading its file now is looked at again.
-                Entry::Occupied(mut seen) => if *seen.get() != stamp && reread(&seen.key().0) {
+                Entry::Occupied(mut seen) => if *seen.get() != stamp && reread(&seen.key().0, &seen.key().1) {
                     seen.insert(stamp);
                     changed = true;
                 },
                 Entry::Vacant(seen) => {
-                    changed |= first(&seen.key().0);
+                    changed |= first(&seen.key().0, &seen.key().1);
                     seen.insert(stamp);
                 }
             }
@@ -119,12 +119,12 @@ impl Viewer {
         }
         self.file_watch.running = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
-                let Ok(Some((link, files))) = this.update_in(cx, |viewer, window, _| {
+                let Ok(Some((serial, (link, files)))) = this.update_in(cx, |viewer, window, _| {
                     let files = viewer.watched_files(window);
                     if files.is_none() {
                         viewer.file_watch.running = None;
                     }
-                    files
+                    files.map(|files| (viewer.link, files))
                 }) else { return };
                 let Some(host) = CodeHost::of(&link) else { return };
                 let paths = files.iter().map(|(_, path)| path.clone()).collect();
@@ -132,17 +132,29 @@ impl Viewer {
                 if let Some((stamps, took)) = stamps(&host, paths).await {
                     pause = pause.max(took * 10);
                     let _ = this.update(cx, |viewer, cx| {
+                        if viewer.link != serial {
+                            return;
+                        }
                         let (images, code, graphs) = (&mut viewer.images, &mut viewer.code, &mut viewer.graphs.calls);
                         let (scene, browsers) = (&viewer.scene, &mut viewer.browsers);
                         let notes = std::cell::RefCell::new(&mut viewer.notes);
-                        let reread = |id: &str| {
+                        let reread_attachments = |notes: &mut super::note_tiles::NoteTiles, path: &str| {
+                            scene.as_ref().and_then(|scene| notes.reread_attachments_at(&scene.root, path))
+                        };
+                        let reread = |id: &str, path: &str| {
                             graphs.again(id);
-                            notes.borrow_mut().reread(id);
+                            let mut notes = notes.borrow_mut();
+                            notes.reread_quotes(id);
+                            let attachments = reread_attachments(&mut notes, path);
                             let page = scene.as_ref().and_then(|scene| scene.object(id)).filter(|object| object.page.is_some());
                             images.reread(id) && code.reread(id) && page.is_none_or(|page| browsers.load_again(page))
+                                && attachments != Some(false)
                         };
                         // It can have changed since the note was read, as an agent goes on once it wrote that.
-                        let first = |id: &str| notes.borrow_mut().reread(id);
+                        let first = |id: &str, path: &str| {
+                            let mut notes = notes.borrow_mut();
+                            notes.reread_quotes(id) | (reread_attachments(&mut notes, path) == Some(true))
+                        };
                         if viewer.file_watch.changed(files, stamps, reread, first) {
                             cx.notify();
                         }
@@ -196,10 +208,10 @@ mod tests {
         let files = || vec![("a".to_owned(), "/x.png".to_owned()), ("b".to_owned(), "/y.png".to_owned())];
         let look = |watch: &mut FileWatch, stamps: [&str; 2], free: bool| {
             let mut read = Vec::new();
-            watch.changed(files(), stamps.map(str::to_owned).into(), |id| {
+            watch.changed(files(), stamps.map(str::to_owned).into(), |id, _| {
                 read.push(id.to_owned());
                 free
-            }, |_| false);
+            }, |_, _| false);
             read
         };
         assert!(look(&mut watch, ["1", ""], true).is_empty());
@@ -210,7 +222,7 @@ mod tests {
         assert!(look(&mut watch, ["2", "1"], true).is_empty());
         // Saved between a graph's read of it and the first look.
         watch.read("a", vec![("/new.rs".into(), "1".into())]);
-        assert!(watch.changed(vec![("a".into(), "/new.rs".into())], vec!["2".into()], |_| true, |_| false));
+        assert!(watch.changed(vec![("a".into(), "/new.rs".into())], vec!["2".into()], |_, _| true, |_, _| false));
     }
 
     #[cfg(unix)]

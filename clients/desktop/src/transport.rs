@@ -35,7 +35,7 @@ mod preview;
 pub use preview::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, Media, PreviewError,
     board_scene, changes_preview, code_preview, expand_tabs, is_tile_preview, image_original, FileLines, NoteExcerpt, note_excerpts, image_preview, media, media_file, note_preview, tile_render_preview,
-    api_call, copy_host_file, MAX_IMAGE_BYTES, note_bitmap,
+    api_call, copy_host_file, MAX_IMAGE_BYTES, MAX_NOTE_IMAGE_BYTES, note_bitmap, note_bitmap_size,
     FollowPlace, follow_history, reaim_follow_file,
 };
 #[path = "relay.rs"]

@@ -183,7 +183,7 @@ fn image(path: &Path) -> bool {
     path.to_str().and_then(file_open::media) == Some(file_open::Media::Image)
 }
 
-fn note_path(source: &str) -> Option<std::borrow::Cow<'_, str>> {
+pub(super) fn note_path(source: &str) -> Option<std::borrow::Cow<'_, str>> {
     let path = if let Some(url) = source.strip_prefix("file://") {
         if !url.starts_with('/') && !url.starts_with("localhost/") {
             return None;
@@ -205,8 +205,14 @@ fn note_path(source: &str) -> Option<std::borrow::Cow<'_, str>> {
         && !path.chars().any(char::is_control) && image(Path::new(path.as_ref()))).then_some(path)
 }
 
+pub(super) enum NoteImage {
+    Missing,
+    Unchanged,
+    Bytes(Vec<u8>, String),
+}
+
 #[cfg(unix)]
-fn local_note_bytes(root: &str, path: &Path, limit: u64) -> Option<Vec<u8>> {
+fn local_note_bytes(root: &str, path: &Path, limit: u64, known: Option<&str>) -> Option<NoteImage> {
     let root = fs::canonicalize(root).ok()?;
     let candidate = fs::canonicalize(root.join(path)).ok()?;
     if !image(&candidate) || !candidate.starts_with(&root) && !(path.is_absolute()
@@ -219,27 +225,41 @@ fn local_note_bytes(root: &str, path: &Path, limit: u64) -> Option<Vec<u8>> {
     if place != candidate {
         return None;
     }
-    let size = file.metadata().ok()?.len();
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().ok()?;
+    let size = metadata.len();
     if size > limit {
         return None;
     }
+    let stamp = format!("{size} {}:{} {}:{} {}:{}", metadata.dev(), metadata.ino(),
+        metadata.mtime(), metadata.mtime_nsec(), metadata.ctime(), metadata.ctime_nsec());
+    if known == Some(stamp.as_str()) {
+        return Some(NoteImage::Unchanged);
+    }
     let mut bytes = Vec::with_capacity(size as usize);
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= limit).then_some(bytes)
+    (bytes.len() as u64 <= limit).then_some(NoteImage::Bytes(bytes, stamp))
 }
 
-pub(super) async fn note_image_bytes(link: &Link, root: &str, source: &str, limit: u64) -> Option<Vec<u8>> {
-    let path = note_path(source)?;
+pub(super) async fn note_image_bytes(
+    link: &Link, root: &str, source: &str, limit: u64, known: Option<&str>,
+) -> Result<NoteImage, PreviewError> {
+    let Some(path) = note_path(source) else { return Ok(NoteImage::Missing) };
     match link {
         #[cfg(unix)]
-        Link::Socket(_) => local_note_bytes(root, Path::new(path.as_ref()), limit),
+        Link::Socket(_) => Ok(local_note_bytes(root, Path::new(path.as_ref()), limit, known).unwrap_or(NoteImage::Missing)),
         Link::Relay(relay) if relay.ssh_endpoint().is_some() => {
             let mut bytes = Vec::new();
             let file = HostFile { board: root, root, path: &path };
-            copy_host_file(link, file, limit, &mut bytes, |_, _| true, |_, _| {}).await.ok()??;
-            Some(bytes)
+            match copy_host_file(link, file, limit, &mut bytes, |_, stamp| known != Some(stamp), |_, _| {}).await {
+                Ok(Some((_, stamp))) => Ok(NoteImage::Bytes(bytes, stamp)),
+                Ok(None) => Ok(NoteImage::Unchanged),
+                Err(PreviewError::Transport(TransportError::Server { code, .. }))
+                    if matches!(code.as_str(), "not_found" | "too_large" | "refused") => Ok(NoteImage::Missing),
+                Err(error) => Err(error),
+            }
         }
-        Link::Relay(_) => None,
+        Link::Relay(_) => Ok(NoteImage::Missing),
     }
 }
 
@@ -390,16 +410,23 @@ mod tests {
         let local = Link::Socket(dir.path().join("unused.sock"));
         let remote = Link::Relay(easl_desktop::Relay::ssh(ssh.to_str().unwrap(), "fixture", None).unwrap());
         for link in [local, remote] {
-            let get = |source: &str| smol::block_on(note_image_bytes(&link, root, source, 5));
-            assert_eq!(get("chart%201.png").as_deref(), Some(&b"chart"[..]));
-            assert_eq!(get(&format!("file://{root}/chart%201.png")).as_deref(), Some(&b"chart"[..]));
+            let get = |source: &str| smol::block_on(note_image_bytes(&link, root, source, 5, None)).unwrap();
+            let NoteImage::Bytes(bytes, stamp) = get("chart%201.png") else { panic!("missing chart") };
+            assert_eq!(bytes, b"chart");
+            assert!(matches!(get(&format!("file://{root}/chart%201.png")), NoteImage::Bytes(bytes, _) if bytes == b"chart"));
+            assert!(matches!(smol::block_on(note_image_bytes(&link, root, "chart%201.png", 5, Some(&stamp))),
+                Ok(NoteImage::Unchanged)));
+            fs::write(Path::new(root).join("chart 1.png"), b"later").unwrap();
+            assert!(matches!(smol::block_on(note_image_bytes(&link, root, "chart%201.png", 5, Some(&stamp))),
+                Ok(NoteImage::Bytes(bytes, _)) if bytes == b"later"));
+            fs::write(Path::new(root).join("chart 1.png"), b"chart").unwrap();
             for refused in ["../other.png", "%2e%2e/other.png", "other.png", "missing.png",
                 "https://fixture/chart.png", "file://fixture/chart.png"]
             {
-                assert_eq!(get(refused), None, "{refused}");
+                assert!(matches!(get(refused), NoteImage::Missing), "{refused}");
             }
             fs::write(Path::new(root).join("large.png"), b"123456").unwrap();
-            assert_eq!(get("large.png"), None);
+            assert!(matches!(get("large.png"), NoteImage::Missing));
         }
     }
 
