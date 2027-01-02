@@ -108,7 +108,7 @@ public final class BoardRegistry {
         frontmost = frontmost ?? id
         replayAgentReports(on: board)
         board.expireObjects()
-        board.scheduleQuestionExpiry()
+        board.scheduleExpiry()
         broadcast("board.opened", data: .object([:]), board: board.id)
         return board
     }
@@ -326,7 +326,7 @@ public final class ApiRouter {
     /// Which connection holds each message `agent.inbox` handed out and its integration hasn't
     /// acked yet: offered again once that connection closes. By terminal and id: a sender's own id
     /// (`agent.prompt` `message`) may name a message to each of several terminals.
-    private var messageHolds: [MessageHold: SocketServer.Connection] = [:]
+    private var messageHolds: [MessageHold: (connection: SocketServer.Connection, token: UUID, session: Int?)] = [:]
     private struct MessageHold: Hashable {
         enum Kind: Hashable { case ordinary, pageData, pageNotice }
         let tile: ObjectID
@@ -353,6 +353,7 @@ public final class ApiRouter {
         let tile: ObjectID
         let protocolVersion: Int
         let wakeOnly: Bool
+        let lease: Int?
     }
 
     /// agent.list's closed boards (`StoredTerminals`), by board file name, reread when a file changes.
@@ -716,6 +717,7 @@ public final class ApiRouter {
     private func wait(_ id: JSONValue, _ p: JSONValue, _ connection: SocketServer.Connection) throws -> JSONValue? {
         let (board, terminal) = try agentTile(try string(p, "target"), caller: p["caller"]?.string)
         let until = try waitStates(p["until"])
+        board.expireManagedLease(terminal.id)
         let waiter = Waiter(id: id, connection: connection, tile: terminal.id, until: until, firstReportDeadline: Date().addingTimeInterval(firstReportGrace))
         if let reply = reply(to: waiter, on: board) { return reply }
         waiters.append(waiter)
@@ -758,6 +760,7 @@ public final class ApiRouter {
         guard let terminal = board.objects[waiter.tile] else {
             return Self.error(waiter.id, Failure("not_found", "terminal \(waiter.tile) was closed"))
         }
+        if PromptTarget.managedLeaseExpired(terminal) { return Self.error(waiter.id, Self.lifecycleUnknown(terminal)) }
         let relaunched = board.awaitsRelaunchedAgent(waiter.tile)
         let state = relaunched ? LifecycleState.unknown.rawValue : Self.state(of: terminal)
         if state == LifecycleState.unknown.rawValue, !waiter.until.contains(state) {
@@ -797,6 +800,13 @@ public final class ApiRouter {
         case .agentLifecycle(let id, let lifecycle):
             tile = id
             exited = lifecycle == .null
+            inboxWaiters.removeAll { waiter in
+                guard waiter.connection.isOpen else { return true }
+                guard waiter.tile == id, let failure = inboxLeaseFailure(waiter, on: board) else { return false }
+                waiter.connection.send(Self.error(waiter.id, failure))
+                return true
+            }
+            if exited { messageHolds = messageHolds.filter { $0.key.tile != id || $0.value.session == nil } }
             let state = lifecycle["state"]?.string
             if exited || state == LifecycleState.working.rawValue || state == LifecycleState.blocked.rawValue {
                 pendingPrompts.removeValue(forKey: id)
@@ -1227,7 +1237,19 @@ public final class ApiRouter {
         if p["noticeAck"] != nil, !wakeOnly || protocolVersion < PromptTarget.pageNoticeProtocol {
             throw Failure("invalid_params", "noticeAck requires wakeOnly: true and protocol ≥ 3")
         }
-        messageHolds = messageHolds.filter { $0.value.isOpen }
+        let lease: Int?
+        if let value = p["lease"], value != .null {
+            guard let number = value.number, let integer = Int(exactly: number), integer > 0 else {
+                throw Failure("invalid_params", "lease must be a positive integer")
+            }
+            lease = integer
+        } else {
+            lease = nil
+        }
+        let waiter = InboxWaiter(id: id, connection: connection, tile: tile, protocolVersion: protocolVersion, wakeOnly: wakeOnly, lease: lease)
+        if let failure = inboxLeaseFailure(waiter, on: board) { throw failure }
+        let session = lease.map { _ in board.agentSession(of: tile) }
+        messageHolds = messageHolds.filter { $0.value.connection.isOpen && ($0.key.tile != tile || $0.value.session == session) }
         let ack = p["ack"]?.array?.compactMap(\.string) ?? []
         let noticeAck = p["noticeAck"]?.array?.compactMap(\.string) ?? []
         var delivered = false
@@ -1247,48 +1269,83 @@ public final class ApiRouter {
             for message in noticeAck { messageHolds.removeValue(forKey: MessageHold(tile: tile, message: message, kind: .pageNotice)) }
         }
         if delivered { messagesDelivered(to: tile, on: board, started: p["started"]?.bool == true) }
-        let offered = offer(tile, on: board, to: connection, protocolVersion: protocolVersion, wakeOnly: wakeOnly)
-        guard offered.isEmpty, waitMs > 0 else { return Self.ok(id, await inboxResult(offered, to: tile, on: board, connection: connection, wakeOnly: wakeOnly)) }
-        let waiter = InboxWaiter(id: id, connection: connection, tile: tile, protocolVersion: protocolVersion, wakeOnly: wakeOnly)
+        let offered = offer(to: waiter, on: board, session: session)
+        guard offered.isEmpty, waitMs > 0 else { return await inboxReply(offered, to: waiter, on: board, session: session) }
         inboxWaiters.append(waiter)
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak self] in
+        let token = waiter.token
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak self, weak board] in
             MainActor.assumeIsolated {
-                guard let self, let index = self.inboxWaiters.firstIndex(where: { $0.token == waiter.token }) else { return }
-                self.inboxWaiters.remove(at: index)
-                waiter.connection.send(Self.ok(waiter.id, .object(["messages": .array([])])))
+                guard let self, let board, let index = self.inboxWaiters.firstIndex(where: { $0.token == token }) else { return }
+                let waiter = self.inboxWaiters.remove(at: index)
+                if let failure = self.inboxLeaseFailure(waiter, on: board) {
+                    waiter.connection.send(Self.error(waiter.id, failure))
+                } else {
+                    waiter.connection.send(Self.ok(waiter.id, .object(["messages": .array([])])))
+                }
             }
         }
         return nil
     }
 
-    /// The messages for `tile` no open connection holds, now held by `connection`, at most one
-    /// inbox batch. The rest stay free for the next poll. None while agent.restart kills and
-    /// relaunches it (`restarting`).
-    private func offer(_ tile: ObjectID, on board: Board, to connection: SocketServer.Connection, protocolVersion: Int, wakeOnly: Bool) -> [AgentMessage] {
+    private func inboxLeaseFailure(_ waiter: InboxWaiter, on board: Board) -> Failure? {
+        guard let terminal = board.objects[waiter.tile], !board.isClosed else {
+            return Failure("not_found", "terminal \(waiter.tile) was closed")
+        }
+        if waiter.lease == nil, !PromptTarget.managedAttach(terminal) { return nil }
+        let needsLease = Failure("invalid_params", "omp-managed inbox needs its registered lease")
+        guard let lease = waiter.lease else { return needsLease }
+        let agent = terminal.props["agent"]
+        let registered = agent?["kind"]?.string == "omp-managed" ? agent?["lease"]?.number.flatMap { Int(exactly: $0) } : nil
+        guard registered == lease else {
+            if board.managedLeaseWasRecorded(lease, for: waiter.tile) || registered.map({ lease < $0 }) == true {
+                return Failure("invalid_params", "omp-managed lease was retired or replaced")
+            }
+            return needsLease
+        }
+        if PromptTarget.managedLeaseExpired(terminal) { return Failure("invalid_params", "omp-managed lease expired; renew with agent.report") }
+        return nil
+    }
+
+    /// The messages no open connection holds for this session, at most one inbox batch.
+    /// None while agent.restart kills and relaunches the terminal (`restarting`).
+    private func offer(to waiter: InboxWaiter, on board: Board, session: Int?) -> [AgentMessage] {
+        let tile = waiter.tile, wakeOnly = waiter.wakeOnly
         guard !restarting.contains(tile) || board.objects[tile].map(PromptTarget.managedAttach) == true else { return [] }
         if let terminal = board.objects[tile], PromptTarget.managedAttach(terminal), !PromptTarget.takesMessages(terminal) { return [] }
-        let acceptsHtml = wakeOnly ? protocolVersion >= PromptTarget.pageNoticeProtocol : protocolVersion >= PromptTarget.pageDataProtocol
+        let acceptsHtml = waiter.protocolVersion >= (wakeOnly ? PromptTarget.pageNoticeProtocol : PromptTarget.pageDataProtocol)
         let pending = acceptsHtml ? board.pendingMessages(for: tile) : (board.messages[tile] ?? [])
-        let free = pending.lazy.filter {
-            (!wakeOnly || $0.html == nil || ($0.mayStartTurn == true && $0.noticeAcknowledged != true && board.validHtmlOrigin($0))) &&
-                self.messageHolds[MessageHold(tile: tile, message: $0, wakeOnly: wakeOnly)]?.isOpen != true
+        let free = pending.lazy.filter { message in
+            if wakeOnly, message.html != nil,
+               !(message.mayStartTurn == true && message.noticeAcknowledged != true && board.validHtmlOrigin(message)) { return false }
+            guard let hold = self.messageHolds[MessageHold(tile: tile, message: message, wakeOnly: wakeOnly)] else { return true }
+            return hold.session != session || !hold.connection.isOpen
         }
         let reserved = Array(free.prefix(HtmlSendBudget.inboxCount))
         for message in reserved {
-            messageHolds[MessageHold(tile: tile, message: message, wakeOnly: wakeOnly)] = connection
+            messageHolds[MessageHold(tile: tile, message: message, wakeOnly: wakeOnly)] = (waiter.connection, waiter.token, session)
         }
         return reserved
     }
 
-    private func inboxResult(_ messages: [AgentMessage], to tile: ObjectID, on board: Board, connection: SocketServer.Connection, wakeOnly: Bool) async -> JSONValue {
+    private func inboxReply(_ messages: [AgentMessage], to waiter: InboxWaiter, on board: Board, session: Int?) async -> JSONValue {
+        let tile = waiter.tile, wakeOnly = waiter.wakeOnly
         var chosen: [JSONValue] = []
         var kept: Set<MessageHold> = []
+        var sent = false
         defer {
             for message in messages {
                 let key = MessageHold(tile: tile, message: message, wakeOnly: wakeOnly)
-                if !kept.contains(key), messageHolds[key] === connection { messageHolds.removeValue(forKey: key) }
+                if (!sent || !kept.contains(key)), messageHolds[key]?.token == waiter.token { messageHolds.removeValue(forKey: key) }
             }
         }
+        // Resolving mentions can suspend. Never return a previous session's payload or mutate
+        // the new session's queue when the owner changes during that read.
+        func interrupted() -> JSONValue? {
+            if let failure = inboxLeaseFailure(waiter, on: board) { return Self.error(waiter.id, failure) }
+            if let session, board.agentSession(of: tile) != session { return Self.ok(waiter.id, .object(["messages": .array([])])) }
+            return nil
+        }
+        if let reply = interrupted() { return reply }
         for message in messages {
             let item: JSONValue
             if wakeOnly, message.html != nil {
@@ -1296,6 +1353,7 @@ public final class ApiRouter {
                 item = board.htmlNotice(message)
             } else {
                 item = await board.delivered(message, to: tile, boards: Array(registry.boards.values))
+                if let reply = interrupted() { return reply }
             }
             chosen.append(item)
             if HtmlSendBudget.responseBytes(chosen) > HtmlSendBudget.inboxBytes {
@@ -1316,7 +1374,8 @@ public final class ApiRouter {
             }
             kept.insert(MessageHold(tile: tile, message: message, wakeOnly: wakeOnly))
         }
-        return .object(["messages": .array(chosen)])
+        sent = true
+        return Self.ok(waiter.id, .object(["messages": .array(chosen)]))
     }
 
     /// Each pending delivery goes to the oldest eligible poll. Notice and data holds are independent.
@@ -1326,12 +1385,18 @@ public final class ApiRouter {
         while index < inboxWaiters.count {
             let waiter = inboxWaiters[index]
             guard waiter.tile == tile else { index += 1; continue }
-            let offered = offer(tile, on: board, to: waiter.connection, protocolVersion: waiter.protocolVersion, wakeOnly: waiter.wakeOnly)
+            if let failure = inboxLeaseFailure(waiter, on: board) {
+                inboxWaiters.remove(at: index)
+                waiter.connection.send(Self.error(waiter.id, failure))
+                continue
+            }
+            let session = waiter.lease.map { _ in board.agentSession(of: tile) }
+            let offered = offer(to: waiter, on: board, session: session)
             guard !offered.isEmpty else { index += 1; continue }
             inboxWaiters.remove(at: index)
             Task { @MainActor in
-                let result = await inboxResult(offered, to: tile, on: board, connection: waiter.connection, wakeOnly: waiter.wakeOnly)
-                waiter.connection.send(Self.ok(waiter.id, result))
+                let reply = await inboxReply(offered, to: waiter, on: board, session: session)
+                waiter.connection.send(reply)
             }
         }
     }

@@ -1696,6 +1696,39 @@ func TestAWokenPollDeliversNothingToATerminalThatStartedRestarting(t *testing.T)
 	}
 }
 
+func TestManagedWokenInboxRejectsAReplacementDuringReads(t *testing.T) {
+	f := newFixture(t)
+	tile := f.namedTerminal("owner", "")
+	report := map[string]any{"tile": tile, "kind": "omp-managed", "state": "idle", "protocol": 4.0, "lease": 100.0}
+	f.result("agent.report", report)
+	promptWithCode(f, tile, "handoff.go")
+	holder, waiting := &conn{}, &conn{}
+	t.Cleanup(holder.close)
+	t.Cleanup(waiting.close)
+	inbox := map[string]any{"tile": tile, "lease": 100.0}
+	if got := messagesOf(t, f.on(holder, "agent.inbox", inbox)); len(got) != 1 {
+		t.Fatalf("the current lease did not receive the handoff: %v", got)
+	}
+	inbox["waitMs"] = 60_000.0
+	if reply := f.on(waiting, "agent.inbox", inbox); reply != nil {
+		t.Fatalf("the second poll did not wait for the held handoff: %v", reply)
+	}
+
+	entered, release := holdReads(f)
+	defer release()
+	holder.close()
+	waitFor(t, entered, "the woken managed poll's read")
+	report["lease"] = 200.0
+	f.result("agent.report", report)
+	release()
+	if code, reason := errorOf(replied(t, waiting, "the superseded poll")); code != "invalid_params" || reason != "omp-managed lease was retired or replaced" {
+		t.Fatalf("the woken poll delivered after replacement: %s %s", code, reason)
+	}
+	if got := f.bounced(); len(got) != 1 {
+		t.Fatalf("ownership changed without returning the old handoff: %v", got)
+	}
+}
+
 // The oldest waiting poll handed a message takes it, reads and all: the polls waiting after it
 // get no reply, and a poll made while it reads takes none of it.
 func TestTheOldestWaitingPollTakesWhatWakesIt(t *testing.T) {

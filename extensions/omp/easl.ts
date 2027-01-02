@@ -76,7 +76,6 @@ export default function canvas(pi: ExtensionAPI): void {
   const managed = mode === "managed-omp";
   const kind = managed ? "omp-managed" : "omp";
   const terminalInput = managed ? process.env.EASL_MANAGED_INPUT === "omp" : undefined;
-  const guidance = canvasGuidance("omp", tile);
   // Messages from other agents and scripts look as omp's own IRC messages (Peer messages, below).
   pi.registerMessageRenderer(EASL_MESSAGE, renderCard);
 
@@ -87,6 +86,8 @@ export default function canvas(pi: ExtensionAPI): void {
   // T-Stack finishes one launch before starting the next; the original launch number never
   // changes on heartbeats or a viewer restart.
   const lease = managed ? seq : undefined;
+  const guidance = canvasGuidance("omp", tile, lease);
+  let leaseRetired = false;
   let registered = false;
   let heartbeatAt = 0;
   let active = false;
@@ -151,8 +152,8 @@ export default function canvas(pi: ExtensionAPI): void {
           heartbeatAt = Date.now();
           try {
             await client.api.agent.report(params);
-          } catch {
-            // An older server cannot fence a managed release, so never register with it.
+          } catch (error) {
+            noteLeaseRejection(error);
             return;
           }
           if (generation !== reportGeneration || registered) return;
@@ -395,7 +396,7 @@ export default function canvas(pi: ExtensionAPI): void {
   }
 
   pi.on("session_start", (_event, ctx) => {
-    reporting = ctx.hasUI;
+    reporting = ctx.hasUI && !leaseRetired;
     active = !ctx.isIdle();
     final = undefined;
     failure = undefined;
@@ -514,15 +515,30 @@ export default function canvas(pi: ExtensionAPI): void {
     inboxCapability = { legacy: false };
   }
 
-  async function readInbox(params: Omit<Parameters<typeof inbox.api.agent.inbox>[0], "tile" | "protocol" | "wakeOnly"> = {}): Promise<{ messages: AgentMessage[]; acceptsHtml: boolean }> {
+  function noteLeaseRejection(error: unknown): void {
+    if (!managed || !reporting || !(error instanceof CanvasError) || error.code !== "invalid_params" || error.message !== "omp-managed lease was retired or replaced") return;
+    leaseRetired = true;
+    reporting = registered = false;
+    reportGeneration++;
+    stopWatchingSession();
+    clearTimeout(idleTimer);
+    clearTimeout(recordCheck);
+    closeInbox();
+  }
+
+  async function readInbox(params: Omit<Parameters<typeof inbox.api.agent.inbox>[0], "tile" | "lease" | "protocol" | "wakeOnly"> = {}): Promise<{ messages: AgentMessage[]; acceptsHtml: boolean }> {
     const capability = inboxCapability;
     // Reprobe long polls too: CanvasClient can reconnect transparently after a server upgrade.
     if (params.waitMs || !capability.legacy) {
       try {
-        const reply = await inbox.api.agent.inbox({ ...params, tile: tile!, protocol: PROTOCOL, wakeOnly: true });
+        const reply = await inbox.api.agent.inbox({ ...params, tile: tile!, protocol: PROTOCOL, wakeOnly: true, lease });
         capability.legacy = false;
         return { messages: reply.messages, acceptsHtml: true };
       } catch (error) {
+        if (managed) {
+          noteLeaseRejection(error);
+          throw error;
+        }
         // Both 0.3.2 routers reject unknown params before applying acks or holding messages.
         if (!(error instanceof CanvasError) || error.code !== "invalid_params" || !/^(?:unknown (?:param (?:noticeAck|protocol|wakeOnly)|params (?:protocol, wakeOnly|noticeAck, protocol, wakeOnly)); agent\.inbox takes |unknown params noticeAck; easld does not support HTML submission notices$)/.test(error.message)) throw error;
         capability.legacy = true;
@@ -686,7 +702,7 @@ export default function canvas(pi: ExtensionAPI): void {
 
   // `started`: their delivery started a turn (agent.wait waits for it), else it joined one.
   function ack(candidates: readonly MessageIdentity[], started: boolean): void {
-    if (candidates.length === 0) return;
+    if (candidates.length === 0 || (managed && !registered)) return;
     const receipts = candidates.map(({ id, kind }) => ({ id, kind }));
     const ordinary = receipts.filter((receipt) => receipt.kind !== "html-submission-notice").map((receipt) => receipt.id);
     const notices = receipts.filter((receipt) => receipt.kind === "html-submission-notice").map((receipt) => receipt.id);
@@ -739,7 +755,7 @@ export default function canvas(pi: ExtensionAPI): void {
   }
 
   function send(messages: readonly AgentMessage[], how: "steer" | "turn" | "aside"): void {
-    if (messages.length === 0) return;
+    if (messages.length === 0 || (managed && !reporting)) return;
     if (how !== "aside") wakes.spend(new Set(messages.map(senderKey)));
     // `steer` and `turn` go in as a steer: at the running turn's next step, an interruptible wait
     // cut short. An omp streaming nothing starts a turn with the card instead (`triggerTurn`).

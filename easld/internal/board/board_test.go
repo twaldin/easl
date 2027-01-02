@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -420,6 +421,63 @@ func TestTerminalNoticeFollowsTheUnintegratedProgram(t *testing.T) {
 	lifecycle("working")
 	if got := b.AttentionMarkers(nil); len(got) != 0 {
 		t.Fatalf("the watched or integrated terminal raised attention: %v", got)
+	}
+}
+
+func TestManagedViewerSignalsLeaveOwnerLifecycleAndMessagesAlone(t *testing.T) {
+	b := New("brd", "/r")
+	term, err := b.Create(model.Terminal, map[string]any{"command": []any{"tstack-v2", "owner", "terminal", "project"}}, frame(0, 0, 1000, 620), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := func(bell bool) {
+		t.Helper()
+		if err := b.TerminalNotice(term.ID, "viewer notice", "tstack-v2", false, bell, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notice(true)
+	if props := b.Objects()[term.ID].Props; props["agent"] != nil || props["lifecycle"] != nil {
+		t.Fatalf("a bell between launches invented an agent: %v", props)
+	}
+
+	protocol := 4
+	report := Report{Tile: term.ID, Kind: "omp-managed", State: "working", Protocol: &protocol, Lease: 100}
+	if err := b.ReportLifecycle(report); err != nil {
+		t.Fatal(err)
+	}
+	message := NewMessage("handoff for the owner", "", "", "now", nil)
+	if err := b.QueueMessage(message, term.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.TerminalAtPrompt(term.ID); err != nil {
+		t.Fatal(err)
+	}
+	o := b.Objects()[term.ID]
+	if LifecycleState(o) != "working" || !TakesMessages(o) {
+		t.Fatalf("a viewer shell prompt ended the owner registration: %v", o.Props)
+	}
+	if queued := b.Messages(term.ID); len(queued) != 1 || queued[0].ID != message.ID {
+		t.Fatalf("a viewer shell prompt changed the queue: %v", queued)
+	}
+
+	if _, err := b.Update(term.ID, nil, nil, nil, map[string]any{"agent": map[string]any{"kind": "omp-managed", "lease": 100.0, "leaseUntil": 1.0}}, term.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.TerminalAtPrompt(term.ID); err != nil {
+		t.Fatal(err)
+	}
+	notice(false)
+	o = b.Objects()[term.ID]
+	if LifecycleState(o) != "" || !ManagedLeaseExpired(o, time.Now()) || len(b.Messages(term.ID)) != 0 {
+		t.Fatalf("the expired owner was replaced by a notification or kept its queue: %v", o.Props)
+	}
+	if err := b.ReportLifecycle(report); err != nil {
+		t.Fatal(err)
+	}
+	o = b.Objects()[term.ID]
+	if LifecycleState(o) != "working" || !TakesMessages(o) {
+		t.Fatalf("the expired owner could not renew after a viewer notice: %v", o.Props)
 	}
 }
 

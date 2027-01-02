@@ -495,6 +495,26 @@ func (b *Board) ReportSession(tile, kind string, sessionID, sessionPath, agentMo
 
 func managedLeaseKey(tile string) string { return tile + "|omp-managed:lease" }
 
+// CheckInboxLease fences managed inbox requests without mutating the queue.
+func (b *Board) CheckInboxLease(tile string, lease int) error {
+	terminal := b.objects[tile]
+	if lease == 0 && !ManagedAttach(terminal) {
+		return nil
+	}
+	agent, _ := terminal.Props["agent"].(map[string]any)
+	current, _ := jsonInt(agent["lease"])
+	if lease == 0 || current != lease || agent["kind"] != managedOMP {
+		if lease > 0 && (lease <= b.lifecycleSeq[managedLeaseKey(tile)] || lease < current) {
+			return InvalidParams("omp-managed lease was retired or replaced")
+		}
+		return InvalidParams("omp-managed inbox needs its registered lease")
+	}
+	if ManagedLeaseExpired(terminal, time.Now()) {
+		return InvalidParams("omp-managed lease expired; renew with agent.report")
+	}
+	return nil
+}
+
 // ReleaseParams also fences spooled releases, which can arrive after a new launch.
 func (b *Board) ReleaseParams(tile, kind string, lease int) error {
 	terminal, err := b.Object(tile)
@@ -726,7 +746,7 @@ func (b *Board) TerminalNotice(tile, message, program string, watched, bell, ans
 	if state := LifecycleState(terminal); state != "" && state != "unknown" && !NotifyingReports(terminal) {
 		return nil
 	}
-	if program != "" && !(bell && answersKey) {
+	if !ManagedAttach(terminal) && program != "" && !(bell && answersKey) {
 		kind := program
 		if NotifyingReports(terminal) {
 			agent, _ := terminal.Props["agent"].(map[string]any)
@@ -768,6 +788,9 @@ func (b *Board) TerminalAtPrompt(tile string) error {
 	terminal, ok := b.objects[tile]
 	if !ok || terminal.Type != model.Terminal {
 		return nil
+	}
+	if ManagedAttach(terminal) {
+		return b.ExpireManagedLease(tile)
 	}
 	b.DropComposerPrompts(tile)
 	state := LifecycleState(terminal)

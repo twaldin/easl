@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "78c94e7b27dc4ca5"
+    static let schemaHash = "91433c3e5bbb743c"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels", "board", "opening", "rev"], ["id", "maxPixels"]),
@@ -57,7 +57,7 @@ enum ApiParams {
         "agent.prompt": (["target", "board", "text", "mentions", "staged", "viewer", "caller", "from", "when", "message", "force", "composer", "submission", "reconcile", "answer"], ["target", "text"]),
         "agent.wait": (["target", "caller", "until", "timeoutMs"], ["target"]),
         "agent.read": (["target", "caller", "lines", "since", "block", "final"], ["target"]),
-        "agent.inbox": (["tile", "protocol", "wakeOnly", "ack", "noticeAck", "started", "waitMs"], ["tile"]),
+        "agent.inbox": (["tile", "lease", "protocol", "wakeOnly", "ack", "noticeAck", "started", "waitMs"], ["tile"]),
         "agent.restart": (["target", "caller", "mode", "args", "force"], ["target", "mode"]),
         "page.send": (["id", "board", "opening", "payload", "submit", "gesture"], ["id"]),
         "follow.report": (["tile", "path", "range", "changes", "action"], ["tile", "path", "action"]),

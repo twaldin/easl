@@ -148,6 +148,10 @@ func TestManagedLeaseExpiresWithoutAnExitReportAndCanRenew(t *testing.T) {
 	agent := f.agentProps(tile).(map[string]any)
 	agent["leaseUntil"] = 1.0
 	f.result("object.update", map[string]any{"id": tile, "props": map[string]any{"agent": agent}})
+	ack := map[string]any{"tile": tile, "lease": 100.0, "ack": []any{f.board.Messages(tile)[0].ID}}
+	if code, reason := errorOf(f.call("agent.inbox", ack)); code != "invalid_params" || !strings.Contains(reason, "expired") {
+		t.Fatalf("expired inbox ack: %s %s", code, reason)
+	}
 	if code, _ := errorOf(f.call("agent.prompt", send)); code != "unavailable" {
 		t.Fatalf("expired peer delivery: %s", code)
 	}
@@ -158,6 +162,45 @@ func TestManagedLeaseExpiresWithoutAnExitReportAndCanRenew(t *testing.T) {
 	f.result("agent.report", report)
 	if got := f.result("agent.prompt", send)["delivery"]; got != "message" {
 		t.Fatalf("renewed owner got %v", got)
+	}
+}
+
+func TestManagedInboxRejectsRetiredWaiterAndAck(t *testing.T) {
+	f := newFixture(t)
+	tile := f.agentTerminal("", map[string]any{"command": []any{"tstack-v2", "owner", "terminal", "project"}})
+	report := map[string]any{"tile": tile, "kind": "omp-managed", "state": "working", "protocol": 4.0, "lease": 100.0}
+	f.result("agent.report", report)
+	old := &conn{}
+	t.Cleanup(old.close)
+	if reply := f.on(old, "agent.inbox", map[string]any{"tile": tile, "lease": 100.0, "waitMs": 60_000.0}); reply != nil {
+		t.Fatalf("the current owner could not long poll: %v", reply)
+	}
+	f.result("agent.release", map[string]any{"tile": tile, "kind": "omp-managed", "lease": 100.0})
+	replies := old.messages()
+	if len(replies) != 1 {
+		t.Fatalf("retiring the owner did not finish its long poll: %v", replies)
+	}
+	if code, reason := errorOf(replies[0]); code != "invalid_params" || reason != "omp-managed lease was retired or replaced" {
+		t.Fatalf("the old long poll was not rejected: %v", replies)
+	}
+	report["lease"] = 200.0
+	f.result("agent.report", report)
+	sent := f.result("agent.prompt", map[string]any{"target": tile, "text": "handoff for the replacement", "from": "machine-watch"})
+	id := sent["message"]
+	for _, params := range []map[string]any{
+		{"tile": tile, "lease": 100.0, "ack": []any{id}, "started": true},
+		{"tile": tile, "ack": []any{id}},
+	} {
+		if code, _ := errorOf(f.on(old, "agent.inbox", params)); code != "invalid_params" {
+			t.Fatalf("inbox accepted unfenced acknowledgement: %v", params)
+		}
+	}
+	if got := messagesOf(t, f.call("agent.inbox", map[string]any{"tile": tile, "lease": 200.0})); len(got) != 1 || got[0]["id"] != id {
+		t.Fatalf("the replacement lost its handoff: %v", got)
+	}
+	f.result("agent.inbox", map[string]any{"tile": tile, "lease": 200.0, "ack": []any{id}})
+	if queued := f.board.Messages(tile); len(queued) != 0 {
+		t.Fatalf("the replacement could not acknowledge its handoff: %v", queued)
 	}
 }
 

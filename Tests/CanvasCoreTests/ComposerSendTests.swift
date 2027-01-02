@@ -274,10 +274,14 @@ final class ComposerSendTests {
         let (sent, _, _) = try await send(draft(["fix"]), to: [managed])
         #expect(sent.takesMentions)
         #expect(try await drain(managed, "[1] fix") == ["[1] a.py"])
-        router.terminalStatus = { _, _ in TerminalStatus(program: "vim") }
-        let otherProgram = try await call("agent.prompt", #"{"target":"\#(managed)","text":"don't type here","composer":true}"#)
-        #expect(otherProgram["error"]?["code"] == "conflict")
-        #expect(typed[managed]?.contains("don't type here") == false)
+        let sentTexts = typed[managed]
+        let refusals: [(program: String?, code: JSONValue)] = [(nil, "unavailable"), ("vim", "conflict")]
+        for (program, code) in refusals {
+            router.terminalStatus = { _, _ in TerminalStatus(program: program) }
+            let otherProgram = try await call("agent.prompt", #"{"target":"\#(managed)","text":"don't type here","composer":true}"#)
+            #expect(otherProgram["error"]?["code"] == code)
+            #expect(typed[managed] == sentTexts)
+        }
     }
 
     @Test func peeksAndDrainsWithoutAPromptNeverTouchTheComposersPrompts() async throws {

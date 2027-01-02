@@ -93,9 +93,14 @@ public enum PromptTarget {
             words[1] == "owner" && (words[2] == "attach" || words[2] == "terminal")
     }
 
-    static func managedLeaseExpired(_ terminal: CanvasObject, now: Date = Date()) -> Bool {
+    static func managedLeaseDeadline(_ terminal: CanvasObject) -> Date? {
         let agent = terminal.props["agent"]
-        return agent?["kind"]?.string == "omp-managed" && (agent?["leaseUntil"]?.number ?? 0) <= now.timeIntervalSince1970
+        guard agent?["kind"]?.string == "omp-managed" else { return nil }
+        return Date(timeIntervalSince1970: agent?["leaseUntil"]?.number ?? 0)
+    }
+
+    static func managedLeaseExpired(_ terminal: CanvasObject, now: Date = Date()) -> Bool {
+        managedLeaseDeadline(terminal).map { $0 <= now } == true
     }
 
     /// `text` isn't a prompt to `terminal`'s integration, which drains nothing when it is

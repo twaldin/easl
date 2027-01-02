@@ -692,6 +692,46 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
 }
 
 #[test]
+fn managed_omp_only_drains_opted_in_prose_and_never_turns_commands_into_prose() {
+    for (terminal_input, text, inline) in [
+        (None, "review", true),
+        (Some(false), "review", true),
+        (Some(true), "review", false),
+        (Some(false), "/model", false),
+        (Some(false), "!ls", false),
+        (Some(false), "$ ls", false),
+    ] {
+        let mut agent = json!({"kind": "omp-managed"});
+        if let Some(enabled) = terminal_input {
+            agent["terminalInput"] = json!(enabled);
+        }
+        let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": [
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 120, "h": 80}, "props": {"title": "Audit log"}},
+            {"id": "obj_owner", "type": "terminal", "rev": 1, "z": 1,
+             "frame": {"x": 0, "y": 100, "w": 120, "h": 80},
+             "props": {"agent": agent, "lifecycle": {"state": "idle"}}},
+        ]});
+        let scene = super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let mut composer = Composer::at(CLOCK);
+        composer.open();
+        composer.sync_scene(&scene, Some("obj_owner"), None);
+        composer.commit_text(None, &format!("{text} @au"));
+        composer.press(&key("enter"));
+        let (_, calls) = send_ready(&mut composer);
+        let [call] = &calls[..] else { panic!("one prompt for the owner") };
+        assert_eq!(call.params["text"], format!("{text} [1]"));
+        if inline {
+            assert!(call.params.get("staged").is_none());
+            assert_eq!(call.written[0].mention.tile(), "obj_note");
+        } else {
+            assert!(call.written.is_empty(), "do not prepend a mention block to {text}");
+            assert_eq!(call.params["staged"][0]["target"]["object"], "obj_note");
+        }
+    }
+}
+
+#[test]
 fn a_closed_bar_names_where_a_mention_goes_also_after_a_look_at_another_board() {
     let scene = |board| {
         let object = |id, kind, title, y| json!({"id": id, "type": kind, "rev": 1, "z": 1,

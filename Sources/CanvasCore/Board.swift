@@ -215,8 +215,8 @@ public final class Board {
     /// Per terminal, the code tile its last ⌘-click opened or re-aimed and that tile's `rev`
     /// then (`openCode`); in memory only.
     var codePreviews: [ObjectID: (tile: ObjectID, rev: Int)] = [:]
-    var questionExpiry: DispatchSourceTimer?
-    var questionExpiryDeadline: Date?
+    var expiryTimer: DispatchSourceTimer?
+    var expiryDeadline: Date?
     /// Objects the load published without stored anchors git has yet to check, with what they
     /// had (`BoardAnchorScrub`); empty once it has.
     var heldAnchors: [ObjectID: BoardAnchorScrub.Held] = [:]
@@ -228,14 +228,14 @@ public final class Board {
     var endingSessions: Set<ObjectID> = []
     public private(set) var isClosed = false
 
-    deinit { questionExpiry?.cancel() }
+    deinit { expiryTimer?.cancel() }
 
     func deactivate() {
         isClosed = true
         terminalSessionStates = [:]
-        questionExpiry?.cancel()
-        questionExpiry = nil
-        questionExpiryDeadline = nil
+        expiryTimer?.cancel()
+        expiryTimer = nil
+        expiryDeadline = nil
         anchorScrub?.cancel()
         onChange = nil
         onEvent = nil
@@ -654,7 +654,7 @@ public final class Board {
         forgetComposerPrompts(of: id)
         let marked = attention.removeValue(forKey: id) != nil
         onChange?()
-        if removed.expires != nil || removed.type == .question { scheduleQuestionExpiry() }
+        if removed.expires != nil || removed.type == .question || Self.managedLeaseExpiry(removed) != nil { scheduleExpiry() }
         onEvent?(.objectDeleted(id))
         if tray.count != before { trayChanged() }
         if marked { onEvent?(.attentionChanged(object: id, attention: nil)) }
@@ -748,6 +748,7 @@ public final class Board {
     private func commit(_ object: CanvasObject, persisting: Bool = true) {
         let before = objects[object.id]
         let affectsExpiry = before?.expires != object.expires || before?.type == .question || object.type == .question
+            || before.flatMap { Self.managedLeaseExpiry($0) } != Self.managedLeaseExpiry(object)
         retainTerminalSessionIdentity(for: object)
         bumpRevision()
         reindexKey(object.id, from: before?.props, to: object.props)
@@ -756,7 +757,7 @@ public final class Board {
         changedAt[object.id] = revision
         revHighWater[object.id] = max(revHighWater[object.id] ?? 0, object.rev)
         if persisting { onChange?() }
-        if affectsExpiry { scheduleQuestionExpiry() }
+        if affectsExpiry { scheduleExpiry() }
     }
 
     private func reindexKey(_ id: ObjectID, from old: JSONValue?, to new: JSONValue?) {
@@ -1231,7 +1232,7 @@ public final class Board {
         reindexKey(object.id, from: previous?.props, to: object.props)
         objects[object.id] = object
         changedAt[object.id] = revision
-        scheduleQuestionExpiry()
+        scheduleExpiry()
         guard let previous else {
             onEvent?(.objectCreated(object))
             return
@@ -1265,7 +1266,7 @@ public final class Board {
         bumpRevision()
         changedAt.removeValue(forKey: id)
         reindexKey(id, from: removed.props, to: nil)
-        scheduleQuestionExpiry()
+        scheduleExpiry()
         let before = tray.count
         tray.removeAll { $0.target.objectIDs.contains(id) }
         let marked = attention.removeValue(forKey: id) != nil
@@ -1351,7 +1352,6 @@ public final class Board {
                 newLease = true
             }
         }
-        let before = terminal.props["agent"]
         let outcomeAware = (version ?? 0) >= 4 || turnOutcome != nil
         let key = "\(tile)|\(source ?? kind)"
         if let seq {
@@ -1361,6 +1361,12 @@ public final class Board {
             }
             lifecycleSeq[key] = seq
         }
+        if kind == "omp-managed", PromptTarget.managedLeaseExpired(terminal) {
+            // A late heartbeat can recover the owner, not revive the expired delivery session.
+            expireManagedLease(tile)
+            terminal = try object(tile)
+        }
+        let before = terminal.props["agent"]
         var state = state
         var message = message
         switch (state, call) {
@@ -1557,6 +1563,10 @@ public final class Board {
 
     private static func managedLeaseKey(_ tile: ObjectID) -> String { "\(tile)|omp-managed:lease" }
 
+    func managedLeaseWasRecorded(_ lease: Int, for tile: ObjectID) -> Bool {
+        lease <= (lifecycleSeq[Self.managedLeaseKey(tile)] ?? 0)
+    }
+
     func releaseAgent(tile: ObjectID, kind: String?, lease: Int?) throws {
         let terminal = try object(tile)
         let agent = terminal.props["agent"]
@@ -1571,11 +1581,23 @@ public final class Board {
         try releaseAgent(tile: tile)
     }
 
+    // An expired registration keeps its lease for recovery, but must not keep the timer armed.
+    static func managedLeaseExpiry(_ terminal: CanvasObject) -> Date? {
+        guard terminal.type == .terminal, terminal.props["lifecycle"] != nil else { return nil }
+        return PromptTarget.managedLeaseDeadline(terminal)
+    }
+
+    func expireManagedLeases(now: Date) {
+        let due = objects.values.compactMap { terminal in
+            Self.managedLeaseExpiry(terminal).map { $0 <= now } == true ? terminal.id : nil
+        }
+        for tile in due { expireManagedLease(tile, now: now) }
+    }
+
     /// Suspend a missing owner's registration without fencing out a live launch recovering after
     /// a disconnection. A clean release is different: that launch can never register again.
-    func expireManagedLease(_ tile: ObjectID) {
-        guard !isRemote, let terminal = objects[tile], PromptTarget.managedLeaseExpired(terminal),
-              terminal.props["lifecycle"] != nil else { return }
+    func expireManagedLease(_ tile: ObjectID, now: Date = Date()) {
+        guard !isRemote, let terminal = objects[tile], let deadline = Self.managedLeaseExpiry(terminal), deadline <= now else { return }
         let agent = terminal.props["agent"]?.merging(.object(["protocol": .null, "pid": .null, "draft": .null])) ?? .null
         do {
             try update(tile, props: .object(["lifecycle": .null, "agent": agent]), caller: tile)

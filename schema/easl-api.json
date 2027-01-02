@@ -2375,6 +2375,7 @@
         "required": ["tile"],
         "properties": {
           "tile": { "$ref": "#/definitions/Id", "description": "the integration's own terminal (EASL_TILE_ID)" },
+          "lease": { "type": "integer", "minimum": 1, "description": "required for every managed OMP inbox read, long poll, or ACK. Use the current, unexpired launch lease from agent.report." },
           "protocol": { "type": "integer", "minimum": 1, "default": 1, "description": "capability for this request, including ACK and long-poll replies. 1 or omitted: ordinary messages only. Without wakeOnly, 2 or later: explicit labeled HTML data. With wakeOnly, 3 or later: ID-only authorized HTML notices, never payloads. Send on every request; agent.report does not opt an inbox call in." },
           "wakeOnly": { "type": "boolean", "default": false, "description": "true: ordinary messages plus pending authorized HTML notices at protocol 3 or later; older protocols get ordinary messages only. False or omitted: explicit full HTML data at protocol 2 or later. Notice and data holds and ACKs are independent. A notice ACK never drops data or releases retention capacity." },
           "ack": { "type": "array", "items": { "$ref": "#/definitions/MessageId" }, "description": "consumed ordinary messages at every protocol. Without wakeOnly at protocol 2 or later, also consumes HTML payloads. With wakeOnly, never acknowledges HTML, even at protocol 3. HTML notices use noticeAck instead." },

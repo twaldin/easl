@@ -85,6 +85,7 @@ function fakeEasl(batchLimit = Number.POSITIVE_INFINITY) {
     outcomeReported: undefined as Promise<void> | undefined,
     reports: [] as Params[],
     refusesLease: false,
+    refusesReport: undefined as { code: string; message: string } | undefined,
     tray: undefined as { mentions: { id: string }[]; context: string } | undefined,
     send(queued: AgentMessage): void {
       easl.queue.push(queued);
@@ -142,6 +143,9 @@ function fakeEasl(batchLimit = Number.POSITIVE_INFINITY) {
     const { id, method, params } = JSON.parse(line) as { id: string; method: string; params: Params };
     easl.calls.push({ connection, method, params });
     if (method === "agent.report") {
+      if (easl.refusesReport) {
+        return void socket.write(`${JSON.stringify({ id, ok: false, error: easl.refusesReport })}\n`);
+      }
       if (easl.refusesLease && params.lease !== undefined) {
         return void socket.write(`${JSON.stringify({ id, ok: false, error: { code: "invalid_params", message: "unknown param lease" } })}\n`);
       }
@@ -359,12 +363,71 @@ test("a managed OMP session takes peers' messages without reporting a relaunchab
   expect(metadata?.lease).toBe(registration.lease);
   expect(metadata?.sessionPath).toBeUndefined();
 
-  easl.send(message("A real handoff for the owner"));
+  const handoff = message("A real handoff for the owner");
+  easl.send(handoff);
   await until(() => omp.delivered.length > 0);
   expect(omp.delivered[0]?.message.content).toContain("A real handoff for the owner");
+  await omp.record(omp.delivered[0]!.message);
+  await until(() => easl.acks.length === 1);
+  expect(easl.acks[0]?.ids).toEqual([handoff.id]);
+  expect(easl.calls.filter(({ method }) => method === "agent.inbox").map(({ params }) => params.lease)).toEqual(
+    easl.calls.filter(({ method }) => method === "agent.inbox").map(() => registration.lease),
+  );
   await omp.emit("session_shutdown");
   await until(() => easl.calls.some(({ method }) => method === "agent.release"));
   expect(easl.calls.find(({ method }) => method === "agent.release")?.params).toMatchObject({ kind: "omp-managed", lease: registration.lease });
+});
+
+for (const rejectedBy of ["heartbeat", "inbox"] as const) {
+  test(`managed OMP stops receiving after a retired lease is rejected by ${rejectedBy}`, async () => {
+    const easl = fakeEasl();
+    const omp = fakeOmp(easl, [], "owner", "managed-omp");
+    await omp.emit("session_start");
+    await until(() => easl.polling());
+    const connection = easl.calls.find(({ method }) => method === "agent.inbox")!.connection;
+    const retired = { code: "invalid_params", message: "omp-managed lease was retired or replaced" };
+    if (rejectedBy === "heartbeat") {
+      easl.refusesReport = retired;
+      vi.advanceTimersByTime(10_500);
+    } else {
+      easl.refusesInbox = retired;
+      easl.send(message("must not be delivered after the follow-up rejects the lease"));
+    }
+    await until(() => easl.closed.includes(connection));
+    const afterRejection = easl.calls.length;
+    await omp.emit("agent_start");
+    vi.advanceTimersByTime(12_000);
+    await turn();
+    await omp.emit("session_shutdown");
+    await turn();
+    expect(omp.delivered).toEqual([]);
+    expect(easl.calls.slice(afterRejection)).toEqual([]);
+  });
+}
+
+test("managed OMP reconnects after its lease expires and renews", async () => {
+  const easl = fakeEasl();
+  easl.refusesInbox = { code: "invalid_params", message: "omp-managed lease expired; renew with agent.report" };
+  const omp = fakeOmp(easl, [], "owner", "managed-omp");
+  const retry = Promise.withResolvers<void>();
+  const sleep = Bun.sleep.bind(Bun);
+  const pause = vi.spyOn(Bun, "sleep").mockImplementation((ms) => ms === 2_000 ? retry.promise : sleep(ms));
+  try {
+    await omp.emit("session_start");
+    await until(() => easl.calls.some(({ method, connection }) => method === "agent.inbox" && easl.closed.includes(connection)));
+    vi.advanceTimersByTime(10_500);
+    await until(() => easl.reports.length > 1);
+    expect(easl.reports.at(-1)?.lease).toBe(easl.reports[0]?.lease);
+    easl.refusesInbox = undefined;
+    retry.resolve();
+    easl.send(message("handoff after renewal"));
+    await until(() => omp.delivered.length === 1);
+    expect(omp.delivered[0]?.message.content).toContain("handoff after renewal");
+  } finally {
+    retry.resolve();
+    pause.mockRestore();
+    await omp.emit("session_shutdown");
+  }
 });
 
 test("managed OMP renews without a draft or model change and awaits fenced release on SIGTERM", async () => {

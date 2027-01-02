@@ -2264,6 +2264,8 @@ export type AgentReadResult = {
 export type AgentInboxParams = {
   /** the integration's own terminal (EASL_TILE_ID) */
   tile: Id;
+  /** required for every managed OMP inbox read, long poll, or ACK. Use the current, unexpired launch lease from agent.report. */
+  lease?: number;
   /** capability for this request, including ACK and long-poll replies. 1 or omitted: ordinary messages only. Without wakeOnly, 2 or later: explicit labeled HTML data. With wakeOnly, 3 or later: ID-only authorized HTML notices, never payloads. Send on every request; agent.report does not opt an inbox call in. */
   protocol?: number;
   /** true: ordinary messages plus pending authorized HTML notices at protocol 3 or later; older protocols get ordinary messages only. False or omitted: explicit full HTML data at protocol 2 or later. Notice and data holds and ACKs are independent. A notice ACK never drops data or releases retention capacity. */

@@ -61,12 +61,12 @@ extension Board {
     /// the shell's prompt; `watched`: the user is looking at the terminal; `answersKey`: the user
     /// typed in it within `NotifyingAgent.bellAfterKey`. With a program holding the foreground,
     /// it is the lifecycle of the agent in it (`NotifyingAgent`), except a bell that answers a
-    /// key; otherwise a marker (`raiseTerminalNotice`) unless watched. A terminal an integration
-    /// reports gets neither.
+    /// key or a managed owner's viewer; otherwise a marker (`raiseTerminalNotice`) unless watched.
+    /// A terminal an integration reports gets neither.
     @discardableResult
     public func terminalNotified(_ tile: ObjectID, message: String, bell: Bool, program: String?, watched: Bool, answersKey: Bool = false) -> TerminalNoticeEffect {
         guard let terminal = objects[tile], terminal.type == .terminal, !NotifyingAgent.integrationReports(terminal) else { return .none }
-        if let program, !(bell && answersKey) {
+        if let program, !PromptTarget.managedAttach(terminal), !(bell && answersKey) {
             let kind = (NotifyingAgent.reports(terminal) ? terminal.props["agent"]?["kind"]?.string : nil) ?? NotifyingAgent.kind(program: program)
             if watched { seenSinceWorking.insert(tile) } else { seenSinceWorking.remove(tile) }
             // The agent agent.restart relaunched has reported, even if its notice repeats the

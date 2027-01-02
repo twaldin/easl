@@ -524,6 +524,7 @@ func (r *Router) observe(b *board.Board, e model.Event) {
 	switch e.Name {
 	case board.EventAgentLifecycle:
 		tile, _ = data["tile"].(string)
+		r.rejectStaleInboxes(tile, b)
 		lifecycle := data["lifecycle"]
 		exited = lifecycle == nil
 		state := asMap(lifecycle)["state"]
