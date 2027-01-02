@@ -273,7 +273,7 @@ extension QuestionTests {
         let question = try await question(["expiresAt": .string(deadline.formatted(.iso8601))])
         #expect(try await call("board.close", .object(["board": .string(board.id)]))["ok"] == .bool(true))
         let future = deadline.addingTimeInterval(1)
-        board.scheduleQuestionExpiry(now: future)
+        board.scheduleExpiry(now: future)
         #expect(board.expireQuestions(now: future) == [])
         #expect(board.objects[question.id]?.props["status"] == "open")
         let reopened = try await registry.open(root: board.root)

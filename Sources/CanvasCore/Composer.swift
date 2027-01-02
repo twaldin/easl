@@ -544,7 +544,9 @@ public struct ComposerSend {
             let answer = terminal.props["lifecycle"]?["state"]?.string == LifecycleState.blocked.rawValue
             let drains = PromptTarget.drains(terminal)
             let takes = !answer && drains && !PromptTarget.skipsDrain(draft.prompt, in: terminal)
-            return Delivery(terminal: id, answer: answer, mentions: takes ? mentions : [], pastesContext: !answer && !drains && !mentions.isEmpty)
+            let inline = !answer && !drains && !mentions.isEmpty &&
+                (!PromptTarget.managedAttach(terminal) || !PromptTarget.skipsDrain(draft.prompt, in: terminal))
+            return Delivery(terminal: id, answer: answer, mentions: takes ? mentions : [], pastesContext: inline)
         }
         guard !deliveries.isEmpty else { return nil }
         let send = ComposerSend(draft: ComposerDraft(text: draft.text, tokens: mentions), deliveries: deliveries)

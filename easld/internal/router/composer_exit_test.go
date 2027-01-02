@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,6 +119,43 @@ func TestComposerExitObservationCannotReturnAReplacementQueue(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestManagedInteractiveComposerClaimsOwnMentionsWithoutTakingTheSharedTray(t *testing.T) {
+	f := newFixture(t)
+	tile := f.agentTerminal("", map[string]any{"name": "owner", "command": []any{"tstack-v2", "owner", "terminal", "project"}})
+	report := map[string]any{"tile": tile, "kind": "omp-managed", "state": "idle", "protocol": 4.0, "lease": 100.0}
+	f.result("agent.report", report)
+	app := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{"sent": true}}}}
+	attachApp(f, app, map[string]any{"serves": []any{"agent.prompt"}})
+	note := idOf(f.result("object.create", map[string]any{"type": "note", "props": map[string]any{"markdown": "attached example"}}))
+	staged := f.result("tray.stage", map[string]any{"target": map[string]any{"kind": "object", "object": note}})["mention"]
+	prompt := map[string]any{"target": tile, "text": "check [1]", "composer": true, "viewer": "vw_managed_test", "staged": []any{staged}}
+	if code, _ := errorOf(f.call("agent.prompt", prompt)); code != "unavailable" {
+		t.Fatalf("intercepting supervisor was allowed to consume a prompt with staged mentions: %s", code)
+	}
+	report["terminalInput"] = true
+	f.result("agent.report", report)
+	prompt["text"] = "/model [1]"
+	if code, _ := errorOf(f.call("agent.prompt", prompt)); code != "invalid_params" {
+		t.Fatalf("command with mentions: %s", code)
+	}
+	prompt["text"] = "check [1]"
+	f.result("agent.prompt", prompt)
+	other := f.result("tray.drain", map[string]any{"caller": tile, "prompt": "unrelated interactive text", "peek": true})
+	if other["context"] != "" {
+		t.Fatalf("owner stole the unaddressed tray: %v", other)
+	}
+	submission := f.result("tray.drain", map[string]any{"caller": tile, "prompt": "check [1]", "peek": true})
+	if context, _ := submission["context"].(string); !strings.Contains(context, "attached example") {
+		t.Fatalf("owner did not claim its own mentions: %v", submission)
+	}
+	mention := submission["mentions"].([]any)[0].(map[string]any)
+	f.result("tray.commit", map[string]any{"ids": []any{mention["id"]}})
+	tray := f.result("tray.list", map[string]any{})["mentions"].([]any)
+	if len(tray) != 1 || tray[0].(map[string]any)["id"] != staged.(map[string]any)["id"] {
+		t.Fatalf("submission commit took the shared mention: %v", tray)
 	}
 }
 

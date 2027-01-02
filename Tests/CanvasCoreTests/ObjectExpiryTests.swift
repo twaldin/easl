@@ -282,7 +282,7 @@ final class ObjectExpiryTests {
         let object = board.create(type: .note, props: .object(["markdown": "temporary"]), expires: ObjectExpiry(.distantFuture))
         try await registry.close(board.id)
         let overdue = try board.update(object.id, expires: .set(ObjectExpiry(Date().addingTimeInterval(-1))))
-        board.scheduleQuestionExpiry()
+        board.scheduleExpiry()
         try await registry.store.saveChecked(Board(snapshot: board.snapshot))
         #expect(board.expireObjects().isEmpty)
         #expect(board.objects[object.id] == overdue)

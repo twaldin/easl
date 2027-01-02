@@ -15,6 +15,8 @@
     { "kind": "gemini", "sessionId": "g-1", "command": [], "argv": ["gemini", "--resume", "g-1"] },
     { "kind": "opencode", "sessionId": "ses_1", "command": [], "argv": ["opencode", "--session", "ses_1"] },
     { "kind": "aider", "sessionId": "x", "command": ["aider"], "argv": null },
+    { "note": "the owner, not the viewer, owns the transcript", "kind": "omp-managed", "sessionId": "s1", "sessionPath": "/home/u/owner/s1.jsonl",
+      "command": ["tstack-v2", "owner", "terminal", "project"], "argv": null },
     { "note": "options after resume, where Codex keeps them; no prompt", "kind": "codex", "sessionId": "t-1",
       "command": ["codex", "-c", "projects.\"/tmp/w\".trust_level=\"trusted\"", "-m", "gpt-6", "fix the build"],
       "argv": ["codex", "resume", "-c", "projects.\"/tmp/w\".trust_level=\"trusted\"", "-m", "gpt-6", "t-1"] },

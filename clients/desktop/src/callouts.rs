@@ -17,9 +17,11 @@ use gpui::{
 
 /// From this zoom up the title of a tile can be read.
 pub(super) const NAMED: f64 = 0.25;
-/// The space between two callouts, and between a bubble and the ring of its tile.
+/// The space between two bubbles, and between a bubble and the ring of its tile.
 const GAP: f64 = 4.;
-/// How far a callout stays from the sides of the board, and a pill from the toolbar.
+/// The space between two topbar pills at 100% chrome text.
+const PILL_GAP: f32 = 8.;
+/// How far a callout stays from the sides of the board.
 const MARGIN: f64 = 12.;
 /// How wide a callout is at least where its words need more than there is, and a bubble and a pill at most.
 const SHORTEST: f64 = 120.;
@@ -75,35 +77,62 @@ impl Room {
         if over < clear.y {
             return None;
         }
+        let w = w.min((clear.w - 2. * MARGIN).max(0.));
         let x = between(ring.x, clear.x + MARGIN, clear.x + clear.w - MARGIN - w);
         let way = Frame { x, y: above, w, h: ring.y - above };
         let blocked = self.tiles.iter()
             .any(|other| other.at != tile.at && other.frame.y < tile.frame.y && other.frame.intersects(way));
         let y = if blocked { over } else { above.max(clear.y + GAP).min(over.max(above)) };
         let mut at = Frame { x, y, w, h };
-        // Of two tiles that are close and far away, one bubble is over the other.
+        // Of two tiles that are close and far away, one bubble is over the other, staying inside `clear`.
         while let Some(taken) = self.placed.iter().find(|taken| taken.intersects(at)) {
             at.y = taken.y - GAP - h;
+            if at.y < clear.y {
+                return None;
+            }
         }
-        Some(at)
+        (at.y >= clear.y).then_some(at)
     }
+}
+
+/// How wide a callout's bold name may be inside `inner` text space: all the room left over after `says`,
+/// and at least 55% when both compete for space, up to `name_max`.
+fn name_cap(inner: f64, says_w: f64, name_max: f64) -> f64 {
+    name_max.min((inner - says_w - 1.).max(inner * 0.55)).max(0.)
 }
 
 /// Where in the `free` stretches of a row pills go that would be `widths` wide, one after the other: from where on, and
 /// how wide. Where they are not all of them, `more` stays free after the last one, from the place that is given too.
-fn line_up(free: &[[f64; 2]], widths: &[f64], more: f64) -> (Vec<[f64; 2]>, Option<f64>) {
+fn line_up(free: &[[f64; 2]], widths: &[f64], more: f64, gap: f64, shortest: f64) -> (Vec<[f64; 2]>, Option<f64>) {
     let mut placed = Vec::new();
-    let mut free = free.iter().copied();
-    let Some([mut at, mut end]) = free.next() else { return (placed, None) };
-    for (n, &width) in widths.iter().enumerate() {
-        let rest = if n + 1 == widths.len() { 0. } else { GAP + more };
-        while end - at - rest < width.min(SHORTEST) {
-            let Some(next) = free.next() else { return (placed, Some(at)) };
-            [at, end] = next;
-        }
-        let width = width.min(end - at - rest);
-        placed.push([at, width]);
-        at += width + GAP;
+    let Some(&(mut span)) = free.first() else { return (placed, None) };
+    let (more, gap) = (more.ceil(), gap.ceil());
+    let solo_min = (more * 1.35).ceil().min(shortest);
+    let mut stretch = 0;
+    for (n, &raw_width) in widths.iter().enumerate() {
+        let width = raw_width.floor();
+        let need_more = n + 1 < widths.len();
+        let full_min = width.min(shortest).floor();
+        let avail = loop {
+            let later_holds_more = free[stretch + 1..].iter().any(|[from, to]| to - from >= more);
+            let rest = if need_more && !later_holds_more { gap + more } else { 0. };
+            let avail = (span[1] - span[0] - rest).floor();
+            let last_here = !need_more
+                && !free[stretch + 1..].iter().any(|[from, to]| (to - from).floor() >= full_min);
+            let min_width = if last_here { width.min(solo_min).floor() } else { full_min };
+            if avail >= min_width && avail > 0. {
+                break avail;
+            }
+            stretch += 1;
+            if let Some(&next) = free.get(stretch) {
+                span = next;
+            } else {
+                return (placed, (span[0] + more <= span[1]).then_some(span[0]));
+            }
+        };
+        let width = width.min(avail);
+        placed.push([span[0], width]);
+        span[0] += width + gap;
     }
     (placed, None)
 }
@@ -173,7 +202,14 @@ impl Viewer {
             let frame = object.drawable_frame()?;
             Some(self.camera.screen_frame(preview.map_or(frame, |gesture| gesture.shown(object, frame))))
         };
-        let mut room = Room { clear: self.clear_of_chrome(viewport), tiles: Vec::new(), placed: Vec::new() };
+        let mut clear = self.clear_of_prompt(None, viewport);
+        let toolbar_bottom = (viewport.y + self.toolbar_with_styles_bottom(viewport)).ceil();
+        if toolbar_bottom > clear.y {
+            let drop = toolbar_bottom - clear.y;
+            clear.y += drop;
+            clear.h = (clear.h - drop).max(0.);
+        }
+        let mut room = Room { clear, tiles: Vec::new(), placed: Vec::new() };
         if room.clear.w < SHORTEST + 2. * MARGIN || room.clear.h < 3. * f64::from(HEIGHT) {
             return Vec::new();
         }
@@ -228,9 +264,11 @@ impl Viewer {
             } else if blocked || item.reason == Reason::Marked && readable {
                 let tile = room.tiles.iter().find(|tile| std::ptr::eq(&board.objects[tile.at], object));
                 let tile = tile.map_or(Tile { at: usize::MAX, frame, title: 0. }, |tile| Tile { frame, ..*tile });
-                // Where its title is out of view, a pill says it. How wide the bubble gets does not matter for that.
-                if room.bubble(tile, ring, [0., height]).is_none() { away.push(one) } else { bubbles.push((one, tile, ring, readable)) }
+                bubbles.push((one, tile, ring, readable));
             }
+        }
+        if away.is_empty() && bubbles.is_empty() {
+            return marks;
         }
         let mut style = window.text_style();
         style.font_family = settings::ui_font();
@@ -239,47 +277,78 @@ impl Viewer {
             style.font_weight = weight;
             f64::from(f32::from(window.text_system().layout_line(text.clone(), size, &[style.to_run(text.len())], None).width.ceil()))
         };
+        let shortest = f64::from(chrome.px(SHORTEST as f32));
+        let pill_max = f64::from(chrome.px(PILL as f32));
+        let name_max = f64::from(chrome.px(NAME as f32));
+        let pill_gap = f64::from(chrome.px(PILL_GAP)).ceil();
+        let least = f64::from(chrome.px(super::drawing_toolbar::CALLOUT_SIDE_MIN));
+        let (y, free) = self.beside_toolbar(viewport, MARGIN, height, least);
+        // A bubble pushed out of room can join the pill row without moving that row.
+        let drop = (y + height + GAP - room.clear.y).max(0.);
+        room.clear.y += drop;
+        room.clear.h = (room.clear.h - drop).max(0.);
 
-        for (Away { item, object, .. }, tile, ring, readable) in bubbles {
+        for (one, tile, ring, readable) in bubbles {
+            let Away { item, object, .. } = one;
             let (name, says) = words(item);
-            let natural = 2. * pad + width(&says, FontWeight::MEDIUM) + 1.;
-            let place = |room: &Room, width: f64| room.bubble(tile, ring, [width, height]).unwrap();
-            let mut at = place(&room, natural.min(ring.w.clamp(2. * SHORTEST, LONGEST)));
+            let says_w = width(&says, FontWeight::MEDIUM);
+            let natural = (2. * pad + says_w + 1.).ceil();
+            let place = |width| room.bubble(tile, ring, [width, height]);
+            let Some(at) = place(natural.min(ring.w.clamp(2. * SHORTEST, LONGEST))) else {
+                away.push(one);
+                continue;
+            };
             // Where the title cannot be read, or is under the bubble, that has the name.
             let named = !readable || at.y + height > tile.frame.y + 2.;
-            let natural = if named { natural + width(&name, FontWeight::BOLD).min(NAME) + space } else { natural };
-            if named {
-                let most = if readable { tile.frame.w - CONTROLS * zoom } else { ring.w.min(PILL) };
-                at = place(&room, natural.min(most.clamp(SHORTEST, LONGEST)));
-            }
+            let natural = if named {
+                (2. * pad + says_w + width(&name, FontWeight::BOLD).min(name_max) + space + 1.).ceil()
+            } else {
+                natural
+            };
+            let at = if named {
+                let most = if readable { tile.frame.w - CONTROLS * zoom } else { ring.w.min(pill_max) };
+                let Some(at) = place(natural.min(most.clamp(shortest, LONGEST))) else {
+                    away.push(one);
+                    continue;
+                };
+                at
+            } else {
+                at
+            };
             room.placed.push(at);
             let cut = (at.w < natural).then(|| whole(board, item, object)).flatten();
+            let cap = name_cap((at.w.floor() - 2. * pad - space).max(0.), says_w, name_max);
             marks.push(told(self.callout("bubble", item, at, cx), cut, size)
-                .children(named.then(|| div().flex_none().max_w(pixels(NAME)).truncate().font_weight(FontWeight::BOLD).child(name)))
+                .children(named.then(|| div().flex_none().max_w(pixels(cap)).truncate().font_weight(FontWeight::BOLD).child(name)))
                 .child(div().min_w_0().truncate().child(says))
                 .into_any_element());
         }
 
         // What the work panel says beside the board needs no pill.
         away.retain(|one| !self.work.shows(one.item.id()));
+        if away.is_empty() {
+            return marks;
+        }
+        let more = |count: usize| SharedString::from(format!("+{count}"));
+        let widest = SharedString::from(format!("+{}", "8".repeat(away.len().ilog10() as usize + 1)));
+        let count = (2. * pad + icon + space + width(&widest, FontWeight::BOLD) + 2.).ceil();
         let pills: Vec<_> = away.iter().map(|one| {
             let (name, says) = words(one.item);
-            let natural = 2. * pad + icon + 2. * space + width(&name, FontWeight::BOLD).min(NAME) + width(&says, FontWeight::MEDIUM) + 1.;
-            (name, says, natural)
+            let says_w = width(&says, FontWeight::MEDIUM);
+            let natural = (2. * pad + icon + 2. * space + width(&name, FontWeight::BOLD).min(name_max) + says_w + 1.).ceil();
+            (name, says, says_w, natural)
         }).collect();
-        let more = |count: usize| SharedString::from(format!("+{count}"));
-        let count = 2. * pad + icon + space + width(&more(away.len()), FontWeight::BOLD) + 1.;
-        let (y, free) = self.beside_toolbar(viewport, MARGIN, height, SHORTEST);
-        let widths: Vec<_> = pills.iter().map(|(.., natural)| natural.min(PILL)).collect();
-        let (places, rest) = line_up(&free, &widths, count);
+        let widths: Vec<_> = pills.iter().map(|(.., natural)| natural.min(pill_max)).collect();
+        let (places, rest) = line_up(&free, &widths, count, pill_gap, shortest);
         let shown = places.len();
-        for ((one, (name, says, natural)), [x, w]) in away.iter().zip(pills).zip(places) {
+        for ((one, (name, says, says_w, natural)), [x, w]) in away.iter().zip(pills).zip(places) {
             let at = Frame { x, y, w, h: height };
             let quiet = one.item.reason == Reason::Done;
             let cut = (w < natural).then(|| whole(board, one.item, one.object)).flatten();
+            let cap = name_cap((w.floor() - 2. * pad - icon - 2. * space).max(0.), says_w, name_max);
             marks.push(told(self.callout("pill", one.item, at, cx), cut, size)
                 .child(arrow(chrome.px(ICON), [one.to[0] - x, one.to[1] - y], if quiet { DONE } else { BOARD }))
-                .child(div().flex_none().max_w(pixels(NAME)).truncate().font_weight(FontWeight::BOLD).child(name))
+                .child(div().flex_none().max_w(pixels(cap)).truncate().font_weight(FontWeight::BOLD).child(name))
                 .child(div().min_w_0().truncate().when(quiet, |says| says.text_color(rgb(MUTED))).child(says))
                 .into_any_element());
         }
@@ -287,7 +356,7 @@ impl Viewer {
             let color = if first.item.reason == Reason::Done { DONE } else { BOARD };
             marks.push(self.callout("more", first.item, Frame { x, y, w: count, h: height }, cx)
                 .child(arrow(chrome.px(ICON), [first.to[0] - x, first.to[1] - y], color))
-                .child(div().font_weight(FontWeight::BOLD).child(more(away.len() - shown)))
+                .child(div().whitespace_nowrap().font_weight(FontWeight::BOLD).child(more(away.len() - shown)))
                 .into_any_element());
         }
         marks
@@ -302,7 +371,7 @@ impl Viewer {
         };
         let id = item.id().to_owned();
         div().id(SharedString::from(format!("{kind}:{id}")))
-            .absolute().left(pixels(at.x.round())).top(pixels(at.y.round())).w(pixels(at.w)).h(pixels(at.h))
+            .absolute().left(pixels(at.x.round())).top(pixels(at.y.round())).w(pixels(at.w.floor())).h(pixels(at.h)).overflow_hidden()
             .px(chrome.px(PAD) - px(1.)).flex().items_center().gap(chrome.px(SPACE)).rounded_full()
             .bg(rgb(ground)).border_1().border_color(rgb(edge)).text_color(rgb(ink))
             .text_size(chrome.px(TEXT)).line_height(gpui::relative(1.3)).font_weight(FontWeight::MEDIUM)
@@ -365,15 +434,121 @@ mod tests {
     }
 
     #[test]
+    fn stacking_bubbles_cannot_push_them_into_the_pill_row() {
+        let clear = Frame { y: 82., w: 520., ..CLEAR };
+        let first = tile(0, 100., 120., 350., 200.);
+        let second = tile(1, 110., 120., 350., 200.);
+        let mut room = Room { clear, tiles: vec![first, second], placed: Vec::new() };
+        room.placed.push(room.bubble(first, grown(first.frame, 6.), SIZE).unwrap());
+        assert!(room.bubble(second, grown(second.frame, 6.), SIZE).is_none());
+    }
+
+    #[test]
     fn pills_fill_the_row_on_both_sides_of_the_toolbar_and_then_say_how_many_more() {
         let free = [[12., 500.], [900., 1400.]];
-        let (all, more) = line_up(&free, &[200.; 4], 50.);
-        assert_eq!((all, more), (vec![[12., 200.], [216., 200.], [900., 200.], [1104., 200.]], None));
-        let (some, more) = line_up(&free, &[200.; 9], 50.);
-        assert_eq!(some.last(), Some(&[1104., 200.]));
-        assert_eq!(more, Some(1308.));
+        let (all, more) = line_up(&free, &[200.; 4], 50., 8., SHORTEST);
+        assert_eq!((all, more), (vec![[12., 200.], [220., 200.], [900., 200.], [1108., 200.]], None));
+        let (some, more) = line_up(&free, &[200.; 9], 50., 8., SHORTEST);
+        assert_eq!(some.last(), Some(&[1108., 200.]));
+        assert_eq!(more, Some(1316.));
         // One that is too long is cut rather than left out.
-        assert_eq!(line_up(&[[12., 200.]], &[260.], 50.), (vec![[12., 188.]], None));
-        assert_eq!(line_up(&[], &[260.], 50.), (vec![], None));
+        assert_eq!(line_up(&[[12., 200.]], &[260.], 50., 8., SHORTEST), (vec![[12., 188.]], None));
+        assert_eq!(line_up(&[], &[260.], 50., 8., SHORTEST), (vec![], None));
+        // Overflow pill never extends past the end of a stretch.
+        assert_eq!(line_up(&[[12., 50.]], &[260.; 2], 60., 8., SHORTEST), (vec![], None));
+    }
+
+    #[test]
+    fn pills_never_overlap_each_other_or_exceed_free_stretches() {
+        struct Case {
+            free: &'static [[f64; 2]],
+            widths: &'static [f64],
+            more: f64,
+            gap: f64,
+        }
+        let cases = [
+            // 960px Linux Work closed: two 349px stretches beside toolbar
+            Case { free: &[[12., 361.], [599., 948.]], widths: &[260.; 6], more: 60., gap: 8. },
+            // 520px macOS Work open (440px): single 496px stretch below toolbar
+            Case { free: &[[12., 508.]], widths: &[260.; 6], more: 60., gap: 8. },
+            // 720px split-screen Work closed: two 229px stretches beside toolbar
+            Case { free: &[[12., 241.], [479., 708.]], widths: &[260.; 6], more: 60., gap: 8. },
+            // Narrow split-screen below toolbar
+            Case { free: &[[12., 348.]], widths: &[260.; 6], more: 60., gap: 8. },
+            Case { free: &[[12., 188.]], widths: &[260.; 6], more: 60., gap: 8. },
+        ];
+        for Case { free, widths, more, gap } in cases {
+            let (placed, rest) = line_up(free, widths, more, gap, SHORTEST);
+            let mut boxes: Vec<[f64; 2]> = placed.iter().map(|&[x, w]| [x, x + w]).collect();
+            if let Some(mx) = rest {
+                boxes.push([mx, mx + more]);
+            }
+            for &[x0, x1] in &boxes {
+                assert!(x1 > x0);
+                assert!(
+                    free.iter().any(|&[s, e]| x0 >= s && x1 <= e),
+                    "pill [{x0}, {x1}] escapes {free:?}",
+                );
+            }
+            for pair in boxes.windows(2) {
+                assert!(pair[1][0] >= pair[0][1] + gap, "gap too small: {pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stacked_second_bubble_stays_clear_of_below_toolbar_pill_row() {
+        let clear = Frame { x: 0., y: 84., w: 520., h: 420. };
+        let first = tile(0, 60., 96., 300., 200.);
+        let near = tile(1, 90., 100., 300., 200.);
+        let mut room = Room { clear, tiles: vec![first, near], placed: Vec::new() };
+        let at_first = room.bubble(first, grown(first.frame, 6.), SIZE).unwrap();
+        assert!(at_first.y >= clear.y);
+        room.placed.push(at_first);
+        // Stacking upward from `at_first` would push above `clear.y` into the dropped pill row, so it demotes.
+        assert_eq!(room.bubble(near, grown(near.frame, 6.), SIZE), None);
+
+        // Lower on the board, a second crowded bubble still stacks above the first inside `clear`.
+        let low_first = tile(0, 60., 220., 300., 200.);
+        let low_near = tile(1, 90., 224., 300., 200.);
+        let mut low_room = Room { clear, tiles: vec![low_first, low_near], placed: Vec::new() };
+        let low_a = low_room.bubble(low_first, grown(low_first.frame, 6.), SIZE).unwrap();
+        low_room.placed.push(low_a);
+        let low_b = low_room.bubble(low_near, grown(low_near.frame, 6.), SIZE).unwrap();
+        assert!(low_b.y >= clear.y);
+        assert!(low_b.y + low_b.h + GAP <= low_a.y);
+
+        // Narrow canvas clamps bubble width inside the margins.
+        let narrow = Frame { x: 0., y: 84., w: 200., h: 420. };
+        let narrow_tile = tile(0, 20., 150., 240., 200.);
+        let narrow_room = Room { clear: narrow, tiles: vec![narrow_tile], placed: Vec::new() };
+        let clamped = narrow_room.bubble(narrow_tile, grown(narrow_tile.frame, 6.), [260., 26.]).unwrap();
+        assert!(clamped.x >= narrow.x + MARGIN && clamped.x + clamped.w <= narrow.x + narrow.w - MARGIN);
+    }
+
+    #[test]
+    fn name_cap_uses_allocated_width_without_starving_detail() {
+        // Unshrunk "Done" pill (name 85px, says 30px, inner 116px): name fits completely instead of 55% (63.8px).
+        assert_eq!(name_cap(116., 30., NAME), 85.);
+        // Unshrunk long name with short detail uses full `name_max` instead of 55%.
+        assert_eq!(name_cap(131., 30., NAME), NAME);
+        // Shrunk pill with short detail keeps detail intact and gives remaining space to name.
+        assert_eq!(name_cap(92., 30., NAME), 61.);
+        // Shrunk pill with long detail keeps balanced 55/45 split so neither starves.
+        assert!((name_cap(92., 140., NAME) - 92. * 0.55).abs() < 1e-9);
+    }
+
+    #[test]
+    fn single_pill_at_narrow_width_and_enlarged_chrome_clips_instead_of_plus_one() {
+        // 640px split-screen with 440px Work panel -> 200px canvas -> 176px stretch at 150% chrome (shortest=180, more=87).
+        assert_eq!(line_up(&[[12., 188.]], &[260.], 87., 12., 180.), (vec![[12., 176.]], None));
+        // Minimum 144px canvas (120px stretch) at 150% chrome still shows a clipped pill instead of +1.
+        assert_eq!(line_up(&[[12., 132.]], &[260.], 87., 12., 180.), (vec![[12., 120.]], None));
+        // When too tight to show a readable clipped name, fall back to +1 without overflowing.
+        assert_eq!(line_up(&[[12., 112.]], &[260.], 87., 12., 180.), (vec![], Some(12.)));
+        // Two pills in 176px at 150% chrome cannot fit pill + gap + "+1", so +2 still shows cleanly.
+        assert_eq!(line_up(&[[12., 188.]], &[260.; 2], 87., 12., 180.), (vec![], Some(12.)));
+        // When a wider later stretch meets full `shortest`, a single pill still chooses the wider stretch.
+        assert_eq!(line_up(&[[12., 150.], [300., 500.]], &[260.], 87., 12., 180.), (vec![[300., 200.]], None));
     }
 }
