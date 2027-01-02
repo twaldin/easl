@@ -4,9 +4,6 @@
 //! agent's work and a browser tile holds sign-ins. It speaks the DevTools protocol over a pipe, so
 //! it opens no port, and it starts only when a tile needs it.
 
-// Windows cannot start one yet: only `Client::launch` is missing there.
-#![cfg_attr(not(unix), allow(dead_code))]
-
 use super::web_message::{PAYLOAD_BYTES, refused};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::Link;
@@ -21,13 +18,11 @@ use smol::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     lock::Mutex as AsyncMutex,
 };
-#[cfg(unix)]
-use std::io;
 use std::{
     collections::HashMap,
     env,
     future::Future,
-    io::Cursor,
+    io::{self, Cursor},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -39,8 +34,6 @@ use std::{
 /// The origin that every page here has. No name resolves under `.invalid`: what a page asks of it,
 /// the viewer answers.
 pub(super) const ORIGIN: &str = "https://canvas-kit.easl.invalid";
-/// Whether this platform can run the browser.
-pub(super) const SUPPORTED: bool = cfg!(unix);
 /// Names the program to run instead of looking for an installed one.
 const BROWSER: &str = "EASL_BROWSER";
 /// How long the browser stays after its last page.
@@ -49,7 +42,6 @@ const LAUNCH: Duration = Duration::from_secs(20);
 const CALL: Duration = Duration::from_secs(10);
 /// The same for a tile's own page, which nobody waits for: a busy machine takes its time.
 const PATIENT_CALL: Duration = Duration::from_secs(40);
-#[cfg(unix)]
 const CLOSE: Duration = Duration::from_secs(2);
 /// A lasting profile is written as its browser closes: a browser that is killed loses the last
 /// sign-ins.
@@ -83,9 +75,6 @@ pub(super) const TALLEST: f64 = 20_000.;
 pub(super) enum Fault {
     /// No browser that can run pages is installed.
     NoBrowser,
-    /// This platform cannot run one yet.
-    #[cfg_attr(unix, allow(dead_code))]
-    Unsupported,
     /// The browser, or the page's process, ended.
     Gone,
     Slow,
@@ -222,13 +211,8 @@ impl Engine {
 
     /// Removes the browser's data after it has stopped, without removing its interprocess lock.
     pub(super) async fn clear_profile(&self) -> Result<()> {
-        #[cfg(unix)]
-        {
-            let dir = self.0.profile.clone().ok_or(Fault::Gone)?;
-            smol::unblock(move || process::Profile::clear(&dir)).await.map_err(|error| Fault::Refused(error.to_string()))
-        }
-        #[cfg(not(unix))]
-        Err(Fault::Unsupported)
+        let dir = self.0.profile.clone().ok_or(Fault::Gone)?;
+        smol::unblock(move || process::Profile::clear(&dir)).await.map_err(|error| Fault::Refused(error.to_string()))
     }
 
     /// Ends the browser for good, and resolves once its processes and files are gone.
@@ -332,9 +316,6 @@ impl Drop for Lease {
 }
 
 pub(super) fn find_browser() -> Result<PathBuf> {
-    if cfg!(not(unix)) {
-        return Err(Fault::Unsupported);
-    }
     if let Some(path) = env::var_os(BROWSER) {
         return Some(PathBuf::from(path)).filter(|path| path.is_file()).ok_or(Fault::NoBrowser);
     }
@@ -345,6 +326,17 @@ pub(super) fn find_browser() -> Result<PathBuf> {
                 ["Google Chrome", "Chromium", "Microsoft Edge"]
                     .map(|name| root.join(format!("Applications/{name}.app/Contents/MacOS/{name}")))
             })
+            .collect()
+    } else if cfg!(windows) {
+        // Chrome installs for all users, or for one beside that user's data.
+        let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter()
+            .filter_map(env::var_os)
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .collect();
+        [r"Google\Chrome\Application\chrome.exe", r"Chromium\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"]
+            .iter()
+            .flat_map(|program| roots.iter().map(move |root| root.join(program)))
             .collect()
     } else {
         const NAMES: [&str; 6] = [
@@ -572,12 +564,6 @@ impl Client {
         })
     }
 
-    #[cfg(not(unix))]
-    async fn launch(_: &Path, _: f32, _: &Arc<Shared>) -> Result<Arc<Self>> {
-        Err(Fault::Unsupported)
-    }
-
-    #[cfg(unix)]
     async fn launch(browser: &Path, scale: f32, shared: &Arc<Shared>) -> Result<Arc<Self>> {
         let (browser, shared) = (browser.to_owned(), shared.clone());
         let started = smol::unblock(move || {
@@ -599,7 +585,6 @@ impl Client {
         }
     }
 
-    #[cfg(unix)]
     fn start(
         browser: &Path, scale: f32, profile: Option<process::Profile>, running: &Mutex<Running>,
     ) -> io::Result<Started> {
@@ -838,10 +823,8 @@ async fn settle_within(limit: Duration, answer: Receiver<Answer>) -> Answer {
 }
 
 /// A browser that does not answer yet. It ends unless it becomes [`Started::ready`].
-#[cfg(unix)]
 struct Started(Option<Arc<Client>>);
 
-#[cfg(unix)]
 impl Started {
     fn client(&self) -> &Client {
         self.0.as_ref().expect("only `ready` takes it")
@@ -852,7 +835,6 @@ impl Started {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Started {
     fn drop(&mut self) {
         if let Some(client) = &self.0 {
@@ -1575,9 +1557,43 @@ fn key(event: &Value) -> Option<Value> {
     Some(call)
 }
 
+const FLAGS: &[&str] = &[
+    "--headless=new",
+    "--remote-debugging-pipe",
+    "--no-startup-window",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--disable-background-networking",
+    "--disable-breakpad",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--disable-sync",
+    // Without it a headless browser on Linux draws on the processor and has no WebGL. Where this one does
+    // not work it does that by itself.
+    #[cfg(target_os = "linux")]
+    "--use-angle=gl-egl",
+];
+
+const PRIVATE_FLAGS: &[&str] = &[
+    // Pages reach `http:` and local hosts only where the tile allows them, which the proxy
+    // decides; the browser's own rules would refuse the ones that it does.
+    "--allow-running-insecure-content",
+    "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks,MediaRouter,OptimizationHints,Translate,\
+     WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+];
+
+#[cfg(windows)]
+#[path = "web_engine_windows.rs"]
+mod process;
+
 #[cfg(unix)]
 mod process {
-    use super::{CLOSE, CLOSE_PROFILE};
+    use super::{CLOSE, CLOSE_PROFILE, FLAGS, PRIVATE_FLAGS};
     use smol::Async;
     use std::{
         env,
@@ -1604,40 +1620,10 @@ for try in 1 2 3 4 5; do
   sleep 0.1
 done"#;
 
-    const FLAGS: &[&str] = &[
-        "--headless=new",
-        "--remote-debugging-pipe",
-        "--no-startup-window",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--password-store=basic",
-        "--use-mock-keychain",
-        "--disable-background-networking",
-        "--disable-breakpad",
-        "--disable-component-extensions-with-background-pages",
-        "--disable-component-update",
-        "--disable-default-apps",
-        "--disable-extensions",
-        "--disable-sync",
-        // Without it a headless browser on Linux draws on the processor and has no WebGL. Where this one does
-        // not work it does that by itself.
-        #[cfg(target_os = "linux")]
-        "--use-angle=gl-egl",
-    ];
-
     /// A headless browser on Linux finds no mouse, and tells pages so: they leave out all that shows under
     /// the pointer. These say that it hovers and is a fine one.
     #[cfg(target_os = "linux")]
     const POINTER: &str = "primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
-
-    const PRIVATE_FLAGS: &[&str] = &[
-        // Pages reach `http:` and local hosts only where the tile allows them, which the proxy
-        // decides; the browser's own rules would refuse the ones that it does.
-        "--allow-running-insecure-content",
-        "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks,MediaRouter,OptimizationHints,Translate,\
-         WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    ];
 
     /// The user signs in and works in these pages as in any browser of theirs, so they get the
     /// answers that a browser with a window gives.
@@ -1866,7 +1852,7 @@ impl Lease {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Popup {
     /// A window of `opener` that is gone again.
     pub(super) fn closed(opener: &str) -> Self {
@@ -2314,7 +2300,6 @@ mod tests {
     }
 
     /// Only a host that the tile allows hears from its page, by a request, a socket, or a redirect.
-    #[cfg(unix)]
     #[test]
     #[ignore = "needs Chrome"]
     fn a_page_reaches_only_the_hosts_it_may() {
@@ -2379,7 +2364,6 @@ mod tests {
     }
 
     /// Each way that a page has to make a message which is too large to read.
-    #[cfg(unix)]
     #[test]
     #[ignore = "needs Chrome"]
     fn a_page_that_says_too_much_at_once_leaves_the_others_alone() {
@@ -2417,7 +2401,6 @@ mod tests {
     }
 
     /// What the browser makes of the sizes and answers that the viewer gives it.
-    #[cfg(unix)]
     #[test]
     #[ignore = "needs Chrome"]
     fn a_large_page_is_drawn_small_enough_and_a_refused_link_leaves_it() {

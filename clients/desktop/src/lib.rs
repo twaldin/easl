@@ -31,6 +31,8 @@ pub use transport::{
 };
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
+#[cfg(all(windows, feature = "viewer"))]
+pub use transport::JobProcess;
 #[cfg(feature = "viewer")]
 pub use transport::{CodeAnswer, CodeHost, file_url, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble};
 #[cfg(feature = "viewer")]

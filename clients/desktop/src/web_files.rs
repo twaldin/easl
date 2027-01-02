@@ -89,7 +89,25 @@ fn place(file: &fs::File, _: &Path) -> io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_vec(path).into())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// In the form that `fs::canonicalize` gives, which the root that it is compared with has.
+#[cfg(windows)]
+fn place(file: &fs::File, _: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is open, and the buffer has the length that is given.
+        let length = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0) } as usize;
+        match length {
+            0 => return Err(io::Error::last_os_error()),
+            // A buffer that is too small is answered with the length that it needs.
+            _ if length >= path.len() => path.resize(length + 1, 0),
+            _ => return Ok(std::ffi::OsString::from_wide(&path[..length]).into()),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn place(_: &fs::File, path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path)
 }
@@ -162,21 +180,35 @@ fn confined(root: &Path, path: &Path) -> Result<File, Missing> {
 /// chart an agent just drew, an image at that absolute path in a temporary directory.
 fn page_file(board: &str, root: &str, path: &str) -> Result<File, Missing> {
     let relative = path.trim_start_matches('/');
-    if relative.is_empty() || path.contains('\0') || relative.starts_with('~') {
+    // A file of Windows has no backslash in its name, and `\\server\share` would have this machine
+    // sign in to whatever server a page names.
+    if relative.is_empty() || path.contains('\0') || relative.starts_with('~') || cfg!(windows) && path.contains('\\') {
         return Err(Missing::Refused);
     }
     let root = real_root(board, root)?;
-    let found = confined(&root, Path::new(relative)).or_else(|error| confined(&root, Path::new(path)).map_err(|_| error));
-    if found.is_ok() || !image(Path::new(path)) {
+    let found = confined(&root, Path::new(relative));
+    let Some(whole) = whole(path) else { return found };
+    let found = found.or_else(|error| confined(&root, whole).map_err(|_| error));
+    if found.is_ok() || !image(whole) {
         return found;
     }
-    let Ok((file, place)) = opened(Path::new(path)) else { return found };
+    let Ok((file, place)) = opened(whole) else { return found };
     let temporary = [env::temp_dir(), "/tmp".into(), "/var/tmp".into()];
     if !image(&place) || !temporary.iter().any(|dir| fs::canonicalize(dir).is_ok_and(|dir| place.starts_with(dir))) {
         return found;
     }
     let size = file.metadata().map_err(|_| Missing::NotFound)?.len();
     Ok(File::Disk(Arc::new(file), size))
+}
+
+/// The request path `path` as a whole path of this machine. On Windows only one on a drive is:
+/// `//server/share` is another machine's.
+fn whole(path: &str) -> Option<&Path> {
+    if !cfg!(windows) {
+        return Some(Path::new(path));
+    }
+    let path = path.strip_prefix('/').unwrap_or(path);
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic()).then(|| Path::new(path))
 }
 
 fn image(path: &Path) -> bool {
@@ -280,7 +312,7 @@ fn missing(error: PreviewError) -> Missing {
 pub(super) async fn board_file(
     link: &Link, board: &str, root: &str, path: &str, limit: u64, mut admit: impl FnMut(u64) -> bool,
 ) -> Result<File, Missing> {
-    if matches!(link, Link::Relay(_)) {
+    if !link.on_this_machine() {
         let mut bytes = Vec::new();
         let file = HostFile { board, root, path: path.trim_start_matches('/') };
         let copied = copy_host_file(link, file, limit, &mut bytes, |size, _| admit(size), |_, _| {}).await;
@@ -314,7 +346,7 @@ pub(super) async fn video_file(
         Missing::TooLarge => "Video too large",
         Missing::NoHost => "Video needs --ssh",
     };
-    if !matches!(link, Link::Relay(_)) {
+    if link.on_this_machine() {
         let path = media_file(path).ok_or("Not a file in the board's folder")?.into_owned();
         let root = root.to_owned();
         return smol::unblock(move || confined(&real_root(&root, &root)?, Path::new(&path))).await
@@ -383,8 +415,13 @@ mod tests {
         // A page may also show an image that an agent drew in a temporary directory, but no other file there.
         fs::write(dir.path().join("chart.png"), "chart").unwrap();
         let page = |path: &str| page_file(root, root, path);
-        assert!(page(dir.path().join("chart.png").to_str().unwrap()).is_ok());
-        for path in [dir.path().join("secret.mp4").to_str().unwrap(), "/etc/passwd", "/../secret.mp4"] {
+        // As the path of a request names it.
+        let request = |name: &str| {
+            let path = dir.path().join(name).to_str().unwrap().to_owned();
+            if cfg!(windows) { format!("/{}", path.replace('\\', "/")) } else { path }
+        };
+        assert!(page(&request("chart.png")).is_ok());
+        for path in [&request("secret.mp4"), "/etc/passwd", "/../secret.mp4"] {
             assert!(page(path).is_err(), "{path}");
         }
         #[cfg(unix)]
@@ -393,6 +430,19 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("secret.mp4"), &disguised).unwrap();
             assert!(page(disguised.to_str().unwrap()).is_err(), "a link's name passed for an image");
         }
+    }
+
+    /// Opening a share would have this machine sign in to whatever server a page names.
+    #[cfg(windows)]
+    #[test]
+    fn a_page_names_no_file_of_another_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert_eq!(whole("//server/share/a.png"), None);
+        for path in ["//server/share/a.png", "/\\\\server\\share\\a.png", "/sub\\..\\a.png", "/??/UNC/server/share/a.png"] {
+            assert!(page_file(root, root, path).is_err(), "{path}");
+        }
+        assert_eq!(whole("/C:/Temp/a.png"), Some(Path::new("C:/Temp/a.png")));
     }
 
     #[cfg(unix)]

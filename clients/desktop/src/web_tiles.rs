@@ -5,7 +5,7 @@ use super::board_picture::Lent;
 use super::board_tabs::BoardKey;
 use super::browser_tiles::{Browsers, Opening};
 use super::file_open::CODE;
-use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
+use super::web_engine::{DRAWN, Engine, Fault};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Scroller, Source, Start, Wires};
 use super::web_pictures::{Kept, Store, Taken};
@@ -299,7 +299,6 @@ fn still_scale(object: &BoardObject, size: [f64; 2], scale: f64, display: f32) -
 pub(super) fn trouble(fault: &Fault) -> SharedString {
     match fault {
         Fault::NoBrowser => NEEDS_BROWSER.into(),
-        Fault::Unsupported => "Snapshot unavailable".into(),
         Fault::Gone => "Page stopped".into(),
         Fault::Slow => "Page not responding".into(),
         Fault::Refused(reason) => reason.clone().into(),
@@ -426,7 +425,7 @@ impl WebTiles {
     /// Whether this viewer draws pages and videos itself, sharp at every zoom. It asks a Mac app
     /// for snapshots only once it knows that there is no browser here.
     pub(super) fn draws(&self) -> bool {
-        SUPPORTED && self.absent.is_none()
+        self.absent.is_none()
     }
 
     /// What this viewer shows of the tile, or None for the Mac app's snapshot. `scale` is the density
@@ -435,7 +434,7 @@ impl WebTiles {
         if let Some((image, label)) = self.pictured.get(&object.id) {
             return Some(Art::Local(image.clone(), label.clone()));
         }
-        if !SUPPORTED || object.problem().is_some() {
+        if object.problem().is_some() {
             return None;
         }
         if let Some(live) = self.live.iter().chain(&self.ending).find(|live| live.id == object.id) {
@@ -1217,7 +1216,7 @@ impl Viewer {
     /// Has the pages run that the user can go to next: those in view, nearest to its middle first, or from an
     /// overview those that a zoom in can end at.
     fn warm_pages(&mut self, viewport: Frame, window: &mut Window, cx: &mut Context<Self>) {
-        if !SUPPORTED || self.web.absent.is_some() || !matches!(self.availability, Availability::Live) {
+        if self.web.absent.is_some() || !matches!(self.availability, Availability::Live) {
             return;
         }
         match &self.web.hover {
@@ -1430,7 +1429,7 @@ impl Viewer {
     /// A press inside an HTML tile goes into its page, and selects the tile. So does one in a selected
     /// video. Whether it opened one now.
     pub(super) fn web_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !SUPPORTED || event.button != MouseButton::Left || event.modifiers.shift || self.space_down || self.drawer
+        if event.button != MouseButton::Left || event.modifiers.shift || self.space_down || self.drawer
             || self.tool != Tool::Select
         {
             return false;
@@ -1455,7 +1454,7 @@ impl Viewer {
     pub(super) fn web_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let viewport = self.viewport(window);
         let Some(object) = self.scene.as_ref().zip(self.selection.single()).and_then(|(scene, id)| scene.object(id)) else { return false };
-        if !SUPPORTED || !self.page_body(object).is_some_and(|body| body.intersects(viewport)) {
+        if !self.page_body(object).is_some_and(|body| body.intersects(viewport)) {
             return false;
         }
         let id = object.id.clone();
@@ -1506,7 +1505,7 @@ impl Viewer {
     }
 
     pub(super) fn prepare_web(&mut self, id: &str, viewport: Frame, window: &mut Window, cx: &mut Context<Self>) {
-        if !SUPPORTED || self.web.absent.is_some() {
+        if self.web.absent.is_some() {
             return;
         }
         if self.running(id).is_none() {
@@ -1526,10 +1525,10 @@ impl Viewer {
 
     /// Has the page at `at` run once the pointer has been over its tile for a moment, if `free` to.
     pub(super) fn web_hover(&mut self, at: [f64; 2], free: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if SUPPORTED && free && self.camera.zoom() < BODY_ZOOM {
+        if free && self.camera.zoom() < BODY_ZOOM {
             self.near_pointer(window, cx);
         }
-        let Some(object) = (if SUPPORTED && free { self.page_under(at) } else { None }) else {
+        let Some(object) = (if free { self.page_under(at) } else { None }) else {
             if self.web.hover.take().is_some_and(|(_, waits)| waits.is_some()) {
                 // The others waited for it.
                 cx.notify();
@@ -1568,7 +1567,7 @@ impl Viewer {
 
     /// Has a page run that a turn of the wheel may scroll, for the turn to go to it.
     pub(super) fn web_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !SUPPORTED || self.tool == Tool::Move || self.space_down || !self.terminals.chooses_scroll(event) {
+        if self.tool == Tool::Move || self.space_down || !self.terminals.chooses_scroll(event) {
             return;
         }
         let at = xy(event.position);
@@ -1792,7 +1791,6 @@ mod tests {
         Drawn { rev: 1, key, image: Some(image), whole: true, size: [1., 1.], label: None, memory: Memory::default(), scrollers: Vec::new(), moves: false, plain: false }
     }
 
-    #[cfg(unix)]
     fn live(ticket: u64, place: Place, size: [f64; 2]) -> Live {
         Live {
             id: "obj_page".into(), ticket, place, rev: 1, size, zoom: 1., density: 1., control: channel::bounded(1).0, label: Some("Loading…".into()),
@@ -1826,14 +1824,12 @@ mod tests {
         assert_eq!((gone, held(&tiles)), (3, CACHE_BYTES));
     }
 
-    #[cfg(unix)]
     fn link() -> Link {
         Link::Relay(easl_desktop::Relay::command("ssh host").unwrap())
     }
 
     /// Goes to `board` in `opening`, and whether its page shows a picture there, and is still to be
-    /// drawn. Where [`SUPPORTED`] is not set, no page ever is.
-    #[cfg(unix)]
+    /// drawn.
     fn visit(tiles: &mut WebTiles, board: &str, opening: &str) -> (bool, bool) {
         let scene = json!({"board": board, "root": "/", "revision": 1, "opening": opening, "objects": [{"id": "obj_page",
             "type": "html", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"html": "<p>Hi"}}]});
@@ -1845,7 +1841,6 @@ mod tests {
         (matches!(art, Some(Art::Local(Some(_), _))), !tiles.wanted.is_empty())
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_overview_html_picture_is_already_sharp_at_reading_size() {
         let mut tiles = WebTiles::default();
@@ -1868,7 +1863,6 @@ mod tests {
         assert!(!tiles.waits(&object.id), "zooming in asked for a sharper copy of the same page");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_board_that_the_user_comes_back_to_shows_its_pages_until_they_are_drawn_again() {
         let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. }, 1.);
@@ -1933,7 +1927,6 @@ mod tests {
         assert_eq!((gone, tiles.left.len()), (1, 1));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_board_opens_with_the_pictures_of_the_last_time_until_its_pages_draw() {
         let [here, there] = ["a", "b"].map(|board| BoardKey::new(link(), board.into()).viewport_id());
@@ -1967,7 +1960,6 @@ mod tests {
         assert_eq!(visit(&mut tiles, "a", "one"), (false, true), "the page of another board");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_page_that_is_not_done_in_time_is_drawn_again_some_times_before_it_says_so() {
         let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. }, 1.);
@@ -2000,7 +1992,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_page_that_can_change_by_itself_is_drawn_again_less_and_less_often_until_it_did() {
         let size = [398., 272.];
@@ -2032,7 +2023,6 @@ mod tests {
         assert!(tiles.renewal().is_none(), "it is out of view");
     }
 
-    #[cfg(unix)]
     #[test]
     fn pictures_of_boards_that_were_left_make_room_first() {
         let (mut tiles, mut gone) = (WebTiles::default(), 0);
