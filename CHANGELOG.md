@@ -2,6 +2,14 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.27
+
+**Added**
+- Set `promptAppearance.edge` to `top` to move the Prompt and its native mod controls below the drawing toolbar. The tile bar stays at the bottom, and the Prompt moves back there if the window is too short.
+
+**Fixed**
+- In small windows, scroll through the `@` matches with a wheel or the arrow keys. A refused send shows why and keeps the draft.
+
 ## desktop-v0.3.26
 
 **Added**
