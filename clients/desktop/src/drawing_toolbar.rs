@@ -113,7 +113,7 @@ impl Viewer {
 
     /// How far down `viewport` the toolbar reaches, also while a dialog hides it.
     pub(super) fn toolbar_bottom(&self, viewport: Frame) -> f64 {
-        let bar = Layout::new(viewport, self.chrome_text(), true, false);
+        let bar = Layout::new(viewport, self.chrome_text(), true, self.styles_apply());
         if self.hide_board_chrome || self.mod_replaces_tools(viewport) || !bar.fits(viewport) { 0. } else { bar.bottom() - viewport.y }
     }
 

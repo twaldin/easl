@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.30
+
+**Fixed**
+- Crowded status bubbles turn into pills rather than covering the drawing tools or the pills already there.
+
 ## desktop-v0.3.29
 
 **Fixed**
