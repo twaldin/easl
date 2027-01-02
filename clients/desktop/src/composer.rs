@@ -65,6 +65,11 @@ const MENTION_PASTE_PENDING: &str = "Mentions are being pasted into the terminal
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(super) enum Dock {
+    Top(f64),
+    Bottom { footer: f64, bar: Option<Div> },
+}
+
 /// A board object the mention picker can stage.
 #[derive(Clone, Debug)]
 pub(super) struct Item {
@@ -2188,19 +2193,18 @@ impl Composer {
     }
 
     pub(super) fn render(
-        &self, viewer: &super::Viewer, footer: f64, [left, right]: [f32; 2], canvas_height: Pixels, top: Option<f64>, above: Option<Div>,
-        cx: &Context<super::Viewer>,
+        &self, viewer: &super::Viewer, [left, right]: [f32; 2], canvas_height: Pixels, dock: Dock, cx: &Context<super::Viewer>,
     ) -> Div {
         let chrome = viewer.chrome_text();
         let appearance = crate::settings::get().prompt_appearance;
-        let top_pinned = top.is_some();
+        let top_pinned = matches!(&dock, Dock::Top(_));
         let picking = self.focused && self.picker_open();
         let listing = self.target_list.is_some();
         let mod_row = viewer.mod_prompt(cx);
         let mod_height = mod_row.as_ref().map_or(0., |(height, _)| f64::from(*height));
         let asks = self.first_asking();
         let ask_height = asks.map_or(px(0.), |_| chrome.px(ASKING) + px(ASKING_GAP));
-        let tabs = if above.is_some() { viewer.tile_bar_height(None, true) } else { 0. };
+        let tabs = if matches!(&dock, Dock::Bottom { bar: Some(_), .. }) { viewer.tile_bar_height(None, true) } else { 0. };
         let fixed = px((mod_height + tabs) as f32 + 36.) + chrome.px(TO) + ask_height;
         let picker_unit = chrome.px(super::LIST_ROW) + px(4.);
         let picker_capacity = if picking {
@@ -2265,9 +2269,12 @@ impl Composer {
             if top_pinned && changed { cx.on_next_frame(window, |_, _, cx| cx.notify()); }
         });
         let room = (canvas_height - px((self.height(None, chrome) + mod_height) as f32 + 20.)).max(list_min);
-        let dock = div().absolute().left(px(left)).right(px(right)).px_3();
-        let dock = if let Some(top) = top { dock.top(super::pixels(top)).pt_3() } else { dock.bottom(px(footer as f32)).pb_3() };
-        dock
+        let slot = div().absolute().left(px(left)).right(px(right)).px_3();
+        let (slot, bar) = match dock {
+            Dock::Top(top) => (slot.top(super::pixels(top)).pt_3(), None),
+            Dock::Bottom { footer, bar } => (slot.bottom(px(footer as f32)).pb_3(), bar),
+        };
+        slot
             .flex()
             .justify_center()
             .child(panel)
@@ -2275,10 +2282,10 @@ impl Composer {
                 .absolute()
                 .inset_0())
             // Under the list of terminals, which covers it.
-            .children(above.map(|bar| div().absolute().left_0().right_0().bottom(relative(1.)).child(bar)))
+            .children(bar.map(|bar| div().absolute().left_0().right_0().bottom(relative(1.)).child(bar)))
             .children(self.target_list.as_ref().map(|list| {
                 let list_dock = div().absolute().left_0().right_0().px_3();
-                let list_dock = if top.is_some() { list_dock.top(relative(1.)).pt(px(8.)) } else { list_dock.bottom(relative(1.)).pb(px(8.)) };
+                let list_dock = if top_pinned { list_dock.top(relative(1.)).pt(px(8.)) } else { list_dock.bottom(relative(1.)).pb(px(8.)) };
                 list_dock.flex().justify_center().child(self.terminal_list(list, viewer, room, chrome, cx)
                     .children(top_pinned.then(|| viewer.cover_mod_buttons())))
             }))
@@ -2296,7 +2303,7 @@ impl Composer {
         let shown = |id: &str| scene.and_then(|scene| scene.terminal(id));
         let several = targets.len() > 1;
         let pill = |id: &str, typing: bool| shown(id).map(|object| {
-            self.pill(object, typing, several && !typing, viewer, preview_height, chrome, cx)
+            self.pill(object, typing, several && !typing, viewer, preview_height, cx)
         });
         let lead = if count == 0 {
             match viewer.shortcuts.display(Action::NewTerminal) {
@@ -2357,9 +2364,10 @@ impl Composer {
 
     /// A terminal on the "To" line. One that is `typing` has the keys while prompts go elsewhere.
     fn pill(
-        &self, object: &BoardObject, typing: bool, removable: bool, viewer: &super::Viewer, preview_height: Option<Pixels>, chrome: ChromeTextSize,
+        &self, object: &BoardObject, typing: bool, removable: bool, viewer: &super::Viewer, preview_height: Option<Pixels>,
         cx: &Context<super::Viewer>,
     ) -> gpui::Stateful<Div> {
+        let chrome = viewer.chrome_text();
         let choice = Choice::of(object, viewer);
         let [clicked, hovered, removed] = [(); 3].map(|()| object.id.clone());
         let name = gpui::SharedString::from(choice.name.clone());

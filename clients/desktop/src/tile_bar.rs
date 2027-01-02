@@ -1,4 +1,5 @@
 //! The tile bar: one tick per tile in reading order, which steps through the board like slides.
+use super::composer::Dock;
 use super::shortcuts_config::Action;
 use super::style::{floating, floating_bar, icon_button};
 use super::{Viewer, app_menu, attention, get_around::is_tile, icons, nav_history, pixels, terminal_view};
@@ -239,13 +240,13 @@ impl Viewer {
             self.tile_bar.hover = None;
         }
         if prompt && top.is_none() {
-            return Some(self.composer.render(self, footer, beside, pixels(viewport.h), None, bar, cx));
+            return Some(self.composer.render(self, beside, pixels(viewport.h), Dock::Bottom { footer, bar }, cx));
         }
         let [left, right] = beside;
         let bar = bar.map(|bar| div().absolute().bottom(pixels(footer)).left(px(left)).right(px(right)).child(bar));
         if let Some(top) = top {
             let room = viewport.y + viewport.h - top - self.tile_bar_height(None, false);
-            let prompt = self.composer.render(self, footer, beside, pixels(room.max(0.)), Some(top), None, cx);
+            let prompt = self.composer.render(self, beside, pixels(room.max(0.)), Dock::Top(top), cx);
             return Some(div().absolute().inset_0().children(bar).child(prompt));
         }
         bar

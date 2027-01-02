@@ -68,10 +68,10 @@ impl Viewer {
             if authority.ask.try_send(ask).is_err() {
                 self.edits.notice = Some("Mods are busy. Try again.".into());
                 cx.notify();
-            } else if let Some(name) = stopped {
-                if let Some(latch) = authority.active.remove(&name).and_then(|latch| latch.upgrade()) {
-                    latch.set(true);
-                }
+            } else if let Some(name) = stopped
+                && let Some(latch) = authority.active.remove(&name).and_then(|latch| latch.upgrade())
+            {
+                latch.set(true);
             }
         });
     }
