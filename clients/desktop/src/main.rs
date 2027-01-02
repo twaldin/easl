@@ -1,3 +1,4 @@
+mod agent_guide;
 mod answering;
 mod clipboard;
 mod daemon_spawn;
@@ -191,18 +192,28 @@ fn main() -> ExitCode {
         eprintln!("easl-desktop: {problem}");
         return ExitCode::FAILURE;
     }
-    let alone = launch.no_recent || matches!(launch.source, Source::Reply(_));
+    let snapshot = matches!(launch.source, Source::Reply(_));
+    let alone = launch.no_recent || snapshot;
+    let config_dir = if snapshot { None } else { viewer::config_dir() };
     #[cfg(unix)]
-    let instance = match viewer::config_dir().filter(|_| !alone) {
+    let instance = match config_dir.as_ref().filter(|_| !alone) {
         None => None,
         Some(dir) => {
             let token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|token| !token.is_empty());
-            match instance::claim(&dir, &instance::name(), &args, token) {
+            match instance::claim(dir, &instance::name(), &args, token) {
                 instance::Claim::First(instance) => instance,
                 instance::Claim::Running => return ExitCode::SUCCESS,
             }
         }
     };
+    if let Some(dir) = config_dir {
+        smol::unblock(move || {
+            if let Err(error) = agent_guide::install(&dir) {
+                eprintln!("easl-desktop: could not write agent guide in {}: {error}", dir.display());
+            }
+        })
+        .detach();
+    }
     // The next version finds the tabs again, unless this window kept nothing.
     let next = if alone { args } else { Vec::new() };
     let platform = gpui_platform::current_platform(false);
