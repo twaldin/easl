@@ -220,25 +220,25 @@ fn entries(scene: &Scene) -> (Vec<Entry>, Vec<u32>, Vec<String>) {
 /// that ends `Μαΐου` follows the `ι` and the two marks that `ΐ` folds to, and starts no word.
 /// `shared` says whether the title of a group it is a member of, or its asker or model, holds the
 /// query's word of an index.
-fn rank(entry: &Entry, query: &str, shared: impl Fn(usize) -> bool) -> Option<u8> {
+fn rank(entry: &Entry, query: &str, shared: impl Fn(usize) -> bool) -> Option<i8> {
     let title = entry.title.as_str();
     if title == query {
-        return Some(0);
+        return Some(-1);
     }
     if title.starts_with(query) {
-        return Some(1);
+        return Some(0);
     }
     if starts_word(title, query) {
-        return Some(2);
+        return Some(1);
     }
     let words = query.split_whitespace();
     if words.clone().all(|word| title.contains(word)) {
-        return Some(3);
+        return Some(2);
     }
     words
         .enumerate()
         .all(|(index, word)| title.contains(word) || shared(index) || entry.text.contains(word))
-        .then_some(4)
+        .then_some(3)
 }
 
 /// Find's ranks for a mention query: 0 title prefix, 1 a word in the title, 2 every query word in
@@ -461,7 +461,7 @@ impl Find {
             let askers = self.askers.iter();
             askers.map(|text| held_words(text, &query)).collect()
         };
-        let mut ranked: Vec<(u8, usize)> = self
+        let mut ranked: Vec<_> = self
             .entries
             .iter()
             .enumerate()
@@ -2587,7 +2587,7 @@ mod tests {
         // The rank of each object that matches, by its ID.
         let ranks = |find: &Find, query: &str| {
             let query = fold(query);
-            let mut ranks: Vec<(&str, u8)> = scene
+            let mut ranks: Vec<_> = scene
                 .objects
                 .iter()
                 .zip(&find.entries)
