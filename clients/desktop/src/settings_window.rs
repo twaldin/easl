@@ -816,13 +816,7 @@ impl Viewer {
             let pending = if let Some(previous) = previous { previous.await } else { Vec::new() };
             let (appearance, shortcuts, pending) = smol::unblock(move || {
                 let appearance = settings::reset_appearance(&dir, &crate::ghostty::Places::here());
-                let (appearance, pending) = match appearance {
-                    Ok(settings) if !pending.is_empty() => match settings::write(&dir, pending.clone()) {
-                        Ok(saved) => (Ok(saved), Vec::new()),
-                        Err(_) => (Ok(settings), pending),
-                    },
-                    appearance => (appearance, pending),
-                };
+                let pending = if appearance.is_ok() { Vec::new() } else { pending };
                 (appearance, shortcut_reset.write(), pending)
             }).await;
             let _ = this.update(cx, |viewer, cx| {
