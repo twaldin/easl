@@ -113,7 +113,16 @@ impl Viewer {
 
     /// How far down `viewport` the toolbar reaches, also while a dialog hides it.
     pub(super) fn toolbar_bottom(&self, viewport: Frame) -> f64 {
-        let bar = Layout::new(viewport, self.chrome_text(), true, false);
+        self.toolbar_reach(viewport, false)
+    }
+
+    /// How far down `viewport` the toolbar and any active styles bar reach.
+    pub(super) fn toolbar_with_styles_bottom(&self, viewport: Frame) -> f64 {
+        self.toolbar_reach(viewport, self.styles_apply())
+    }
+
+    fn toolbar_reach(&self, viewport: Frame, styled: bool) -> f64 {
+        let bar = Layout::new(viewport, self.chrome_text(), true, styled);
         if self.hide_board_chrome || self.mod_replaces_tools(viewport) || !bar.fits(viewport) { 0. } else { bar.bottom() - viewport.y }
     }
 
@@ -403,6 +412,24 @@ mod tests {
                     assert_eq!(viewer.read(cx).drawing_style.fill, expected);
                 }).unwrap();
             }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn toolbar_with_styles_bottom_clears_styles_when_drawing_tool_active() {
+        super::super::tests::with_keyboard_board(serde_json::json!([]), |cx, handle| {
+            handle.update(cx, |viewer, window, _| {
+                let viewport = viewer.viewport(window);
+                let plain = viewer.toolbar_bottom(viewport);
+                assert_eq!(viewer.toolbar_with_styles_bottom(viewport), plain);
+                viewer.tool = Tool::Shape(super::super::ShapeTool::Rect);
+                let with_styles = viewer.toolbar_with_styles_bottom(viewport);
+                let styles = Layout::new(viewport, viewer.chrome_text(), true, true).styles.unwrap();
+                assert_eq!(viewer.toolbar_bottom(viewport), plain);
+                assert!(with_styles >= styles.y + styles.h - viewport.y);
+                assert!(with_styles > plain);
+            }).unwrap();
         });
     }
 }
