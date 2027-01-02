@@ -214,29 +214,31 @@ fn entries(scene: &Scene) -> (Vec<Entry>, Vec<u32>, Vec<String>) {
     (entries, groups, askers.held)
 }
 
-/// How well the object of `entry` matches `query`, folded, trimmed, and not empty: 0 where its
-/// title starts with the query, 1 where a word in its title does, 2 where its title holds each
-/// word of the query, and 3 where the rest of what it says holds those its title does not. A word
+/// How well the object of `entry` matches `query`, folded, trimmed, and not empty: exact title,
+/// title prefix, word prefix, all words in the title, then matches outside the title. A word
 /// starts where no letter or digit comes before it, past the marks that combine with one: the `ου`
 /// that ends `Μαΐου` follows the `ι` and the two marks that `ΐ` folds to, and starts no word.
 /// `shared` says whether the title of a group it is a member of, or its asker or model, holds the
 /// query's word of an index.
 fn rank(entry: &Entry, query: &str, shared: impl Fn(usize) -> bool) -> Option<u8> {
     let title = entry.title.as_str();
-    if title.starts_with(query) {
+    if title == query {
         return Some(0);
     }
-    if starts_word(title, query) {
+    if title.starts_with(query) {
         return Some(1);
+    }
+    if starts_word(title, query) {
+        return Some(2);
     }
     let words = query.split_whitespace();
     if words.clone().all(|word| title.contains(word)) {
-        return Some(2);
+        return Some(3);
     }
     words
         .enumerate()
         .all(|(index, word)| title.contains(word) || shared(index) || entry.text.contains(word))
-        .then_some(3)
+        .then_some(4)
 }
 
 /// Find's ranks for a mention query: 0 title prefix, 1 a word in the title, 2 every query word in
@@ -1363,6 +1365,28 @@ mod tests {
             next.opening = old.opening.clone();
             next.epoch = old.epoch;
             viewer.install(next, viewer.viewport(window));
+        }
+
+        #[test]
+        fn find_enter_prefers_an_exact_title_over_an_earlier_prefix() {
+            let prefix = object("obj_wifi", "note", [0., 0.], json!({"title":"Home Wi-Fi"}));
+            let exact = object("obj_home", "note", [900., 200.], json!({"title":"Home"}));
+            with_keyboard_board(json!([prefix, exact]), |cx, handle| {
+                handle.update(cx, |viewer, window, cx| {
+                    for (query, id) in [
+                        ("Hom", "obj_wifi"),
+                        ("Home", "obj_home"),
+                        ("  HOME ", "obj_home"),
+                    ] {
+                        viewer.open_find(window, cx);
+                        assert!(viewer.find_text(None, query));
+                        let scene = viewer.scene.as_ref().unwrap();
+                        assert_eq!(viewer.find.as_ref().unwrap().current(scene).unwrap().id, id);
+                        press_viewer_key(viewer, window, cx, "enter");
+                        assert_eq!(viewer.selection.single(), Some(id));
+                    }
+                }).unwrap();
+            });
         }
 
         #[test]

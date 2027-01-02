@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.24
+
+**Fixed**
+- Find ranks exact tile titles above longer titles, so Enter jumps to `Home` instead of `Home Wi-Fi`.
+
 ## desktop-v0.3.23
 
 **Fixed**
