@@ -2071,7 +2071,7 @@ impl Composer {
                 self.notice = Some("An answer takes no mentions. The draft was kept.".into());
                 return Err(());
             }
-            if self.managed_command(self.input.text(), self.targets.iter()) {
+            if omp_command(self.input.text()) && self.targets.iter().any(|id| self.managed_target(id)) {
                 self.notice = Some(COMMAND_MENTIONS.into());
                 return Err(());
             }
@@ -2171,23 +2171,23 @@ impl Composer {
         self.ready_to_send()?;
         let submitted = Rc::clone(self.status[&self.board].retry.as_ref().expect("retry ledger"));
         let mut ledger = submitted.borrow_mut();
-        if !ledger.draft.tokens.is_empty() && self.managed_command(
-            &ledger.draft.text,
-            ledger.targets.iter().filter(|(_, state)| matches!(state, TargetState::Refused { retryable: true, .. })).map(|(id, _)| id),
-        ) {
-            let status = self.status.get_mut(&self.board).expect("retry status");
-            status.retry = None;
-            status.phase = Phase::NotDelivered { detail: COMMAND_MENTIONS.into() };
+        let command = !ledger.draft.tokens.is_empty() && omp_command(&ledger.draft.text);
+        let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (id, state))| {
+            if !matches!(state, TargetState::Refused { retryable: true, .. }) {
+                return None;
+            }
+            if command && self.managed_target(id) {
+                *state = TargetState::Refused { detail: COMMAND_MENTIONS.into(), retryable: false };
+                return None;
+            }
+            *state = TargetState::Pending;
+            Some(index)
+        }).collect();
+        if targets.is_empty() {
+            self.submitted = Some(Rc::clone(&submitted));
+            self.finish_batch(&mut ledger, false);
             return Err(());
         }
-        let targets: Vec<_> = ledger.targets.iter_mut().enumerate().filter_map(|(index, (_, state))| {
-            if matches!(state, TargetState::Refused { retryable: true, .. }) {
-                *state = TargetState::Pending;
-                Some(index)
-            } else {
-                None
-            }
-        }).collect();
         let lineage = ledger.id;
         if std::mem::take(&mut ledger.restored) {
             if let Some(live) = &mut self.live {
@@ -3132,27 +3132,26 @@ impl Composer {
         }
     }
 
-    fn managed_command<'a>(&self, text: &str, mut targets: impl Iterator<Item = &'a String>) -> bool {
-        omp_command(text)
-            && targets.any(|id| self.asks(id).is_none() && self.items.iter().any(|item| item.id == *id && item.managed_omp))
+    fn managed_target(&self, id: &str) -> bool {
+        self.asks(id).is_none() && self.items.iter().any(|item| item.id == id && item.managed_omp)
     }
 
     fn dispatch_calls(&mut self, epoch: Option<&str>) -> Vec<Call> {
-        let Some(approved) = &self.approved else {
+        let Some(approved) = self.approved.take() else {
             return Vec::new();
         };
-        let ledger = self.submitted.as_ref().expect("approved draft").borrow();
-        let saved = &ledger.draft;
-        if !saved.tokens.is_empty() && self.managed_command(&saved.text, approved.targets.iter().map(|&index| &ledger.targets[index].0)) {
-            drop(ledger);
-            self.fail_before_dispatch(COMMAND_MENTIONS, false);
-            return Vec::new();
-        }
-        let approved = self.approved.take().expect("approved targets");
+        let handle = Rc::clone(self.submitted.as_ref().expect("approved draft"));
+        let mut ledger = handle.borrow_mut();
+        let Submission { draft: saved, targets, .. } = &mut *ledger;
+        let command = !saved.tokens.is_empty() && omp_command(&saved.text);
         let text = numbered(&saved.text);
         let mut calls = Vec::with_capacity(approved.targets.len());
         for index in approved.targets {
-            let target = &ledger.targets[index].0;
+            let (target, state) = &mut targets[index];
+            if command && self.managed_target(target) {
+                *state = TargetState::Refused { detail: COMMAND_MENTIONS.into(), retryable: false };
+                continue;
+            }
             let submission = epoch.map(|_| submission_id());
             let item = self.items.iter().find(|item| item.id == *target);
             // An agent that waits takes the text as its answer, alone.
@@ -3201,6 +3200,9 @@ impl Composer {
                 written: if writes { saved.tokens.clone() } else { Vec::new() },
             });
         }
+        if calls.is_empty() {
+            self.finish_batch(&mut ledger, false);
+        }
         calls
     }
 
@@ -3222,7 +3224,7 @@ impl Composer {
                 let epoch = value.get("promptEpoch").and_then(Value::as_str).unwrap_or("");
                 if epoch.is_empty() || epoch.chars().count() > 80 {
                     self.fail_before_dispatch(
-                        "Update easl before sending prompts safely (agent.prompt was not sent).", true,
+                        "Update easl before sending prompts safely (agent.prompt was not sent).",
                     );
                     return Vec::new();
                 }
@@ -3232,16 +3234,12 @@ impl Composer {
                 self.dispatch_calls(None)
             }
             Err(Fault::Unsent) => {
-                self.fail_before_dispatch("Not connected. The prompt was not sent.", true);
+                self.fail_before_dispatch("Not connected. The prompt was not sent.");
                 Vec::new()
             }
-            Err(Fault::CommandMentions) => {
-                self.fail_before_dispatch(COMMAND_MENTIONS, false);
-                Vec::new()
-            }
-            Err(Fault::Lost) | Err(Fault::Refused { .. }) => {
+            Err(Fault::Lost | Fault::Refused { .. } | Fault::CommandMentions) => {
                 self.fail_before_dispatch(
-                    "Could not confirm safe prompt delivery (agent.prompt was not sent).", true,
+                    "Could not confirm safe prompt delivery (agent.prompt was not sent).",
                 );
                 Vec::new()
             }
@@ -3446,14 +3444,14 @@ impl Composer {
         });
     }
 
-    fn fail_before_dispatch(&mut self, detail: &str, retryable: bool) {
+    fn fail_before_dispatch(&mut self, detail: &str) {
         let approved = self.approved.take().expect("approved targets");
         let handle = Rc::clone(self.submitted.as_ref().expect("approved ledger"));
         let mut ledger = handle.borrow_mut();
         for target in approved.targets {
-            ledger.targets[target].1 = TargetState::Refused { detail: detail.into(), retryable };
+            ledger.targets[target].1 = TargetState::Refused { detail: detail.into(), retryable: true };
         }
-        self.report(&ledger, Phase::NotDelivered { detail: detail.into() }, retryable);
+        self.report(&ledger, Phase::NotDelivered { detail: detail.into() }, true);
         ledger.restored = true;
         self.restore(Restoring { saved: ledger.draft.clone(), batch: Some(ledger.id) });
         self.submitted = None;

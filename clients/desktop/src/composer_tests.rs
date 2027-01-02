@@ -698,6 +698,8 @@ fn owner_scene(props: serde_json::Value) -> super::Scene {
         {"id": "obj_owner", "type": "terminal", "rev": 1, "z": 1,
          "frame": {"x": 0, "y": 100, "w": 120, "h": 80},
          "props": props},
+        {"id": "obj_other", "type": "terminal", "rev": 1, "z": 1,
+         "frame": {"x": 130, "y": 100, "w": 120, "h": 80}, "props": {"command": ["bash"]}},
     ]});
     super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
 }
@@ -779,6 +781,67 @@ fn a_closed_draft_cannot_send_or_retry_a_command_after_its_terminal_becomes_mana
         assert!(if previously_refused { composer.retry() } else { composer.begin() }.is_err());
         assert_eq!(composer.text(), draft);
         assert!(!composer.can_retry());
+    }
+}
+
+#[test]
+fn a_parked_receipt_does_not_resurrect_a_command_retry_for_a_managed_target() {
+    let before = owner_scene(json!({"command":["bash"]}));
+    let after = managed_owner(Some(true));
+    let mut composer = owner_composer(&before);
+    composer.set_targets(&["obj_owner", "obj_other"]);
+    composer.commit_text(None, "/model @au");
+    composer.press(&key("enter"));
+    let (ticket, calls) = send_ready(&mut composer);
+    composer.land(ticket, calls[0].kind.clone(), Err(Fault::Unsent));
+    composer.land(ticket, calls[1].kind.clone(), Err(Fault::Lost));
+    let original = host("mixed");
+    composer.park(ticket, original.clone(), 1);
+    assert!(composer.can_retry());
+
+    composer.clear_status();
+    composer.close();
+    composer.sync_scene(&after, Some("obj_owner"), None);
+    assert!(composer.retry().is_err());
+    let banner = composer.banner().unwrap();
+    assert!(banner.contains("Remove the mentions to send") && banner.contains("Delivery unknown for other targets"));
+    assert!(!composer.can_retry());
+
+    let (ticket, checks) = composer.take_resume(&original, 2).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].params["target"], "obj_other");
+    composer.land(ticket, checks[0].kind.clone(), Ok(json!({"delivery":"message", "message":"msg_once"})));
+    assert!(!composer.can_retry());
+    assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
+}
+
+#[test]
+fn retry_keeps_other_refused_targets_when_one_becomes_managed() {
+    for before_epoch in [false, true] {
+        let before = owner_scene(json!({"command":["bash"]}));
+        let after = managed_owner(Some(true));
+        let mut composer = owner_composer(&before);
+        composer.set_targets(&["obj_owner", "obj_other"]);
+        composer.commit_text(None, "/model @au");
+        composer.press(&key("enter"));
+        let (ticket, calls) = send_ready(&mut composer);
+        for call in calls {
+            composer.land(ticket, call.kind, Err(Fault::Unsent));
+        }
+        composer.close();
+        if !before_epoch {
+            composer.sync_scene(&after, Some("obj_owner"), None);
+        }
+        let (ticket, _) = composer.retry().unwrap();
+        if before_epoch {
+            composer.sync_scene(&after, Some("obj_owner"), None);
+        }
+        let calls = composer.land(ticket, CallKind::Epoch, Ok(json!({"promptEpoch":"epoch-2"})));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["target"], "obj_other");
+        composer.land(ticket, calls[0].kind.clone(), Ok(json!({"delivery":"message","message":"msg_other"})));
+        assert!(!composer.can_retry());
+        assert!(composer.banner().unwrap().contains("Remove the mentions to send"));
     }
 }
 
