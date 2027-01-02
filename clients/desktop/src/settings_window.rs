@@ -813,12 +813,17 @@ impl Viewer {
         let revision = self.setting_write_revision;
         let previous = self.setting_write.take();
         self.setting_write = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let (appearance, shortcuts) = smol::unblock(move || {
+            let pending = if let Some(previous) = previous { previous.await } else { Vec::new() };
+            let (appearance, shortcuts, pending) = smol::unblock(move || {
                 let appearance = settings::reset_appearance(&dir, &crate::ghostty::Places::here());
-                (appearance, shortcut_reset.write())
+                let (appearance, pending) = match appearance {
+                    Ok(settings) if !pending.is_empty() => match settings::write(&dir, pending.clone()) {
+                        Ok(saved) => (Ok(saved), Vec::new()),
+                        Err(_) => (Ok(settings), pending),
+                    },
+                    appearance => (appearance, pending),
+                };
+                (appearance, shortcut_reset.write(), pending)
             }).await;
             let _ = this.update(cx, |viewer, cx| {
                 let shortcut_error = shortcuts.as_ref().err().map(|error| format!("Could not reset shortcuts: {error}"));
@@ -844,6 +849,7 @@ impl Viewer {
                 }
                 cx.notify();
             });
+            pending
         }));
         cx.notify();
     }
@@ -870,15 +876,18 @@ impl Viewer {
         let revision = self.setting_write_revision;
         let previous = self.setting_write.take();
         self.setting_write = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let (accepted, error) = smol::unblock(move || match settings::write(&dir, changes) {
-                Ok(settings) => (Some(settings), None),
-                Err(error) => {
-                    let recovered = settings::load(&dir, &crate::ghostty::Places::here()).ok()
-                        .filter(|settings| settings.recovery.is_some());
-                    if recovered.is_some() { (recovered, None) } else { (None, Some(error)) }
+            let mut pending = if let Some(previous) = previous { previous.await } else { Vec::new() };
+            pending.retain(|(path, _)| !changes.iter().any(|(changed, _)| path == changed));
+            pending.extend(changes);
+            let (accepted, error, pending) = smol::unblock(move || {
+                let work = pending.iter().filter(|(path, _)| path.first() == Some(&"workPanel")).cloned().collect();
+                match settings::write(&dir, pending) {
+                    Ok(settings) => (Some(settings), None, Vec::new()),
+                    Err(error) => {
+                        let recovered = settings::load(&dir, &crate::ghostty::Places::here()).ok()
+                            .filter(|settings| settings.recovery.is_some());
+                        if recovered.is_some() { (recovered, None, Vec::new()) } else { (None, Some(error), work) }
+                    }
                 }
             }).await;
             let _ = this.update(cx, |viewer, cx| {
@@ -897,6 +906,7 @@ impl Viewer {
                     cx.notify();
                 }
             });
+            pending
         }));
         cx.notify();
     }

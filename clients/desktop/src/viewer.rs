@@ -393,7 +393,7 @@ pub(crate) struct Viewer {
     preferences_pending: Option<smol::channel::Receiver<()>>,
     preference_write: Option<smol::Task<()>>,
     settings_window: Option<settings_window::SettingsWindow>,
-    setting_write: Option<Task<()>>,
+    setting_write: Option<Task<Vec<settings::Change>>>,
     setting_write_revision: u64,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.

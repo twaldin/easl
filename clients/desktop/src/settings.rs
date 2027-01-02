@@ -514,12 +514,13 @@ pub(crate) fn read_config(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>
 }
 
 pub(crate) fn config_lock(path: &Path) -> io::Result<fs::File> {
-    // Opening an existing lock without write access also avoids retriggering the settings watcher.
+    // On NFS an exclusive flock needs a writable file descriptor.
     let mut options = config_open_options();
+    options.write(true);
     let lock = match options.open(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(path.parent().unwrap())?;
-            options.write(true).create(true).truncate(false).open(path)?
+            options.create(true).truncate(false).open(path)?
         }
         result => result?,
     };
@@ -850,16 +851,42 @@ pub(crate) fn watch(dir: PathBuf) -> smol::channel::Receiver<()> {
             if n <= 0 || changed.is_closed() {
                 return;
             }
-            let _ = changed.try_send(());
+            if config_events(&events[..n as usize]) {
+                let _ = changed.try_send(());
+            }
         }
     });
     changes
+}
+
+#[cfg(target_os = "linux")]
+fn config_events(mut events: &[u8]) -> bool {
+    while let Some((header, rest)) = events.split_at_checked(size_of::<libc::inotify_event>()) {
+        let len = u32::from_ne_bytes(header[12..16].try_into().unwrap()) as usize;
+        let Some((name, next)) = rest.split_at_checked(len) else { break };
+        // Opening the existing lock for flock can report CLOSE_WRITE without a settings change.
+        if !name.starts_with(b"settings.lock\0") && !name.starts_with(b"shortcuts.lock\0") {
+            return true;
+        }
+        events = next;
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_reopened_configuration_lock_can_take_an_exclusive_nfs_lock() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.lock");
+        drop(config_lock(&path).unwrap());
+        let mut second = config_lock(&path).unwrap();
+        second.write_all(b"locked").unwrap();
+    }
 
     #[test]
     fn a_change_keeps_every_other_key_and_a_broken_file_is_left_alone() {
