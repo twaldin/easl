@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prove on private X11 and easld that the tile bar steps through a board: a click, past both ends, a scroll that one
-Back undoes, into a group and out of it, the color of an agent that needs the user, and the card over a hovered tick.
+Back undoes, Hyper+arrows pressed, held, and from the Prompt, into a group and out of it, the color of an agent that
+needs the user, and the card over a hovered tick.
 It reads the ticks from the screen, and saves a capture of each state."""
 import argparse
 from contextlib import ExitStack
@@ -272,6 +273,52 @@ def journey(box, viewer, easld, receipt, save):
             bar.window.xdo("key", "ctrl+bracketleft")
             bar.shows("one Back goes where the scrolling began", 12, current=0)
             case("scroll_then_back")
+
+            def press(*keys):
+                bar.window.xdo("key", "--delay", 40, *(f"ctrl+alt+shift+super+{key}" for key in keys))
+
+            press("Right")
+            bar.shows("Hyper+Right goes to the next tile", 12, current=1)
+            press("Left", "Left")
+            bar.shows("Hyper+Left goes round to the last", 12, current=11)
+            press("Right")
+            bar.shows("Hyper+Right goes round to the first", 12, current=0)
+            whole = bar.window.capture().tobytes()
+            press("Down")
+            bar.shows("Hyper+Down stays on the tile", 12, current=0)
+            bar.wait("Hyper+Down zooms", lambda: require(bar.window.capture().tobytes() != whole, "nothing moved"))
+            bar.shot("zoomed-out")
+
+            def hold(seconds):
+                bar.window.xdo("keydown", "ctrl", "keydown", "alt", "keydown", "shift", "keydown", "super",
+                               "keydown", "Right", "sleep", seconds, "keyup", "Right",
+                               "keyup", "super", "keyup", "shift", "keyup", "alt", "keyup", "ctrl")
+
+            def moved():
+                raised = [index for index, tick in enumerate(bar.read()) if tick[2]]
+                require(len(raised) == 1 and raised[0] >= 3, f"a held key went to {raised}")
+                return raised[0]
+
+            hold(1.5)
+            reached = bar.wait("a held Hyper+Right goes on", moved)
+            bar.window.xdo("key", "ctrl+bracketleft")
+            bar.shows("one Back goes where the key went down", 12, current=0)
+            save_json(config / "settings.json", dict(settings, tileKeyRepeat="off"))
+            time.sleep(1)
+            hold(1.5)
+            bar.shows("a held key takes one step with the repeat off", 12, current=1)
+            save_json(config / "settings.json", settings)
+            bar.window.xdo("key", "ctrl+i")
+            time.sleep(.5)
+            bar.window.xdo("type", "--delay", 25, "kept")
+            press("Right")
+            bar.shows("Hyper+Right acts from the Prompt", 12, current=2)
+            bar.shot("from-the-prompt")
+            # Text in it would keep the Prompt from hiding below.
+            bar.window.xdo("key", "ctrl+i")
+            time.sleep(.5)
+            bar.window.xdo("key", "ctrl+a", "BackSpace", "Escape")
+            case("keys", held_reached=reached)
 
             report("obj_working", "working")
             report("obj_done", "working")

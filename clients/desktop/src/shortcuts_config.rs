@@ -308,9 +308,13 @@ impl Action {
 
     /// Whether its keys also act while a page has the keyboard, which no browser hands to a page.
     pub(super) fn acts_from_tile(self) -> bool {
-        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile
-            | Self::PreviousTile | Self::NextTile | Self::ZoomInToPreset | Self::ZoomOutToPreset)
+        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile) || self.goes_through_tiles()
             || MAC && self == Self::Quit
+    }
+
+    /// Whether its keys go through the tiles or their zoom levels, also as they are held.
+    pub(super) fn goes_through_tiles(self) -> bool {
+        matches!(self, Self::PreviousTile | Self::NextTile | Self::ZoomInToPreset | Self::ZoomOutToPreset)
     }
 
     /// A chord that works beside the default one: vim's keys for a step to another tile, the keys of a

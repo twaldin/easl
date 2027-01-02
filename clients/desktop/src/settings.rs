@@ -16,6 +16,7 @@ use std::{
     fs, io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, PoisonError, RwLock},
+    time::Duration,
 };
 
 const FILE: &str = "settings.json";
@@ -55,6 +56,7 @@ pub(crate) struct Settings {
     pub(crate) prompt_appearance: PromptAppearance,
     /// One tick per tile above the prompt bar, which steps through the board like slides.
     pub(crate) tile_bar: bool,
+    pub(crate) tile_key_repeat: KeyRepeat,
     pub(crate) work_panel: WorkPanel,
     pub(crate) footer: Footer,
     /// Puts new versions in this one's place by itself, unless `false`.
@@ -366,6 +368,29 @@ pub(crate) struct PromptAppearance {
 
 impl Default for PromptAppearance {
     fn default() -> Self { Self { max_width: 760, corners: None } }
+}
+
+/// How fast a held key goes on through the tiles or the zoom levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum KeyRepeat {
+    Off,
+    Slow,
+    #[default]
+    Medium,
+    Fast,
+}
+
+impl KeyRepeat {
+    /// The least time between two steps of a held key, unless it takes only one.
+    pub(crate) const fn every(self) -> Option<Duration> {
+        match self {
+            Self::Off => None,
+            Self::Slow => Some(Duration::from_millis(400)),
+            Self::Medium => Some(Duration::from_millis(200)),
+            Self::Fast => Some(Duration::from_millis(100)),
+        }
+    }
 }
 
 /// The work panel as its user arranged it. The app writes these itself.

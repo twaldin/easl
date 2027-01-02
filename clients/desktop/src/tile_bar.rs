@@ -39,6 +39,8 @@ pub(super) struct TileBar {
     lifted: bool,
     /// When scrolling last stepped, and to which tile.
     run: Option<(Instant, String)>,
+    /// When a key last went to a tile or a zoom level.
+    keyed: Option<Instant>,
 }
 
 /// The tick under the pointer.
@@ -333,7 +335,28 @@ impl Viewer {
         }
     }
 
-    /// Lands on the tile `id` as a walkthrough's step does, and leaves the keys to the board.
+    /// Does what a key asks that goes through the tiles or the zoom levels. A `held` one goes on as
+    /// fast as the settings say, and its steps are one Back.
+    pub(super) fn step_key(&mut self, action: Action, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if held && !settings::get().tile_key_repeat.every()
+            .is_some_and(|every| self.tile_bar.keyed.is_none_or(|last| now.duration_since(last) >= every))
+        {
+            return;
+        }
+        self.tile_bar.keyed = Some(now);
+        match action {
+            Action::PreviousTile if held => self.step_tile_bar(-1, true, window, cx),
+            Action::NextTile if held => self.step_tile_bar(1, true, window, cx),
+            _ => self.app_action(action, window, cx),
+        }
+        // What is held from here on joins this press.
+        if matches!(action, Action::PreviousTile | Action::NextTile) {
+            self.tile_bar.run = self.selection.single().map(|id| (now, id.to_owned()));
+        }
+    }
+
+    /// Shows all of the tile `id`, at 100% if there is room, and leaves the keys to the board.
     fn go_to_tick(&mut self, id: String, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.is_some() || self.edits.preview().is_some() || self.terminals.pointer_active()
             || self.browsers.dragging() || self.zoom_clamp.is_some()
@@ -347,9 +370,9 @@ impl Viewer {
         let viewport = self.viewport(window);
         let clear = self.clear_of_chrome(viewport);
         let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else { return };
-        let Some(destination) = scene.object(&id)
-            .and_then(|object| nav_history::present(self.camera, scene, object, clear, false))
-        else { return };
+        let Some(frame) = scene.object(&id).and_then(BoardObject::drawable_frame) else { return };
+        let mut destination = self.camera;
+        destination.fit(frame, clear);
         self.terminals.cancel_scroll(&self.browsers);
         self.glide = nav_history::Glide::new(self.camera, destination, clear);
         let joined = scrolling && self.tile_bar.run.as_ref().is_some_and(|(at, from)| {
@@ -720,6 +743,72 @@ mod tests {
                     assert_eq!((viewer.camera.zoom() * 100.).round(), percent);
                     assert_eq!(viewer.selection.single(), Some("obj_2"));
                 }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_held_key_goes_on_at_its_pace_as_one_back() {
+        let tiles: Vec<Value> = (0..5).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let at = |viewer: &Viewer| viewer.selection.single().map(str::to_owned);
+                viewer.step_key(Action::NextTile, false, window, cx);
+                viewer.step_key(Action::NextTile, true, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_0"), "a repeat came too soon");
+                for id in ["obj_1", "obj_2", "obj_3"] {
+                    viewer.tile_bar.keyed = Instant::now().checked_sub(Duration::from_millis(250));
+                    viewer.step_key(Action::NextTile, true, window, cx);
+                    assert_eq!(at(viewer).as_deref(), Some(id));
+                }
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(at(viewer), None);
+
+                // Two presses are two, however close.
+                viewer.step_key(Action::NextTile, false, window, cx);
+                viewer.step_key(Action::NextTile, false, window, cx);
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_0"));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_step_shows_all_of_a_tile_from_any_zoom() {
+        let mut tiles: Vec<Value> = (0..2).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 9000., 0., 400.)).collect();
+        tiles[1]["frame"]["h"] = json!(4000.);
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.camera.zoom_to(0.1, [0., 0.]);
+                viewer.step_tile_bar(1, false, window, cx);
+                viewer.finish_glide();
+                assert_eq!(viewer.camera.zoom(), 1.);
+                viewer.step_tile_bar(1, false, window, cx);
+                viewer.finish_glide();
+                let clear = viewer.clear_of_chrome(viewer.viewport(window));
+                let shown = viewer.camera.screen_frame(viewer.selected_frame().unwrap());
+                assert!(shown.y >= clear.y && shown.y + shown.h <= clear.y + clear.h, "{shown:?} is not in {clear:?}");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyper_arrows_act_from_the_prompt_and_keep_its_text() {
+        let tiles: Vec<Value> = (0..3).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_0");
+                viewer.composer.open();
+                viewer.camera.zoom_to(0.5, [0., 0.]);
+                press_viewer_key(viewer, window, cx, "ctrl-alt-shift-super-up");
+                assert_eq!(viewer.camera.zoom(), 0.75);
+                assert!(viewer.composer.focused());
+                press_viewer_key(viewer, window, cx, "ctrl-alt-shift-super-right");
+                assert_eq!(viewer.selection.single(), Some("obj_1"));
+                assert!(!viewer.composer.focused());
             }).unwrap();
         });
     }

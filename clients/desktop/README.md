@@ -358,6 +358,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
   "promptBar": "auto",
   "promptAppearance": { "maxWidth": 640, "corners": 6 },
   "tileBar": false,
+  "tileKeyRepeat": "medium",
   "footer": "slim",
   "updates": true
 }
@@ -389,7 +390,7 @@ Tab goes to the next tile in reading order, and Shift+Tab to the one before it, 
 
 **Tile bar** in Settings, on the Board page, puts a bar above the Prompt with one tick for each tile, group by group and then the rest, each in rows from the top. Click a tick or the arrows beside them, or scroll over the bar, to go to a tile as a slide: the arrows go round at both ends, and one Back undoes a run of scrolling. A tick has the color of what its tile needs from you, or of a working agent, and a card over it shows the tile when you hover it. In a group you entered, the bar lists only its tiles, after the group's name, which leaves the group.
 
-**View ▸ Previous Tile** and **Next Tile** take the same steps by key, also from inside a tile and with the bar off. **Zoom In to Preset** and **Zoom Out to Preset** show the selected tile at the next of 25, 50, 75, 100, 125, 150, 200, 300, and 400%; levels over 100% need **Zoom >100%**.
+**View ▸ Previous Tile** and **Next Tile** take the same steps by key, also while you type and with the bar off. Each shows the whole tile, at 100% if there is room. Hold a key to go on: **Held tile keys** in Settings, or `tileKeyRepeat`, sets `slow`, `medium`, `fast`, or `off` for one step a press, and one Back undoes all that it went. **Zoom In to Preset** and **Zoom Out to Preset** show the selected tile at the next of 25, 50, 75, 100, 125, 150, 200, 300, and 400%; levels over 100% need **Zoom >100%**.
 
 **View ▸ Allow Diagonal Board Scrolling** is off by default. Board scrolling follows the dominant axis unless you turn it on. Scrollable tiles get the gesture first and keep its momentum. Space-drag always pans freely in both directions. This choice carries across launches.
 

@@ -3657,6 +3657,15 @@ impl Viewer {
             cx.stop_propagation();
             return window.remove_window();
         }
+        // Their own chords type nothing, so they also act from a text. One that the user set might.
+        if !dialog_open
+            && self.keyboard.is_focused(window)
+            && let Some(action) = self.app_shortcut(key).filter(|action| action.goes_through_tiles())
+            && self.shortcuts.is_default(action)
+        {
+            cx.stop_propagation();
+            return self.step_key(action, held || self.answering.repeats(key), window, cx);
+        }
         if !dialog_open && !composing && self.question_text_key(event, cx) {
             return;
         }
@@ -3869,7 +3878,10 @@ impl Viewer {
                     || action == Action::Quit && self.answering.typing_note().is_none())
             {
                 cx.stop_propagation();
-                if !held && !self.answering.repeats(key) {
+                let held = held || self.answering.repeats(key);
+                if action.goes_through_tiles() {
+                    self.step_key(action, held, window, cx);
+                } else if !held {
                     self.app_action(action, window, cx);
                 }
             } else {
