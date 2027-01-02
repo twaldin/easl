@@ -738,3 +738,51 @@ fn every_tile_in_view_has_a_turn_and_the_selected_one_its_page() {
         }).unwrap();
     });
 }
+
+#[test]
+fn rebound_tile_step_never_steals_cut_or_altgr_from_focused_browser() {
+    use crate::viewer::Action;
+    with_page(|cx, handle, events| {
+        handle.update(cx, |viewer, window, cx| {
+            viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({
+                "board": "brd_page", "root": "/board", "revision": 2,
+                "objects": [
+                    {"id": "obj_page", "type": "browser", "rev": 1, "z": 0, "frame": {"x": 0, "y": 0, "w": 300, "h": 200}, "props": {}},
+                    {"id": "obj_other", "type": "note", "rev": 1, "z": 1, "frame": {"x": 700, "y": 0, "w": 300, "h": 200}, "props": {}},
+                ]
+            }).to_string()).unwrap()));
+            viewer.browsers.jobs[OWN] = viewer.browsers.jobs[0].take();
+            viewer.selection.select("obj_page");
+            while events.try_recv().is_ok() {}
+
+            // Headless GPUI windows are inactive so browser_typing() is None; verify both the
+            // browser editing_shortcut guard for Ctrl+X and AltGr suppression through key_down.
+            let ctrl_x = Keystroke::parse("ctrl-x").unwrap();
+            assert!(editing_shortcut(&ctrl_x), "Ctrl+X must be guarded by tile_editing_shortcut for focused browsers");
+            viewer.browser_page_key(1, &KeyDownEvent {
+                native_key_code: None,
+                keystroke: ctrl_x,
+                is_held: false,
+                prefer_character_input: false,
+            }, false, cx);
+            assert!(matches!(events.try_recv().ok(), Some(Input::Cut)), "Ctrl+X should cut in the focused browser");
+
+            viewer.shortcuts.rebind_for_test(Action::NextTile, &Keystroke::parse("ctrl-alt-q").unwrap());
+            let altgr_q = KeyDownEvent {
+                native_key_code: None,
+                keystroke: Keystroke {
+                    modifiers: Modifiers { control: true, alt: true, ..Default::default() },
+                    key: "q".into(),
+                    key_char: Some("@".into()),
+                },
+                is_held: false,
+                prefer_character_input: true,
+            };
+            viewer.key_down(&altgr_q, window, cx);
+            assert_eq!(viewer.selection.single(), Some("obj_page"), "AltGr+Q must not trigger rebound NextTile");
+            viewer.browser_page_key(1, &altgr_q, false, cx);
+            let sent: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            assert!(!sent.is_empty(), "AltGr+Q should type into the focused browser");
+        }).unwrap();
+    });
+}

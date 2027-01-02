@@ -147,6 +147,93 @@ final class AgentMessageTests {
         #expect(try await call(script, "agent.prompt", ["target": .string("claude"), "text": .string("x"), "when": .string("later")])["error"]?["code"] == .string("invalid_params"))
     }
 
+    @Test func aReplacedManagedOwnerCanNeitherPollNorAckItsSuccessorsMessages() async throws {
+        let tile = terminal("owner")
+        try board.reportLifecycle(tile: tile, kind: "omp-managed", state: .working, message: nil, seq: 101, source: nil, protocol: 4, lease: 100)
+        let old = try connect(), current = try connect(), script = try connect()
+        old.send(#"{"id":"old","method":"agent.inbox","params":{"tile":"\#(tile)","lease":100,"waitMs":60000}}"#)
+        old.send(#"{"id":"ping","method":"system.ping","params":{}}"#)
+        #expect(try await old.next()["id"] == "ping")
+
+        try board.reportLifecycle(tile: tile, kind: "omp-managed", state: .working, message: nil, seq: 201, source: nil, protocol: 4, lease: 200)
+        let cancelled = try await old.next()
+        #expect(cancelled["id"] == "old" && cancelled["error"]?["code"] == "invalid_params")
+        #expect(cancelled["error"]?["message"] == "omp-managed lease was retired or replaced")
+        current.send(#"{"id":"current","method":"agent.inbox","params":{"tile":"\#(tile)","lease":200,"waitMs":60000}}"#)
+        current.send(#"{"id":"ping","method":"system.ping","params":{}}"#)
+        #expect(try await current.next()["id"] == "ping")
+
+        let sent = try await call(script, "agent.prompt", ["target": .string(tile), "text": "for the replacement owner"])
+        let id = try #require(sent["result"]?["message"]?.string)
+        let taken = try await current.next()
+        #expect(taken["id"] == "current" && taken["result"]?["messages"]?.array?.first?["id"] == .string(id))
+        for invalidLease in [JSONValue.null, 100, .number(200.5), 300] {
+            var request: [String: JSONValue] = ["tile": .string(tile), "ack": [.string(id)]]
+            if invalidLease != .null { request["lease"] = invalidLease }
+            let refused = try await call(old, "agent.inbox", request)
+            #expect(refused["error"]?["code"] == "invalid_params")
+            #expect(board.messages[tile]?.first?.id == id, "an invalid acknowledgement must leave the message queued")
+        }
+        let acked = try await call(current, "agent.inbox", ["tile": .string(tile), "lease": 200, "ack": [.string(id)]])
+        #expect(acked["ok"] == .bool(true) && board.messages[tile] == nil && typed.isEmpty)
+    }
+
+    @Test func aManagedInboxDropsAnInFlightPayloadWhenItsOwnerIsReplacedDuringContextRead() async throws {
+        let tile = terminal("owner"), attached = terminal("attached")
+        try board.reportLifecycle(tile: tile, kind: "omp-managed", state: .working, message: nil, seq: 101, source: nil, protocol: 4, lease: 100)
+        let script = try connect(), integration = try connect()
+        let sent = try await call(script, "agent.prompt", ["target": .string(tile), "text": "old work", "mentions": [.object(["object": .string(attached)])]])
+        #expect(sent["result"]?["delivery"] == "message")
+        board.terminalScreen = { [unowned self] _ in
+            do {
+                try board.reportLifecycle(tile: tile, kind: "omp-managed", state: .working, message: nil, seq: 201, source: nil, protocol: 4, lease: 200)
+            } catch { Issue.record(error) }
+            return (text: "terminal context", scrolledBack: 0)
+        }
+
+        let stale = try await call(integration, "agent.inbox", ["tile": .string(tile), "lease": 100])
+        #expect(stale["error"]?["message"] == "omp-managed lease was retired or replaced")
+        #expect(board.messages[tile] == nil)
+        let next = try await call(script, "agent.prompt", ["target": .string(tile), "text": "fresh work"])
+        #expect(next["result"]?["delivery"] == "message")
+        let taken = try await call(integration, "agent.inbox", ["tile": .string(tile), "lease": 200])
+        #expect(taken["result"]?["messages"]?.array?.first?["text"] == "fresh work")
+    }
+
+    @Test func headlessManagedLeaseExpiryWakesPeerWaitAndPreservesTheOwnersRecovery() async throws {
+        let tile = board.create(type: .terminal, props: .object([
+            "name": "owner", "command": ["tstack-v2", "owner", "terminal", "project"],
+        ])).id
+        let between = board.terminalNotified(tile, message: "Viewer notification", bell: false, program: "tstack-v2", watched: false)
+        #expect(between == .marker && board.objects[tile]?.props["agent"] == nil)
+        _ = board.clearAttention(tile)
+        try board.reportLifecycle(tile: tile, kind: "omp-managed", state: .working, message: nil, seq: 101, source: nil, protocol: 4, lease: 100)
+        let script = try connect(), peer = try connect()
+        let sent = try await call(script, "agent.prompt", ["target": .string(tile), "text": "undelivered work"])
+        #expect(sent["result"]?["delivery"] == "message")
+        peer.send(#"{"id":"wait","method":"agent.wait","params":{"target":"\#(tile)","timeoutMs":60000}}"#)
+        peer.send(#"{"id":"ping","method":"system.ping","params":{}}"#)
+        #expect(try await peer.next()["id"] == "ping")
+
+        let lease = try #require(board.objects[tile]?.props["agent"])
+        _ = try board.update(tile, props: .object(["agent": lease.merging(.object(["leaseUntil": 0]))]))
+        let waited = try await peer.next()
+        #expect(waited["id"] == "wait" && waited["error"]?["code"] == "unavailable")
+        #expect(board.messages[tile] == nil)
+        #expect(board.activity.query(since: nil, limit: 10, kinds: [.message]).entries.contains { $0.summary.contains("undelivered work") && $0.summary.contains("undelivered to") })
+        let expired = try await call(script, "agent.inbox", ["tile": .string(tile), "lease": 100])
+        #expect(expired["error"]?["message"] == "omp-managed lease expired; renew with agent.report")
+
+        let notice = board.terminalNotified(tile, message: "Viewer bell", bell: true, program: "bun tstack-v2", watched: false)
+        #expect(notice == .marker)
+        #expect(board.objects[tile]?.props["lifecycle"] == nil && board.objects[tile]?.props["agent"]?["lease"] == 100)
+        try board.reportLifecycle(tile: tile, kind: "omp-managed", state: .working, message: nil, seq: 102, source: nil, protocol: 4, lease: 100)
+        let recovered = try await call(script, "agent.prompt", ["target": .string(tile), "text": "recovered owner"])
+        #expect(recovered["result"]?["delivery"] == "message")
+        let taken = try await call(script, "agent.inbox", ["tile": .string(tile), "lease": 100])
+        #expect(taken["result"]?["messages"]?.array?.first?["text"] == "recovered owner")
+    }
+
     @Test func aMessageHeldByAConnectionThatClosesIsOfferedAgain() async throws {
         let reviewer = terminal("reviewer")
         try omp(reviewer, .idle, seq: 1)

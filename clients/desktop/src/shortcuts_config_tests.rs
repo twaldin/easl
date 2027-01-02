@@ -398,6 +398,25 @@ fn the_keys_of_vim_step_beside_the_arrows_unless_the_user_gave_them_away() {
 }
 
 #[test]
+fn hyper_arrows_go_through_tiles_and_zoom_levels_also_from_a_terminal() {
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    for (key, action) in [
+        ("left", Action::PreviousTile),
+        ("right", Action::NextTile),
+        ("up", Action::ZoomInToPreset),
+        ("down", Action::ZoomOutToPreset),
+    ] {
+        // macOS reports an arrow with Function.
+        let hyper = stroke(key, Modifiers { function: MAC, ..HYPER });
+        assert_eq!(shortcuts.lookup(&hyper), Some(action));
+        assert_eq!(shortcuts.lookup_from_terminal(&hyper), Some(action));
+    }
+    assert!(command(&mut shortcuts, Command::Clear(Action::NextTile)));
+    assert_eq!(config.open().lookup(&stroke("right", HYPER)), None);
+}
+
+#[test]
 fn macos_arrow_events_ignore_function_without_loosening_other_chords() {
     let shortcuts = Shortcuts::default();
     let mac_chord = Modifiers { platform: true, alt: true, ..PLAIN };

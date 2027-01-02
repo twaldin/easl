@@ -19,7 +19,7 @@ import (
 // made: what the line has no room for is refused, and what was taken expires, the ask archived
 // too, with every read, the desktop's among them, and everything heard within the line.
 func TestAnExpiryKeepsTheDesktopsReadWithinTheLine(t *testing.T) {
-	due := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	due := time.Date(2100, 1, 2, 3, 4, 5, 0, time.UTC)
 	for _, ending := range []string{"note", "ask"} {
 		t.Run(ending, func(t *testing.T) {
 			f := newFixture(t)

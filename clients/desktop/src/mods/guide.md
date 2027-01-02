@@ -27,6 +27,7 @@ export default {
 ```
 
 - **The code describes, and the user acts.** `view` returns data. A button's `press` happens only when the user presses it. A mod gets no keys and no text that is typed.
+- **Live agents.** Put `{ type: "agents" }` in `items` to show agent names and states as they change on this window's current board. Use `prefix` to match the start of each name, and `limit` (1–24, default 8) to set the number of rows. Clicking a row, or choosing it with F6, visits and focuses that agent's terminal on the current board without extra permissions. Easl draws and handles the rows itself without running `view` again or passing board data to the mod.
 - **The code reaches nothing.** There is no `fetch`, `require`, `import`, `process`, timer or file. Each run has 2 seconds and 32 MB, and starts anew: keep what must last in `state`. The state is gone when easl quits or the file changes.
 - **Permissions are the user's to give.** List exactly what the buttons do. An edit that adds permission waits, and the version before it stays. When the new version is accepted, permissions it no longer lists are removed. Settings shows what is allowed even when a mod is off.
 - **A broken file changes nothing.** The last good version stays, also after a restart. easl shows the user what is wrong.

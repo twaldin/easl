@@ -398,6 +398,12 @@ export type TerminalProps = {
     draft?: boolean;
     /** the agent's process id, as its integration last reported it (agent.report `pid`) */
     pid?: number;
+    /** the externally managed OMP launch that owns this registration */
+    lease?: number;
+    /** Unix time in seconds when a managed registration expires unless refreshed */
+    leaseUntil?: number;
+    /** the supervisor leaves interactive prose on OMP's input path, so the integration can deliver mentions */
+    terminalInput?: boolean;
   };
   lifecycle?: Lifecycle;
   /** follow mode: false after the user closes the terminal's follow tile (or turns Follow Files off); follow.report is then ignored until it is true again */
@@ -2121,6 +2127,10 @@ export type AgentReportParams = {
   draft?: boolean;
   /** the agent's process id (kept as `props.agent.pid`; a report without it forgets it): agent.list `pid` */
   pid?: number;
+  /** for omp-managed only: the launch's increasing lease number, unchanged on all its reports */
+  lease?: number;
+  /** for omp-managed only: interactive prose proceeds through OMP without supervisor interception */
+  terminalInput?: boolean;
 };
 export type AgentReportResult = Record<string, unknown>;
 
@@ -2133,6 +2143,8 @@ export type AgentReportSessionParams = {
   model?: string;
   /** the thinking level, as the agent's own option takes it (omp `--thinking`: off, minimal, low, medium, high, xhigh, max, auto) */
   thinking?: string;
+  /** for omp-managed only: the launch's current lease from agent.report; another launch's metadata is ignored */
+  lease?: number;
 };
 export type AgentReportSessionResult = Record<string, unknown>;
 
@@ -2140,6 +2152,8 @@ export type AgentReleaseParams = {
   tile: Id;
   kind: string;
   source?: string;
+  /** for omp-managed only: retire this launch's registration without clearing a replacement */
+  lease?: number;
 };
 export type AgentReleaseResult = Record<string, unknown>;
 
@@ -2250,6 +2264,8 @@ export type AgentReadResult = {
 export type AgentInboxParams = {
   /** the integration's own terminal (EASL_TILE_ID) */
   tile: Id;
+  /** required for every managed OMP inbox read, long poll, or ACK. Use the current, unexpired launch lease from agent.report. */
+  lease?: number;
   /** capability for this request, including ACK and long-poll replies. 1 or omitted: ordinary messages only. Without wakeOnly, 2 or later: explicit labeled HTML data. With wakeOnly, 3 or later: ID-only authorized HTML notices, never payloads. Send on every request; agent.report does not opt an inbox call in. */
   protocol?: number;
   /** true: ordinary messages plus pending authorized HTML notices at protocol 3 or later; older protocols get ordinary messages only. False or omitted: explicit full HTML data at protocol 2 or later. Notice and data holds and ACKs are independent. A notice ACK never drops data or releases retention capacity. */

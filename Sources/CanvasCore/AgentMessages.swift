@@ -80,7 +80,8 @@ extension PromptTarget {
     /// The terminal's integration takes out-of-band messages (agent.report `protocol` ≥ 1), so
     /// `agent.prompt` queues for it instead of typing.
     public static func takesMessages(_ terminal: CanvasObject) -> Bool {
-        drains(terminal) && (terminal.props["agent"]?["protocol"]?.int ?? 0) >= 1
+        runsAgent(terminal) && !NotifyingAgent.reports(terminal) && !managedLeaseExpired(terminal) &&
+            (terminal.props["agent"]?["protocol"]?.int ?? 0) >= 1
     }
 
     /// Full page data is an explicit protocol-2 inbox read; producers need notice-capable 3.

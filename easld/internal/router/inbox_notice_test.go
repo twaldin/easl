@@ -343,6 +343,28 @@ func TestPageSendRecipientMustBeItsCreatingTerminalTakingPageMessages(t *testing
 	}
 }
 
+func TestManagedPageSendReachesTheOwnerWhileItsViewerRestarts(t *testing.T) {
+	f := newFixture(t)
+	ordinary, ordinaryPage := f.pageHost(4, map[string]any{"html": "<p>ordinary</p>"})
+	owner := f.agentTerminal("", map[string]any{"command": []any{"tstack-v2", "owner", "terminal", "project"}})
+	f.result("agent.report", map[string]any{"tile": owner, "kind": "omp-managed", "state": "working", "protocol": 4.0, "lease": 100.0})
+	ownerPage := idOf(f.result("object.create", map[string]any{"type": "html", "props": map[string]any{"html": "<p>owner</p>"},
+		"caller": owner, "frame": map[string]any{"x": 700.0, "y": 0.0, "w": 400.0, "h": 300.0}}))
+	f.router.reg.Mu.Lock()
+	f.router.restarts[ordinary] = 1
+	f.router.restarts[owner] = 1
+	f.router.reg.Mu.Unlock()
+
+	if _, err := f.send(ordinaryPage, "ordinary payload", true); err == nil || !strings.Contains(err.Error(), "restarting") {
+		t.Fatalf("ordinary restart must still refuse a page message: %v", err)
+	}
+	id := f.sent(ownerPage, "owner payload", true)
+	inbox := messagesOf(t, f.on(&conn{}, "agent.inbox", wake(owner, map[string]any{"lease": 100.0})))
+	if !reflect.DeepEqual(ids(inbox), []any{id}) {
+		t.Fatalf("the live owner's wake inbox did not receive the page submission: %v", inbox)
+	}
+}
+
 func TestPageSendCapsHoldThroughNoticeAcksUntilDataIsConsumed(t *testing.T) {
 	f := newFixture(t)
 	host, page := f.pageHost(3, map[string]any{"html": "<p>charges</p>"})
@@ -1693,6 +1715,39 @@ func TestAWokenPollDeliversNothingToATerminalThatStartedRestarting(t *testing.T)
 	f.router.reg.Mu.Unlock()
 	if got := messagesOf(t, f.on(&conn{}, "agent.inbox", map[string]any{"tile": host})); len(got) != 1 {
 		t.Fatalf("the poll after the restart took %d messages", len(got))
+	}
+}
+
+func TestManagedWokenInboxRejectsAReplacementDuringReads(t *testing.T) {
+	f := newFixture(t)
+	tile := f.namedTerminal("owner", "")
+	report := map[string]any{"tile": tile, "kind": "omp-managed", "state": "idle", "protocol": 4.0, "lease": 100.0}
+	f.result("agent.report", report)
+	promptWithCode(f, tile, "handoff.go")
+	holder, waiting := &conn{}, &conn{}
+	t.Cleanup(holder.close)
+	t.Cleanup(waiting.close)
+	inbox := map[string]any{"tile": tile, "lease": 100.0}
+	if got := messagesOf(t, f.on(holder, "agent.inbox", inbox)); len(got) != 1 {
+		t.Fatalf("the current lease did not receive the handoff: %v", got)
+	}
+	inbox["waitMs"] = 60_000.0
+	if reply := f.on(waiting, "agent.inbox", inbox); reply != nil {
+		t.Fatalf("the second poll did not wait for the held handoff: %v", reply)
+	}
+
+	entered, release := holdReads(f)
+	defer release()
+	holder.close()
+	waitFor(t, entered, "the woken managed poll's read")
+	report["lease"] = 200.0
+	f.result("agent.report", report)
+	release()
+	if code, reason := errorOf(replied(t, waiting, "the superseded poll")); code != "invalid_params" || reason != "omp-managed lease was retired or replaced" {
+		t.Fatalf("the woken poll delivered after replacement: %s %s", code, reason)
+	}
+	if got := f.bounced(); len(got) != 1 {
+		t.Fatalf("ownership changed without returning the old handoff: %v", got)
 	}
 }
 

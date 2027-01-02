@@ -5,7 +5,7 @@ use super::{ChromeTextSize, Viewer, app_menu::scroll_cue, modal};
 use crate::palette::{
     self, ACCENT, ANSI, BOARD, Colors, FLOATING, FOCUS_RING, HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE, index, rgb,
 };
-use crate::settings::{self, Accent, Change, Cursor, Footer, PromptBar, Settings, Side};
+use crate::settings::{self, Accent, Change, Cursor, Footer, KeyRepeat, PromptBar, Settings, Side};
 use crate::themes::{DARKS, LIGHTS, Oklch, ROUNDEST, Seeds, TINT, VIVID, gray, lightness};
 use gpui::{
     Bounds, Canvas, Context, Corners, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
@@ -64,7 +64,7 @@ impl Tab {
             Self::Theme => &[Row::Theme, Row::Accent],
             Self::Text => &[Row::UiFont, Row::CodeFont, Row::TextSize],
             Self::Terminal => &[Row::TerminalFont, Row::TerminalSize, Row::Cursor, Row::CopyOnSelect, Row::ClipboardWrite],
-            Self::Board => &[Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::PanelSide, Row::PromptBar, Row::TileBar, Row::Footer, Row::Updates],
+            Self::Board => &[Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::PanelSide, Row::PromptBar, Row::TileBar, Row::TileKeys, Row::Footer, Row::Updates],
             Self::Shortcuts | Self::Mods => &[],
         }
     }
@@ -104,6 +104,7 @@ enum Row {
     PanelSide,
     PromptBar,
     TileBar,
+    TileKeys,
     Footer,
     ExpandedZoom,
     Diagonal,
@@ -133,6 +134,7 @@ impl Row {
             Self::PanelSide => "Work panel",
             Self::PromptBar => "Prompt",
             Self::TileBar => "Tile bar",
+            Self::TileKeys => "Held tile keys",
             Self::Footer => "Bottom bar",
             Self::ExpandedZoom => "Zoom past 100%",
             Self::Diagonal => "Diagonal scrolling",
@@ -327,6 +329,8 @@ const CURSORS: [(Cursor, &str); 3] = [(Cursor::Block, "Block"), (Cursor::Bar, "B
 const SIDES: [(Side, &str); 2] = [(Side::Left, "Left"), (Side::Right, "Right")];
 const FOOTERS: [(Footer, &str); 2] = [(Footer::Slim, "Slim"), (Footer::Full, "Full")];
 const BARS: [(PromptBar, &str); 2] = [(PromptBar::Auto, "When used"), (PromptBar::Always, "Always")];
+const REPEATS: [(KeyRepeat, &str); 4] =
+    [(KeyRepeat::Off, "One step"), (KeyRepeat::Slow, "Slow"), (KeyRepeat::Medium, "Medium"), (KeyRepeat::Fast, "Fast")];
 
 /// The dialog of every page of Settings, Keyboard Shortcuts among them: the pages by name at the left,
 /// and `body`, that of `current`. A press outside it calls `dismiss`, and its button `close`.
@@ -783,6 +787,7 @@ impl Viewer {
             Row::PanelSide => named(SIDES.map(|(_, name)| name).to_vec(), at(&SIDES.map(|(one, _)| one), &now.work_panel.side)),
             Row::Footer => named(FOOTERS.map(|(_, name)| name).to_vec(), at(&FOOTERS.map(|(one, _)| one), &now.footer)),
             Row::PromptBar => named(BARS.map(|(_, name)| name).to_vec(), at(&BARS.map(|(one, _)| one), &now.prompt_bar)),
+            Row::TileKeys => named(REPEATS.map(|(_, name)| name).to_vec(), at(&REPEATS.map(|(one, _)| one), &now.tile_key_repeat)),
             _ => {
                 let on = match row {
                     Row::CopyOnSelect => now.terminal.copy_on_select,
@@ -892,6 +897,7 @@ impl Viewer {
             Row::PanelSide => self.set(&["workPanel", "side"], Some(json!(SIDES[at].0)), cx),
             Row::Footer => self.set(&["footer"], Some(json!(FOOTERS[at].0)), cx),
             Row::PromptBar => self.set(&["promptBar"], Some(json!(BARS[at].0)), cx),
+            Row::TileKeys => self.set(&["tileKeyRepeat"], Some(json!(REPEATS[at].0)), cx),
             Row::TileBar => self.set(&["tileBar"], Some(json!(at == 1)), cx),
             Row::CopyOnSelect => self.set(&["terminal", "copyOnSelect"], Some(json!(at == 1)), cx),
             Row::ClipboardWrite => self.set(&["terminal", "clipboardWrite"], Some(json!(at == 1)), cx),

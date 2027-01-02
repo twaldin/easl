@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "a6da23327531ca43"
+const SchemaHash = "91433c3e5bbb743c"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -213,15 +213,15 @@ var Methods = map[string]ParamSpec{
 		Required: []string{"ids"},
 	},
 	"agent.report": {
-		Accepted: []string{"tile", "kind", "state", "message", "seq", "source", "call", "final", "serial", "error", "turnOutcome", "turnEndedAt", "protocol", "draft", "pid"},
+		Accepted: []string{"tile", "kind", "state", "message", "seq", "source", "call", "final", "serial", "error", "turnOutcome", "turnEndedAt", "protocol", "draft", "pid", "lease", "terminalInput"},
 		Required: []string{"tile", "kind", "state"},
 	},
 	"agent.report_session": {
-		Accepted: []string{"tile", "kind", "sessionId", "sessionPath", "model", "thinking"},
+		Accepted: []string{"tile", "kind", "sessionId", "sessionPath", "model", "thinking", "lease"},
 		Required: []string{"tile", "kind"},
 	},
 	"agent.release": {
-		Accepted: []string{"tile", "kind", "source"},
+		Accepted: []string{"tile", "kind", "source", "lease"},
 		Required: []string{"tile", "kind"},
 	},
 	"agent.list": {
@@ -241,7 +241,7 @@ var Methods = map[string]ParamSpec{
 		Required: []string{"target"},
 	},
 	"agent.inbox": {
-		Accepted: []string{"tile", "protocol", "wakeOnly", "ack", "noticeAck", "started", "waitMs"},
+		Accepted: []string{"tile", "lease", "protocol", "wakeOnly", "ack", "noticeAck", "started", "waitMs"},
 		Required: []string{"tile"},
 	},
 	"agent.restart": {
@@ -639,6 +639,12 @@ type TerminalPropsAgent struct {
 	Draft *bool `json:"draft,omitempty"`
 	// the agent's process id, as its integration last reported it (agent.report `pid`)
 	Pid *int `json:"pid,omitempty"`
+	// the externally managed OMP launch that owns this registration
+	Lease *int `json:"lease,omitempty"`
+	// Unix time in seconds when a managed registration expires unless refreshed
+	LeaseUntil *int `json:"leaseUntil,omitempty"`
+	// the supervisor leaves interactive prose on OMP's input path, so the integration can deliver mentions
+	TerminalInput *bool `json:"terminalInput,omitempty"`
 }
 
 type TerminalProps struct {

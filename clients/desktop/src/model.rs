@@ -172,6 +172,8 @@ pub struct BoardObject {
     /// The agent that reports in this terminal.
     #[cfg(feature = "viewer")]
     pub agent_report: Option<Box<AgentReport>>,
+    #[cfg(feature = "viewer")]
+    owner_viewer: bool,
     /// When a terminal or a question last changed: seconds since 1970.
     #[cfg(feature = "viewer")]
     pub updated: Option<i64>,
@@ -245,6 +247,7 @@ pub struct AgentReport {
     pub error: Option<Box<str>>,
     /// Only its terminal's notifications tell what it does: nothing of easl runs in it.
     pub notifies: bool,
+    pub terminal_input: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -326,10 +329,16 @@ impl BoardObject {
         self.terminal_lifecycle.is_some() && self.agent_report.is_some()
     }
 
+    /// The supervisor's viewer is still managed between owner launches.
+    #[cfg(feature = "viewer")]
+    pub fn managed_attach(&self) -> bool {
+        self.owner_viewer || self.agent_report.as_ref().is_some_and(|report| report.kind.as_ref() == "omp-managed")
+    }
+
     /// Its agent takes mentions beside a prompt, through what easl runs in it.
     #[cfg(feature = "viewer")]
     pub fn takes_mentions(&self) -> bool {
-        self.runs_agent() && self.agent_report.as_ref().is_some_and(|report| !report.notifies)
+        self.runs_agent() && self.agent_report.as_ref().is_some_and(|report| !report.notifies && report.terminal_input)
     }
 
     /// The name of the folder that this terminal starts in.
@@ -790,9 +799,16 @@ impl<'de> Deserialize<'de> for BoardObject {
             })).filter(|name| Some(name.as_str()) != title.as_deref()).map(String::into_boxed_str);
         #[cfg(feature = "viewer")]
         let agent_report = props.agent.filter(|_| kind == Kind::Terminal)
-            .and_then(|raw| parse::<Map<String, Value>>(Some(raw))?.get("kind")?.as_str().map(Box::from))
-            .map(|kind| Box::new(AgentReport {
+            .and_then(|raw| {
+                let agent = parse::<Map<String, Value>>(Some(raw))?;
+                let kind = agent.get("kind")?.as_str()?;
+                let terminal_input = kind != "omp-managed" ||
+                    agent.get("terminalInput").and_then(Value::as_bool) == Some(true);
+                Some((Box::from(kind), terminal_input))
+            })
+            .map(|(kind, terminal_input)| Box::new(AgentReport {
                 kind,
+                terminal_input,
                 name: text(props.name).filter(|name| !name.trim().is_empty()).map(String::into_boxed_str),
                 error: lifecycle.as_ref().and_then(|report| parse::<Box<str>>(report.error)),
                 notifies: lifecycle.as_ref()
@@ -846,6 +862,12 @@ impl<'de> Deserialize<'de> for BoardObject {
         let group = (kind == Kind::Group)
             .then(|| props.group().map(Box::new))
             .flatten();
+        #[cfg(feature = "viewer")]
+        let owner_viewer = kind == Kind::Terminal && parse::<[String; 4]>(props.command)
+            .is_some_and(|[program, owner, mode, _]| {
+                program.rsplit(['/', '\\']).next() == Some("tstack-v2")
+                    && owner == "owner" && matches!(mode.as_str(), "attach" | "terminal")
+            });
         Ok(Self {
             id,
             kind,
@@ -894,6 +916,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             code_commit,
             #[cfg(feature = "viewer")]
             agent_report,
+            #[cfg(feature = "viewer")]
+            owner_viewer,
             #[cfg(feature = "viewer")]
             updated,
             #[cfg(feature = "viewer")]

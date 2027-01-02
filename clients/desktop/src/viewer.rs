@@ -470,10 +470,20 @@ impl<'a> StepKeyId<'a> {
     }
 }
 
+struct HeldTileStep {
+    id: StepKeyId<'static>,
+    key_up: StepKeyId<'static>,
+    #[cfg(target_os = "linux")]
+    x11_code: Option<u8>,
+    action: Action,
+    from_text: bool,
+}
+
 #[derive(Default)]
 struct StepKeys {
     captured: Vec<StepKeyId<'static>>,
     picker: Vec<(StepKeyId<'static>, u64)>,
+    tile_steps: Vec<HeldTileStep>,
 }
 
 impl StepKeys {
@@ -482,7 +492,62 @@ impl StepKeys {
     }
 
     fn capture(&mut self, id: StepKeyId<'_>) {
-        self.captured.push(Self::owned(id));
+        let id = Self::owned(id);
+        if !self.captured.contains(&id) {
+            self.captured.push(id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.captured.clear();
+        self.tile_steps.clear();
+    }
+
+    fn own_tile_step(&mut self, held: HeldTileStep) {
+        self.tile_steps.retain(|entry| entry.id != held.id && entry.key_up != held.key_up);
+        self.tile_steps.push(held);
+    }
+
+    fn tile_step(&self, id: &StepKeyId<'_>) -> Option<(Action, bool)> {
+        self.tile_steps
+            .iter()
+            .find(|entry| entry.id == *id || entry.key_up == *id)
+            .map(|entry| (entry.action, entry.from_text))
+    }
+
+    fn take_tile_step(&mut self, id: &StepKeyId<'_>) -> Option<HeldTileStep> {
+        let i = self.tile_steps.iter().position(|entry| entry.id == *id || entry.key_up == *id)?;
+        Some(self.tile_steps.swap_remove(i))
+    }
+
+    fn release_tile_step(&mut self, id: &StepKeyId<'_>) -> bool {
+        let count = self.tile_steps.len();
+        self.tile_steps.retain(|entry| entry.id != *id && entry.key_up != *id);
+        self.tile_steps.len() != count
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn set_last_x11_code_for_test(&mut self, code: u8) {
+        if let Some(last) = self.tile_steps.last_mut() {
+            last.x11_code = Some(code);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prune_x11_tile_steps(&mut self, is_down: impl Fn(u8) -> bool) -> bool {
+        let mut pruned = false;
+        let mut i = 0;
+        while i < self.tile_steps.len() {
+            if self.tile_steps[i].x11_code.is_some_and(|code| !is_down(code)) {
+                // Keep one-shot key-up suppression until GPUI delivers the release or a fresh press arrives.
+                let held = self.tile_steps.swap_remove(i);
+                self.capture(held.key_up);
+                pruned = true;
+            } else {
+                i += 1;
+            }
+        }
+        pruned
     }
 
     fn owned(id: StepKeyId<'_>) -> StepKeyId<'static> {
@@ -625,7 +690,8 @@ fn open_with_config(
                     cx.notify();
                 }
                 viewer.answering.blur();
-                viewer.step_keys.captured.clear();
+                viewer.step_keys.clear();
+                viewer.tile_bar.end_key_run();
             } else {
                 if viewer.terminals.return_to_window(viewer.selection.single()) | viewer.changes.look_now() {
                     cx.notify();
@@ -3612,7 +3678,7 @@ impl Viewer {
         if self.point_key(&event.keystroke.key, cx) {
             return cx.stop_propagation();
         }
-        let Some(held) = self.held(event) else {
+        let Some((held, key_id)) = self.held(event) else {
             if self.step_keys.contains(&StepKeyId::new(event.native_key_code, &event.keystroke.key))
                 || self.dialogs().into_iter().any(|open| open)
                 || self.composer.focused()
@@ -3627,6 +3693,9 @@ impl Viewer {
             }
             return;
         };
+        if held && self.repeat_tile_step_key(event, &key_id, self.keyboard.is_focused(window), window, cx) {
+            return;
+        }
         // Mod buttons keep the viewer's focus and pass every key through held(), including X11.
         if self.mod_key(event, held, window, cx) {
             return cx.stop_propagation();
@@ -3658,6 +3727,10 @@ impl Viewer {
         if dialog_open && !held && !self.shortcuts.is_open() && self.app_shortcut(key) == Some(Action::Quit) {
             cx.stop_propagation();
             return window.remove_window();
+        }
+        // Their own chords type nothing, so they also act from a text. One that the user set might.
+        if self.default_tile_step_key(event, held, key_id.clone(), self.keyboard.is_focused(window), window, cx) {
+            return;
         }
         if !dialog_open && !composing && self.question_text_key(event, cx) {
             return;
@@ -3844,6 +3917,12 @@ impl Viewer {
                     return;
                 }
             }
+            // Rebound tile-step chords must not steal physical editing shortcuts or AltGr text from a focused tile.
+            let action = action.filter(|action| {
+                !action.goes_through_tiles()
+                    || (matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+                        && !self.tile_editing_shortcut(key, window))
+            });
             let zoom = matches!(action, Some(Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom));
             // From a terminal only what acts there got this far.
             let tile_command = zoom || action == Some(Action::LeaveTile)
@@ -3871,7 +3950,11 @@ impl Viewer {
                     || action == Action::Quit && self.answering.typing_note().is_none())
             {
                 cx.stop_propagation();
-                if !held && !self.answering.repeats(key) {
+                if action.goes_through_tiles() {
+                    if !held {
+                        self.begin_tile_step_key(event, key_id, action, false, window, cx);
+                    }
+                } else if !held && !self.answering.repeats(key) {
                     self.app_action(action, window, cx);
                 }
             } else {
@@ -3891,6 +3974,115 @@ impl Viewer {
         }
     }
 
+    /// Owns repeats of a physical key that began a tile-step or preset-zoom chord until key-up,
+    /// so lifting modifiers early never leaks bare or partial keys into a focused surface.
+    fn repeat_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        key_id: &StepKeyId<'_>,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((action, from_text)) = self.step_keys.tile_step(key_id) else {
+            return false;
+        };
+        cx.stop_propagation();
+        let dialog_open = self.dialogs().into_iter().any(|open| open);
+        let chord_matches = !dialog_open
+            && self.confirmation.is_none()
+            && self.browsers.dialog().is_none()
+            && focused
+            && if from_text {
+                self.app_shortcut(&event.keystroke) == Some(action)
+                    && self.shortcuts.is_default(action)
+            } else {
+                (self.app_shortcut(&event.keystroke) == Some(action)
+                    || self.shortcuts.lookup_from_terminal(&event.keystroke) == Some(action))
+                    && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
+                    && !self.tile_editing_shortcut(&event.keystroke, window)
+                    && !self.composer.focused()
+                    && self.edits.texts.open.is_none()
+                    && !self.code_input.finding()
+                    && !self.filters_changes()
+                    && matches!(self.answering.keys(), Keys::Browse)
+            };
+        if chord_matches {
+            self.step_key(action, true, window, cx);
+        } else {
+            self.demote_tile_step_key(event, key_id);
+        }
+        true
+    }
+
+    /// Runs a default Hyper+arrow tile/preset-zoom shortcut from any focused board, text, or link surface.
+    fn default_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        held: bool,
+        key_id: StepKeyId<'static>,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.dialogs().into_iter().any(|open| open)
+            || self.confirmation.is_some()
+            || self.browsers.dialog().is_some()
+            || !focused
+        {
+            return false;
+        }
+        let Some(action) = self
+            .app_shortcut(&event.keystroke)
+            .filter(|action| action.goes_through_tiles())
+            .filter(|&action| self.shortcuts.is_default(action))
+        else {
+            return false;
+        };
+        cx.stop_propagation();
+        if !held {
+            self.begin_tile_step_key(event, key_id, action, true, window, cx);
+        }
+        true
+    }
+
+    fn begin_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        id: StepKeyId<'static>,
+        action: Action,
+        from_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_glide();
+        self.step_key(action, false, window, cx);
+        // Leaving a note editor latches its closing key; keep an owned repeating chord unlatched.
+        self.answering.lift();
+        #[cfg(target_os = "linux")]
+        let x11_code = self.keys.as_mut().and_then(|keys| {
+            keys.unlatch_last();
+            keys.last_press()
+        });
+        let key_up = StepKeys::owned(StepKeyId::new(event.native_key_code, &event.keystroke.key));
+        self.step_keys.own_tile_step(HeldTileStep {
+            id,
+            key_up,
+            #[cfg(target_os = "linux")]
+            x11_code,
+            action,
+            from_text,
+        });
+    }
+
+    fn demote_tile_step_key(&mut self, event: &gpui::KeyDownEvent, id: &StepKeyId<'_>) {
+        if let Some(held) = self.step_keys.take_tile_step(id) {
+            self.step_keys.capture(held.key_up);
+            self.tile_bar.end_key_run();
+        }
+        self.capture_navigation_key(event);
+    }
+
     fn tile_editing_shortcut(&self, key: &gpui::Keystroke, window: &Window) -> bool {
         let selected = self.selection.single();
         if self.terminals.typing().is_some_and(|id| Some(id) == selected) {
@@ -3908,7 +4100,13 @@ impl Viewer {
 
     fn key_up(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        if self.step_keys.release(&StepKeyId::new(event.native_key_code, &key.key)) {
+        let id = StepKeyId::new(event.native_key_code, &key.key);
+        let tile_step_up = self.step_keys.release_tile_step(&id);
+        if tile_step_up {
+            self.tile_bar.end_key_run();
+        }
+        let step_up = self.step_keys.release(&id);
+        if tile_step_up || step_up {
             cx.stop_propagation();
         } else {
             self.browser_key_up(key, window, cx);
@@ -3947,7 +4145,7 @@ impl Viewer {
     /// repeats nothing lifts the answers' latch from the key that it held: that key came up, or
     /// another went down. Elsewhere the platform reports repeats, and Step captures match
     /// only the native key code (or the exact name for events without a code).
-    fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<bool> {
+    fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<(bool, StepKeyId<'static>)> {
         let step_key = StepKeyId::new(event.native_key_code, &event.keystroke.key);
         let picker = self.find.as_ref().and_then(Find::go_to_session);
         #[cfg(target_os = "linux")]
@@ -3967,24 +4165,32 @@ impl Viewer {
                     if press.latched {
                         return None;
                     }
+                    let id = StepKeyId::Physical(event.native_key_code.unwrap_or(u32::from(press.code)));
                     if !press.repeat {
+                        if self.step_keys.release_tile_step(&id) || self.step_keys.release_tile_step(&step_key) {
+                            self.tile_bar.end_key_run();
+                        }
                         self.step_keys.release(&step_key);
                         self.answering.lift();
                     }
-                    let id = StepKeyId::Physical(event.native_key_code.unwrap_or(u32::from(press.code)));
-                    return self.step_keys.picker_press(id, picker, press.repeat).then_some(press.repeat);
+                    return self.step_keys.picker_press(id.clone(), picker, press.repeat)
+                        .then_some((press.repeat, id));
                 }
                 _ if event.keystroke.key == "space" => self.space_key = None,
                 _ => {}
             }
         }
+        let id = StepKeys::owned(step_key);
         if !event.is_held {
-            self.step_keys.release(&step_key);
-        } else if self.step_keys.contains(&step_key) {
+            if self.step_keys.release_tile_step(&id) {
+                self.tile_bar.end_key_run();
+            }
+            self.step_keys.release(&id);
+        } else if self.step_keys.contains(&id) {
             return None;
         }
-        (self.step_keys.picker_press(step_key, picker, event.is_held)
-            && !self.answering.latched(&event.keystroke)).then_some(event.is_held)
+        (self.step_keys.picker_press(id.clone(), picker, event.is_held)
+            && !self.answering.latched(&event.keystroke)).then_some((event.is_held, id))
     }
 
     /// Takes the releases that the window's own record of its keys has before its next press or
@@ -4004,6 +4210,11 @@ impl Viewer {
             follow(keys)?;
             Ok(space.is_some_and(|code| !keys.is_down(code)))
         });
+        if let Some(keys) = &self.keys
+            && self.step_keys.prune_x11_tile_steps(|code| keys.is_down(code))
+        {
+            self.tile_bar.end_key_run();
+        }
         self.browser_releases();
         if up == Some(true) {
             self.space_key = None;
@@ -5361,6 +5572,20 @@ impl Viewer {
         }
     }
 
+    /// Shows the selection, or else what is in the middle of `viewport`, at the next of a few round levels.
+    pub(super) fn zoom_to_preset(&mut self, larger: bool, viewport: Frame) {
+        const PERCENT: [f64; 9] = [25., 50., 75., 100., 125., 150., 200., 300., 400.];
+        let now = (self.camera.zoom() * 100.).round();
+        let next = if larger {
+            PERCENT.into_iter().find(|&level| level > now)
+        } else {
+            PERCENT.into_iter().rev().find(|&level| level < now)
+        };
+        if let Some(level) = next {
+            self.zoom_level(level / 100., viewport);
+        }
+    }
+
     /// Zooms to the next level: about what shows of the selection, which so stays in view, or else about
     /// the middle of `viewport`.
     pub(super) fn zoom_step(&mut self, larger: bool, viewport: Frame, cx: &mut Context<Self>) {
@@ -5706,7 +5931,7 @@ impl Viewer {
                     }
                 }
                 if page {
-                    self.web.passes(object, far.then_some(scale));
+                    self.web.passes(object, far.then_some(zoom * f64::from(scale)));
                     if far && object.kind == Kind::Html {
                         // A page's first frame may not have all of it.
                         self.browsers.draw_on(object);
@@ -5754,7 +5979,8 @@ impl Viewer {
                     }
                     if rendered {
                         let undrawn = self.web.draws() || self.images.undrawn(&object.id);
-                        if let Some(local) = self.web.observe(object, zoom * f64::from(scale), scale, undrawn) {
+                        let display = if far { 0. } else { scale };
+                        if let Some(local) = self.web.observe(object, zoom * f64::from(scale), display, undrawn) {
                             art = local;
                         } else if matches!(art, ImageArt::Static) && self.images.asking() {
                             art = ImageArt::Local(None, Some("Loading…".into()));
@@ -6543,7 +6769,7 @@ impl Render for Viewer {
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
-            .children(self.lifecycle.render(chrome, cx))
+            .children(self.lifecycle.render(self.connection.local(), chrome, cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(chrome, cx)))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))

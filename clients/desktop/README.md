@@ -326,7 +326,7 @@ The same commands are in **File**. **Close Window** (Shift+Cmd+W on macOS) close
 
 Ctrl+W (Cmd+W) with nothing selected closes the board's tab in this window alone. With tiles selected it [closes those](#close-tiles).
 
-SSH and custom relay connections can switch between already open boards. The local controls never send a local folder path to a remote host.
+Over SSH or a custom relay, the picker also lists the boards that the host has saved and closed, after the open ones, marked **Not open**, the most recently saved first. Choosing one opens it on the host, or shows the host's reason for refusing. The app asks for it by the folder path that the host listed. It never sends a local folder path to a remote host. A board whose folder is gone is not listed, and a tab of the last session never opens its board by itself.
 
 ### Recover a refused board
 
@@ -358,6 +358,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
   "promptBar": "auto",
   "promptAppearance": { "maxWidth": 640, "corners": 6, "edge": "top" },
   "tileBar": false,
+  "tileKeyRepeat": "medium",
   "footer": "slim",
   "updates": true
 }
@@ -375,6 +376,8 @@ A normal launch writes `agent-guide/AGENTS.md` and the matching board API types 
 
 A JavaScript file in `mods/` next to `settings.json` can add a native panel. Panels float, dock to an edge, or sit above the prompt. Easl writes `mods/AGENTS.md` and `mods/easl.d.ts` with an example and this version's contract. Save a draft to update it while Easl is open, without switching away from the window.
 
+An `agents` item shows live agent names and states from the board in this window. It can filter by a name prefix. Easl draws the list without giving board data to the mod's JavaScript.
+
 Approve the declared permissions in **Settings… ▸ Mods**. Mod code returns panel data. It cannot read keystrokes or use files, the network, or programs directly. Buttons can call approved Easl commands, approved board methods, or run an exact command on the board's computer. Run works with local boards and Unix hosts over SSH, not custom relays or SSH subsystem connections.
 
 A broken edit keeps the last accepted panel, including after restart. **Revoke access** removes a mod's approvals. **Reset desktop configuration** turns mods off without deleting their files. To bring back a mod after the reset, choose **Turn on**. To use visible mod buttons from the board, press **F6**, use the arrows to move the ring, and press Enter or Space. Escape or F6 returns to the board; Tab still moves between tiles.
@@ -388,6 +391,8 @@ Zoom is capped at 100% by default. Click **Zoom >100%** in the footer or choose 
 Tab goes to the next tile in reading order, and Shift+Tab to the one before it, or only through the tiles of the group you entered. The tile comes into view and gets the keys, so you can type at once: a terminal, a note, or a page. Esc gives the keys back, and Ctrl+Esc does in a terminal or a page. On a question, a digit picks an option. In a note with links, Tab goes through them first.
 
 **Tile bar** in Settings, on the Board page, puts a bar above the Prompt with one tick for each tile, group by group and then the rest, each in rows from the top. Click a tick or the arrows beside them, or scroll over the bar, to go to a tile as a slide: the arrows go round at both ends, and one Back undoes a run of scrolling. A tick has the color of what its tile needs from you, or of a working agent, and a card over it shows the tile when you hover it. In a group you entered, the bar lists only its tiles, after the group's name, which leaves the group.
+
+**View ▸ Previous Tile** and **Next Tile** take the same steps by key, also while you type and with the bar off. Each shows the whole tile, at 100% if there is room. Hold a key to go on: **Held tile keys** in Settings, or `tileKeyRepeat`, sets `slow`, `medium`, `fast`, or `off` for one step a press, and one Back undoes all that it went. **Zoom In to Preset** and **Zoom Out to Preset** show the selected tile at the next of 25, 50, 75, 100, 125, 150, 200, 300, and 400%; levels over 100% need **Zoom >100%**.
 
 **View ▸ Allow Diagonal Board Scrolling** is off by default. Board scrolling follows the dominant axis unless you turn it on. Scrollable tiles get the gesture first and keep its momentum. Space-drag always pans freely in both directions. This choice carries across launches.
 
@@ -413,6 +418,8 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
 | File | New HTML Tile | Shift+Primary+H |
 | View | Step Left, Step Down, Step Up, Step Right | Ctrl+Alt+←, ↓, ↑, → or Ctrl+Alt+H, J, K, L; Cmd+Option on macOS |
+| View | Previous Tile, Next Tile | Ctrl+Alt+Shift+Super+←, → (Win on Windows, Cmd on macOS) |
+| View | Zoom In to Preset, Zoom Out to Preset | Ctrl+Alt+Shift+Super+↑, ↓ (Win on Windows, Cmd on macOS) |
 | View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
 | View | Increase, Decrease, Reset Chrome Text Size | Cmd+Option+=, Cmd+Option+−, Cmd+Option+0 on macOS; unbound on Linux and Windows |
 | Object | Zoom Content In, Zoom Content Out, Reset Content Zoom | Ctrl+Cmd+=, Ctrl+Cmd+−, Ctrl+Cmd+0 on macOS; Ctrl+Alt+=, Ctrl+Alt+−, Ctrl+Alt+0 on Linux and Windows, where Super or Win instead of Alt also works |
@@ -598,7 +605,7 @@ In a terminal, Ctrl+W belongs to the shell on Linux and Windows. Press Ctrl+Shif
 
 An intervening host edit or deletion can cancel the drag or cause the host to refuse the release. The footer reports the outcome and the viewer shows the host's geometry. If the connection ends before the reply arrives, the viewer does not retry the write. Reconnect to see what the host saved.
 
-Use **+**, `b`, or **File ▸ Open Board…** to list open boards on the connected host. Type to filter by title or ID. Right-click a tab to close it or the others, or to copy the path of its folder. A middle click closes a tab too. Move with ↑/↓ or Ctrl+P/Ctrl+N (`k`/`j` with an empty filter), then press Enter or click a board. Press Esc or click outside to dismiss. The first visit fits the board if no viewport was saved.
+Use **+**, `b`, or **File ▸ Open Board…** to list the boards open on the connected host, and over SSH or a relay [its closed boards](#manage-local-boards) too. Type to filter by title or ID. Right-click a tab to close it or the others, or to copy the path of its folder. A middle click closes a tab too. Move with ↑/↓ or Ctrl+P/Ctrl+N (`k`/`j` with an empty filter), then press Enter or click a board. Press Esc or click outside to dismiss. The first visit fits the board if no viewport was saved.
 
 Board picker shortcuts don't take keys away from the ask composer. An answer draft stays with its board; review it if the board or ask changed before sending.
 

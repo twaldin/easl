@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -295,7 +296,14 @@ func (r *Router) sweepComposerExits(foreground func(int) (int, bool)) {
 	var pendingQueues []pending
 	for _, b := range r.reg.SortedBoards() {
 		queues := b.ComposerQueues()
+		now := time.Now()
 		for tile, terminal := range b.Objects() {
+			if board.ManagedAttach(terminal) {
+				if board.ManagedLeaseExpired(terminal, now) && board.LifecycleState(terminal) != "" {
+					_ = b.Sending(func() error { return b.ExpireManagedLease(tile) }, nil)
+				}
+				continue // Foreground observations describe only the viewer.
+			}
 			token := queues[tile]
 			if (token == "" && !board.NotifyingReports(terminal)) || board.TerminalHost(terminal) != "" ||
 				r.typing[tile] > 0 || b.AwaitsRelaunchedAgent(tile) {

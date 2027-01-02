@@ -20,6 +20,10 @@ pub(super) const SWATCHES: [(DrawingColor, &str); 7] = [
 const TOOL: f32 = 28.;
 const STYLE: f32 = 24.;
 const GAP: f32 = 6.;
+/// Minimum clear width on either side of the toolbar for pills to sit beside it instead of below it.
+pub(super) const CALLOUT_SIDE_MIN: f32 = 192.;
+/// Minimum gap between a pill on the toolbar row and the drawing toolbar.
+const CALLOUT_TOOLBAR_GAP: f32 = 16.;
 /// Around the buttons of a bar: its edge, and the space to them.
 const AROUND: f32 = 2. * (1. + INSET);
 
@@ -96,7 +100,7 @@ impl Viewer {
         }
         let writable = self.writable_scene().is_some()
             || self.menu.is_some() && super::editable(&self.availability, &self.scene).is_some();
-        Some(Layout::new(viewport, self.chrome_text(), writable, self.styles_apply()))
+        Some(Layout::new(viewport, self.chrome_text(), writable, writable && self.styles_apply()))
     }
 
     /// Whether a color or a fill would change something: what is drawn next, or a drawing that is selected.
@@ -109,8 +113,17 @@ impl Viewer {
 
     /// How far down `viewport` the toolbar reaches, also while a dialog hides it.
     pub(super) fn toolbar_bottom(&self, viewport: Frame) -> f64 {
-        let bar = Layout::new(viewport, self.chrome_text(), true, false);
+        let bar = Layout::new(viewport, self.chrome_text(), true, self.styles_apply());
         if self.hide_board_chrome || self.mod_replaces_tools(viewport) || !bar.fits(viewport) { 0. } else { bar.bottom() - viewport.y }
+    }
+
+    /// How far down `viewport` the toolbar and any active styles bar reach.
+    pub(super) fn toolbar_with_styles_bottom(&self, viewport: Frame) -> f64 {
+        self.toolbar_for_callouts(viewport).map_or(0., |bar| bar.bottom() - viewport.y)
+    }
+
+    fn toolbar_for_callouts(&self, viewport: Frame) -> Option<Layout> {
+        self.drawing_toolbar_layout(viewport).filter(|bar| bar.fits(viewport) && !self.mod_replaces_tools(viewport))
     }
 
     /// Where an opt-in top Prompt fits beneath the drawing and away-notice controls.
@@ -119,30 +132,20 @@ impl Viewer {
             return None;
         }
         let chrome = self.chrome_text();
-        let bar = Layout::new(viewport, chrome, true, self.styles_apply());
-        let pills = f64::from(chrome.px(26.));
-        let top = if !self.hide_board_chrome && bar.fits(viewport) {
-            bar.bottom() + f64::from(GAP) + pills
-        } else {
-            viewport.y + 12. + pills
-        };
+        let bar = self.drawing_toolbar_layout(viewport).filter(|bar| bar.fits(viewport));
+        let top = top_prompt_row(viewport, bar, f64::from(chrome.px(26.)));
         let mod_row = self.mod_prompt_height(viewport).map_or(0., f64::from);
         let room = viewport.y + viewport.h - top - self.tile_bar_height(scene, false) - mod_row;
         (room >= f64::from(chrome.px(180.))).then_some(top)
     }
 
-    /// What is free in the row of the toolbar, `margin` from it and from the sides of `viewport`, in stretches of
-    /// `least` at least, and where in it something `height` high goes. Where there is none, below the toolbar.
+    /// What is free in the row of the toolbar, `margin` from the sides of `viewport` and clear of the toolbar, in
+    /// stretches of `least` at least, and where in it something `height` high goes. Where there is none, below the toolbar.
     pub(super) fn beside_toolbar(&self, viewport: Frame, margin: f64, height: f64, least: f64) -> (f64, Vec<[f64; 2]>) {
-        let ends = [viewport.x + margin, viewport.x + viewport.w - margin];
-        let bar = Layout::new(viewport, self.chrome_text(), true, false);
-        if self.hide_board_chrome || self.mod_replaces_tools(viewport) || !bar.fits(viewport) {
-            return (viewport.y + margin, vec![ends]);
-        }
-        let bar = bar.bounds;
-        let free: Vec<_> = [[ends[0], bar.x - margin], [bar.x + bar.w + margin, ends[1]]].into_iter()
-            .filter(|[from, to]| to - from >= least).collect();
-        if free.is_empty() { (bar.y + bar.h + f64::from(GAP), vec![ends]) } else { (bar.y + (bar.h - height) / 2., free) }
+        let chrome = self.chrome_text();
+        let bar = self.toolbar_for_callouts(viewport);
+        let toolbar_margin = margin.max(f64::from(chrome.px(CALLOUT_TOOLBAR_GAP))).ceil();
+        beside_toolbar_layout(viewport, bar, margin, toolbar_margin, height, least)
     }
 
     pub(super) fn view_below_toolbar(&self, viewport: Frame, shown: Frame) -> Option<Frame> {
@@ -207,6 +210,33 @@ impl Viewer {
                 element.paint(window, cx);
             }
         }).absolute().inset_0())
+    }
+}
+
+fn top_prompt_row(viewport: Frame, bar: Option<Layout>, pill_height: f64) -> f64 {
+    bar.map_or(viewport.y + 12., |bar| (bar.bottom() + f64::from(GAP)).ceil()) + pill_height
+}
+
+fn beside_toolbar_layout(
+    viewport: Frame, bar: Option<Layout>, margin: f64, toolbar_margin: f64, height: f64, least: f64,
+) -> (f64, Vec<[f64; 2]>) {
+    let ends = [(viewport.x + margin).ceil(), (viewport.x + viewport.w - margin).floor()];
+    let full = if ends[1] > ends[0] { vec![ends] } else { Vec::new() };
+    let Some(bar) = bar else {
+        return ((viewport.y + margin).ceil(), full);
+    };
+    let bounds = bar.bounds;
+    let free: Vec<_> = [
+        [ends[0], (bounds.x - toolbar_margin).floor()],
+        [(bounds.x + bounds.w + toolbar_margin).ceil(), ends[1]],
+    ]
+        .into_iter()
+        .filter(|[from, to]| to - from >= least)
+        .collect();
+    if free.is_empty() {
+        ((bar.bottom() + f64::from(GAP)).ceil(), full)
+    } else {
+        ((bounds.y + (bounds.h - height) / 2.).round(), free)
     }
 }
 
@@ -326,6 +356,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn beside_toolbar_drops_below_when_narrow_and_clears_styles_bar() {
+        for scale in [100, 115, 130, 150] {
+            let chrome = ChromeTextSize::from_percent(scale).unwrap();
+            let height = f64::from(chrome.px(26.));
+            let least = f64::from(chrome.px(CALLOUT_SIDE_MIN));
+            let toolbar_margin = 12_f64.max(f64::from(chrome.px(CALLOUT_TOOLBAR_GAP))).ceil();
+            for styled in [false, true] {
+                // Default macOS 960x552 with 440px Work panel (520px canvas) drops cleanly below the toolbar.
+                let narrow = Frame { x: 0., y: 0., w: 520., h: 520. };
+                let bar = Layout::new(narrow, chrome, true, styled);
+                let (y, free) = beside_toolbar_layout(narrow, Some(bar), 12., toolbar_margin, height, least);
+                assert!(y >= bar.bottom() + f64::from(GAP), "scale={scale} styled={styled}: y={y} bottom={}", bar.bottom());
+                assert_eq!(free, vec![[12., 508.]]);
+            }
+            // Default 960px width with Work closed stays beside the toolbar at 100% with clear separation.
+            if scale == 100 {
+                let wide = Frame { x: 0., y: 0., w: 960., h: 656. };
+                let bar = Layout::new(wide, chrome, true, false);
+                let (y, free) = beside_toolbar_layout(wide, Some(bar), 12., toolbar_margin, height, least);
+                assert!(y < bar.bottom());
+                assert_eq!(free.len(), 2);
+                assert!(bar.bounds.x - free[0][1] >= toolbar_margin);
+                assert!(free[1][0] - (bar.bounds.x + bar.bounds.w) >= toolbar_margin);
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn every_button_press_in_a_click_sequence_advances_fill() {
@@ -351,6 +409,45 @@ mod tests {
                     assert_eq!(viewer.read(cx).drawing_style.fill, expected);
                 }).unwrap();
             }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pills_on_a_narrow_read_only_board_stay_below_its_one_visible_tool() {
+        super::super::tests::with_keyboard_board(serde_json::json!([]), |cx, handle| {
+            handle.update(cx, |viewer, _, _| {
+                let viewport = Frame { x: 0., y: 0., w: 200., h: 552. };
+                viewer.scene.as_mut().unwrap().opening = None;
+                viewer.set_chrome_text(ChromeTextSize::from_percent(150).unwrap());
+                let chrome = viewer.chrome_text();
+                let actual = viewer.drawing_toolbar_layout(viewport).unwrap();
+                assert!(actual.fits(viewport) && !actual.writable);
+                let height = f64::from(chrome.px(26.));
+                let (y, free) = viewer.beside_toolbar(viewport, 12., height, f64::from(chrome.px(CALLOUT_SIDE_MIN)));
+                assert_eq!(free, [[12., 188.]]);
+                assert!(y > actual.bottom());
+                assert_eq!(viewer.toolbar_with_styles_bottom(viewport), actual.bottom());
+                assert!(top_prompt_row(viewport, Some(actual), height) >= y + height);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn toolbar_with_styles_bottom_clears_styles_when_drawing_tool_active() {
+        super::super::tests::with_keyboard_board(serde_json::json!([]), |cx, handle| {
+            handle.update(cx, |viewer, window, _| {
+                let viewport = viewer.viewport(window);
+                let plain = viewer.toolbar_bottom(viewport);
+                assert_eq!(viewer.toolbar_with_styles_bottom(viewport), plain);
+                viewer.tool = Tool::Shape(super::super::ShapeTool::Rect);
+                let with_styles = viewer.toolbar_with_styles_bottom(viewport);
+                let styles = Layout::new(viewport, viewer.chrome_text(), true, true).styles.unwrap();
+                assert_eq!(viewer.toolbar_bottom(viewport), with_styles);
+                assert!(with_styles >= styles.y + styles.h - viewport.y);
+                assert!(with_styles > plain);
+            }).unwrap();
         });
     }
 }

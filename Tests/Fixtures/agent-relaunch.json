@@ -23,6 +23,9 @@
     { "note": "no known agent: its command again, with the args", "kind": "aider", "command": ["aider", "--yes"], "session": null, "model": "gpt-5", "thinking": null, "args": ["--x"],
       "relaunch": { "argv": ["aider", "--yes", "--x"], "command": ["aider", "--yes", "--x"] } },
     { "note": "no known agent has no session to resume", "kind": "aider", "command": ["aider"], "session": "x", "model": null, "thinking": null, "args": [], "relaunch": null },
+    { "note": "an externally managed OMP session cannot be resumed by Easl", "kind": "omp-managed", "command": ["tstack-v2", "owner", "attach", "sky"], "session": "s-1", "model": "opus", "thinking": "high", "args": [], "relaunch": null },
+    { "note": "a fresh managed terminal runs its attachment command, not another OMP", "kind": "omp-managed", "command": ["tstack-v2", "owner", "attach", "sky"], "session": null, "model": "opus", "thinking": "high", "args": [],
+      "relaunch": { "argv": ["tstack-v2", "owner", "attach", "sky"], "command": ["tstack-v2", "owner", "attach", "sky"] } },
     { "kind": null, "command": ["/bin/cat"], "session": null, "model": null, "thinking": null, "args": [],
       "relaunch": { "argv": ["/bin/cat"], "command": ["/bin/cat"] } }
   ]
