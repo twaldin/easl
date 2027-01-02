@@ -3,8 +3,8 @@
 
 use super::composer::{rfc3339, submission_id};
 use super::web_engine::{
-    Budget, Engine, Event, Fault, Lease, ORIGIN, Page, REDRAWN, RENDERED, RESIZED, Share, TALLEST, View, bordered, input, picture,
-    within,
+    Answer, Budget, Engine, Event, Fault, Lease, ORIGIN, Page, REDRAWN, RENDERED, RESIZED, Share, TALLEST, View, bordered, input,
+    picture, within,
 };
 use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, on_a_drive, video_file};
 use super::web_message::{
@@ -54,6 +54,8 @@ const PATIENT_SETTLE: Duration = Duration::from_secs(30);
 const NO_VIDEO: &str = "Can't play video";
 /// How long a page that the user left may take over its last picture.
 const LEAVE: Duration = Duration::from_secs(3);
+/// How long a page whose window comes back from hidden may take to draw at its own size again.
+const RETURNS: Duration = Duration::from_millis(300);
 /// Messages that a page has waiting at once, and the work for it that runs: Swift's `HtmlWorkQueue`.
 const WAITING: usize = 68;
 const RUNNING: usize = 4;
@@ -645,6 +647,8 @@ struct Session {
     laid_out: (Sender<()>, Receiver<()>),
     /// The browser's window that the page is in, and whether that shows.
     window: Mutex<(Option<i64>, bool)>,
+    /// Its window is returning from minimized and has not redrawn at its emulated size yet.
+    returning: Mutex<Option<Receiver<Answer>>>,
     /// How many pixels of the page's window one of the page is. More than one draws text that a zoom
     /// enlarges as sharp as the display is.
     fine: Mutex<f64>,
@@ -724,6 +728,7 @@ impl Session {
             came: channel::bounded(1),
             laid_out: channel::bounded(1),
             window: Mutex::new((None, true)),
+            returning: Mutex::new(None),
             fine: Mutex::new(1.),
             laid: Mutex::new((None, window)),
             messages: Budget::new(WAITING),
@@ -743,7 +748,7 @@ impl Session {
     }
 
     /// Has the page draw as much as the user is near.
-    fn approach(&self, change: impl FnOnce(&mut Near)) {
+    fn approach(self: &Arc<Self>, change: impl FnOnce(&mut Near)) {
         let (before, now) = {
             let mut near = self.near.lock().unwrap();
             let before = *near;
@@ -754,7 +759,7 @@ impl Session {
             let _ = self.came.0.try_send(());
         }
         if now.at() && !before.at() || now.shown != before.shown {
-            self.show(now.shown);
+            self.set_shown(now.shown);
         }
     }
 
@@ -774,12 +779,55 @@ impl Session {
     }
 
     /// Shows the page to its browser, which draws nothing of one that is hidden.
-    fn show(&self, shown: bool) {
+    fn show(&self, shown: bool) -> Option<Receiver<Answer>> {
         let mut window = self.window.lock().unwrap();
         if std::mem::replace(&mut window.1, shown) != shown
             && let Some(id) = window.0
         {
-            self.page.show(id, shown);
+            return Some(self.page.show(id, shown));
+        }
+        None
+    }
+
+    /// Shows or hides the page's window. When returning from hidden, waits for Chrome to finish
+    /// restoring the window before re-applying the emulated viewport size and restarting frames.
+    /// On macOS, un-minimizing resets the headless window to its own bounds (e.g. 800x600) until
+    /// told its size anew.
+    fn set_shown(self: &Arc<Self>, shown: bool) {
+        let Some(turns) = self.show(shown) else {
+            return;
+        };
+        if !shown {
+            *self.returning.lock().unwrap() = None;
+            return;
+        }
+        *self.returning.lock().unwrap() = Some(turns.clone());
+        smol::spawn(self.clone().returned(turns)).detach();
+    }
+
+    async fn returned(self: Arc<Self>, turns: Receiver<Answer>) {
+        let _ = within(RETURNS, turns.recv()).await;
+        let view = {
+            if !self.returning.lock().unwrap().as_ref().is_some_and(|last| last.same_channel(&turns)) {
+                return;
+            }
+            let object = self.object.lock().unwrap();
+            self.magnify_layout(&object, true)
+        };
+        let [w, h] = view.sides();
+        let dpr = view.effective_density(self.page.display());
+        let _ = within(RETURNS, self.page.call("Runtime.evaluate", json!({
+            "expression": drawn_at(w, h, dpr), "awaitPromise": true, "silent": true,
+        }))).await;
+        let mut returning = self.returning.lock().unwrap();
+        if !returning.as_ref().is_some_and(|last| last.same_channel(&turns)) {
+            return;
+        }
+        *returning = None;
+        drop(returning);
+        if self.casting.load(Ordering::SeqCst) {
+            let view = self.object.lock().unwrap().view(*self.size.lock().unwrap(), Some(*self.density.lock().unwrap()));
+            self.start_screencast(view);
         }
     }
 
@@ -789,7 +837,7 @@ impl Session {
         let mut window = self.window.lock().unwrap();
         window.0 = Some(id);
         if !window.1 {
-            self.page.show(id, false);
+            drop(self.page.show(id, false));
         }
     }
 
@@ -1163,20 +1211,28 @@ impl Session {
 
     /// Lays the page out for its tile's size and zoom, and has its pictures follow.
     fn reshape(&self, object: &Object) {
+        let view = self.magnify_layout(object, false);
+        if self.casting.load(Ordering::SeqCst) {
+            self.start_screencast(view);
+        }
+    }
+
+    fn magnify_layout(&self, object: &Object, force: bool) -> View {
         let view = object.view(*self.size.lock().unwrap(), Some(*self.density.lock().unwrap()));
         let fine = self.page.magnify(view);
         *self.fine.lock().unwrap() = fine;
         let window = view.sides().map(|side| (side * fine).round());
         let mut laid = self.laid.lock().unwrap();
-        if laid.1 != window {
+        if force || laid.0.is_none() || laid.1 != window {
             *laid = (Some(Instant::now()), window);
         }
-        drop(laid);
-        if self.casting.load(Ordering::SeqCst) {
-            // A film's frames are cheaper as JPEG; text keeps its edges only as PNG.
-            let format = if self.video.is_some() { json!({"format": "jpeg", "quality": 90}) } else { json!({"format": "png"}) };
-            self.page.screencast(view, format);
-        }
+        view
+    }
+
+    fn start_screencast(&self, view: View) {
+        // A film's frames are cheaper as JPEG; text keeps its edges only as PNG.
+        let format = if self.video.is_some() { json!({"format": "jpeg", "quality": 90}) } else { json!({"format": "png"}) };
+        self.page.screencast(view, format);
     }
 
     /// Tells once the page has been laid out with its fonts. What it draws after that may still change it.
@@ -1701,7 +1757,10 @@ async fn used(
 /// The page as the user left it, with a video paused where it was, and whether it opens like that again.
 async fn leave(session: &Session) -> Result<(Drawn, bool), Fault> {
     // The browser draws no picture of a hidden page.
-    session.show(true);
+    *session.returning.lock().unwrap() = None;
+    if let Some(turns) = session.show(true) {
+        let _ = within(RETURNS, turns.recv()).await;
+    }
     session.page.post("Page.stopScreencast", json!({}));
     let mut scrolled = Scrolled::default();
     if session.video.is_none() {
@@ -1718,6 +1777,11 @@ async fn leave(session: &Session) -> Result<(Drawn, bool), Fault> {
     // A capture has the page's own density, whatever its window is.
     let view = session.object.lock().unwrap().view(*session.size.lock().unwrap(), Some(session.page.display()));
     session.page.resize(view);
+    let [w, h] = view.sides();
+    let dpr = view.effective_density(session.page.display());
+    let _ = within(RETURNS, session.page.call("Runtime.evaluate", json!({
+        "expression": drawn_at(w, h, dpr), "awaitPromise": true, "silent": true,
+    }))).await;
     let image = session.page.capture().await?;
     let object = session.object.lock().unwrap();
     let memory = *session.memory.lock().unwrap();
@@ -1896,7 +1960,7 @@ impl Wheels {
     }
 }
 
-async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
+async fn send(session: &Arc<Session>, event: Input, wheel: &mut Wheels) {
     session.visited.store(true, Ordering::SeqCst);
     if let Input::Event(event) = &event {
         session.approach(|near| near.follow(event));
@@ -1970,7 +2034,19 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
 /// nobody sees draws nothing more, and one that is at rest sends nothing. One that the user is not at
 /// goes slowly, and stops if it never rests. Ends only with the page, or if one of its pictures is not
 /// one that can be shown: neither would the next ones be.
-async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Output>) -> Fault {
+/// A script that ends once the page has painted at its restored CSS viewport and density.
+fn drawn_at(w: f64, h: f64, dpr: f64) -> String {
+    format!(
+        "new Promise((done) => {{\n\
+  let left = 2;\n\
+  const look = () => Math.abs(innerWidth - {w}) <= 1 && Math.abs(innerHeight - {h}) <= 1 \
+&& Math.abs(devicePixelRatio - {dpr}) < 0.01 && !left-- ? done() : requestAnimationFrame(look);\n\
+  look();\n\
+}})"
+    )
+}
+
+async fn present(session: &Arc<Session>, frames: Receiver<Event>, output: Sender<Output>) -> Fault {
     #[derive(Deserialize)]
     struct Sent {
         #[serde(rename = "sessionId")]
@@ -1998,6 +2074,10 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
             frame = newer;
         }
         let Some(Sent { id, metadata }) = frame.params() else { break };
+        if session.returning.lock().unwrap().is_some() {
+            acknowledge(id);
+            continue;
+        }
         let Some(image) = smol::unblock(move || picture(frame.json(), format)).await else { break };
         let (laid, window) = *session.laid.lock().unwrap();
         // Until the page is as large as its tile, that stretches what it has.
@@ -2031,9 +2111,10 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         next = within(PACE / 4, frames.recv()).await.and_then(Result::ok);
         hurried = if next.is_some() { hurried + 1 } else { 0 };
         if hurried == RESTLESS {
-            session.show(false);
+            session.set_shown(false);
             session.alone(RELOOK).await;
-            session.show(session.near.lock().unwrap().shown);
+            let shown = session.near.lock().unwrap().shown;
+            session.set_shown(shown);
             hurried -= 2;
         }
     }
@@ -2170,6 +2251,67 @@ mod session_tests {
             let told = rig.session.event(event, &tasks);
             assert!(matches!(told, Some(Told::Typing(flag)) if flag == on), "expected Told::Typing({on})");
         }
+    }
+
+    #[test]
+    fn returning_a_hidden_html_page_restores_its_size_before_restarting_frames() {
+        let rig = rig(local());
+        *rig.session.size.lock().unwrap() = [618., 1082.];
+        *rig.session.density.lock().unwrap() = 2.;
+        rig.session.window.lock().unwrap().0 = Some(7);
+        rig.session.casting.store(true, Ordering::SeqCst);
+
+        // Hiding minimizes the window.
+        rig.session.approach(|near| near.shown = false);
+        let hide = sent(&rig.calls.try_recv().unwrap());
+        assert_eq!(hide["method"], "Browser.setWindowBounds");
+        assert_eq!(hide["params"]["bounds"]["windowState"], "minimized");
+        assert!(rig.session.returning.lock().unwrap().is_none());
+
+        // Returning into view sets `returning`, waits for setWindowBounds, re-applies setVisibleSize +
+        // setDeviceMetricsOverride, waits for drawn_at, clears `returning`, and restarts screencast.
+        rig.session.approach(|near| near.shown = true);
+        assert!(rig.session.returning.lock().unwrap().is_some());
+
+        smol::block_on(async {
+            let show = sent(&rig.calls.recv().await.unwrap());
+            assert_eq!(show["method"], "Browser.setWindowBounds");
+            assert_eq!(show["params"]["bounds"]["windowState"], "normal");
+            rig.session.page.reply(&show, json!({}));
+
+            let mut saw_visible = false;
+            let mut saw_metrics = false;
+            let eval = loop {
+                let call = sent(&rig.calls.recv().await.unwrap());
+                match call["method"].as_str().unwrap() {
+                    "Emulation.setVisibleSize" => {
+                        assert_eq!(call["params"], json!({"width": 618., "height": 1082.}));
+                        saw_visible = true;
+                    }
+                    "Emulation.setDeviceMetricsOverride" => {
+                        assert_eq!(call["params"]["width"], 618);
+                        assert_eq!(call["params"]["height"], 1082);
+                        saw_metrics = true;
+                    }
+                    "Runtime.evaluate" => break call,
+                    _ => {}
+                }
+            };
+            assert!(saw_visible && saw_metrics, "must restore visible size and metrics before evaluating");
+            assert!(rig.session.returning.lock().unwrap().is_some(), "returning stays armed until drawn_at resolves");
+            rig.session.page.reply(&eval, json!({"result": {"type": "undefined"}}));
+
+            let mut restarted = false;
+            for _ in 0..4 {
+                let call = sent(&rig.calls.recv().await.unwrap());
+                if call["method"] == "Page.startScreencast" {
+                    restarted = true;
+                    break;
+                }
+            }
+            assert!(restarted, "screencast must restart after returning page draws at its emulated size");
+            assert!(rig.session.returning.lock().unwrap().is_none());
+        });
     }
 
     #[test]

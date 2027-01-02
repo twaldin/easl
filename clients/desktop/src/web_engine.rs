@@ -873,6 +873,11 @@ impl View {
         }
     }
 
+    /// Effective devicePixelRatio for `view` on a display of `display`.
+    pub(super) fn effective_density(self, display: f64) -> f64 {
+        self.density(display).unwrap_or(display)
+    }
+
     fn metrics(self, display: f64) -> Value {
         let [w, h] = self.sides();
         json!({"width": w as u32, "height": h as u32, "deviceScaleFactor": self.density(display).unwrap_or(0.), "mobile": false})
@@ -1215,7 +1220,11 @@ impl Page {
 
     /// Its size, and the colors that the app has now.
     fn dress(&self, view: View) -> impl Iterator<Item = (&'static str, Value)> + use<> {
-        [("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display))]
+        let [w, h] = view.sides();
+        [
+            ("Emulation.setVisibleSize", json!({"width": w as u32, "height": h as u32})),
+            ("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display)),
+        ]
             .into_iter()
             .chain(Self::look_calls())
     }
@@ -1301,6 +1310,8 @@ impl Page {
     }
 
     pub(super) fn resize(&self, view: View) {
+        let [w, h] = view.sides();
+        self.post("Emulation.setVisibleSize", json!({"width": w as u32, "height": h as u32}));
         self.post("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display));
     }
 
@@ -1347,9 +1358,9 @@ impl Page {
 
     /// Shows or hides `window`, the page's own. In a hidden one the page draws nothing, and its timers
     /// hardly run.
-    pub(super) fn show(&self, window: i64, shown: bool) {
+    pub(super) fn show(&self, window: i64, shown: bool) -> Receiver<Answer> {
         let state = if shown { "normal" } else { "minimized" };
-        self.lease.post("Browser.setWindowBounds", json!({"windowId": window, "bounds": {"windowState": state}}));
+        self.lease.send("Browser.setWindowBounds", json!({"windowId": window, "bounds": {"windowState": state}}))
     }
 
     /// Ends the page at once, with all it could reach.
