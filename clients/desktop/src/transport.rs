@@ -53,7 +53,7 @@ mod language_server;
 #[path = "work_feed.rs"]
 mod work_feed;
 #[cfg(feature = "viewer")]
-pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
+pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work, run_host_command};
 #[cfg(feature = "viewer")]
 pub use language_server::{
     file_url, Answer as CodeAnswer, Callable, Calls, CodeHost, Declared, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble,

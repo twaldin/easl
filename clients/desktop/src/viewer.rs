@@ -30,6 +30,10 @@ mod callouts;
 mod draws_on;
 #[path = "scroll_bars.rs"]
 mod scroll_bars;
+#[path = "mod_chrome.rs"]
+mod mod_chrome;
+#[path = "mod_controls.rs"]
+mod mod_controls;
 #[path = "settings_window.rs"]
 mod settings_window;
 #[path = "footer.rs"]
@@ -343,6 +347,8 @@ pub(crate) struct Viewer {
     attention: attention::Attention,
     walk: walkthrough::Walk,
     tile_bar: tile_bar::TileBar,
+    mod_chrome: mod_chrome::ModChrome,
+    mods_subscription: Option<gpui::Subscription>,
     link_notice: Option<(String, &'static str)>,
     reveal: Option<scene_chrome::Reveal>,
     selection: Selection,
@@ -601,6 +607,7 @@ fn open_with_config(
             if !active {
                 viewer.attention.focus_tile = None;
                 viewer.space_down = false;
+                viewer.exit_mod_keys(cx);
                 viewer.shortcuts.cancel_recording();
                 if viewer.close_menu() || viewer.shortcuts.is_open() {
                     cx.notify();
@@ -616,8 +623,13 @@ fn open_with_config(
                 }
                 viewer.answering.blur();
                 viewer.step_keys.captured.clear();
-            } else if viewer.terminals.return_to_window(viewer.selection.single()) | viewer.changes.look_now() {
-                cx.notify();
+            } else {
+                if viewer.terminals.return_to_window(viewer.selection.single()) | viewer.changes.look_now() {
+                    cx.notify();
+                }
+                if viewer.mods_subscription.is_some() {
+                    viewer.ask_mods(easl_desktop::mods::Ask::Read, cx);
+                }
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
@@ -638,6 +650,9 @@ fn open_with_config(
             let (ready, pending) = smol::channel::bounded(1);
             viewer.preferences_pending = Some(pending);
             viewer.follow_settings(dir.clone(), ready.clone(), cx);
+            if served {
+                viewer.mods_subscription = Some(viewer.start_mods(dir.clone(), cx));
+            }
             cx.spawn_in(window, async move |this, cx| {
                 let (expanded, chrome, diagonal, lasso) = smol::unblock(move || {
                     let read = |name| connect::read_preference(&dir, name);
@@ -763,6 +778,8 @@ impl Viewer {
             attention: attention::Attention::default(),
             walk: walkthrough::Walk::default(),
             tile_bar: Default::default(),
+            mod_chrome: Default::default(),
+            mods_subscription: None,
             link_notice: None,
             reveal: None,
             selection: Selection::default(),
@@ -2787,6 +2804,10 @@ impl Viewer {
     }
 
     fn canvas_for(&self, window: &Window, panel: bool) -> Frame {
+        self.mod_layout(self.canvas_base(window, panel)).board
+    }
+
+    fn canvas_base(&self, window: &Window, panel: bool) -> Frame {
         let size = window.viewport_size();
         let width = f64::from(size.width);
         let panel = if panel { self.work.open_width(width) } else { 0. };
@@ -2800,8 +2821,15 @@ impl Viewer {
 
     /// The same over `scene`, a board that is about to be shown.
     fn composer_dock_height_on(&self, scene: Option<&Scene>) -> f64 {
+        self.composer_dock_height_in(scene, None)
+    }
+
+    fn composer_dock_height_in(&self, scene: Option<&Scene>, viewport: Option<Frame>) -> f64 {
         let board = scene.is_some() || self.scene.is_some();
-        let prompt = if board && self.composer_wanted() { self.composer.height(scene, self.chrome_text()) } else { 0. };
+        let prompt = if board && self.composer_wanted() {
+            let row = self.mod_prompt_height_in(viewport).map_or(0., f64::from);
+            self.composer.height(scene, self.chrome_text()) + row
+        } else { 0. };
         prompt + self.tile_bar_height(scene)
     }
 
@@ -2822,7 +2850,7 @@ impl Viewer {
 
     fn navigation_viewport(&self, window: &Window) -> Frame {
         let mut viewport = self.viewport(window);
-        viewport.h = (viewport.h - self.composer_dock_height()).max(0.);
+        viewport.h = (viewport.h - self.composer_dock_height_in(None, Some(viewport))).max(0.);
         viewport
     }
 
@@ -2834,7 +2862,7 @@ impl Viewer {
     /// The same over `scene`, a board that is about to be shown.
     fn clear_of_chrome_on(&self, scene: Option<&Scene>, viewport: Frame) -> Frame {
         let top = self.toolbar_bottom(viewport);
-        Frame { y: viewport.y + top, h: (viewport.h - top - self.composer_dock_height_on(scene)).max(0.), ..viewport }
+        Frame { y: viewport.y + top, h: (viewport.h - top - self.composer_dock_height_in(scene, Some(viewport))).max(0.), ..viewport }
     }
 
     fn sync_previews(&mut self, window: &mut Window) {
@@ -3590,6 +3618,10 @@ impl Viewer {
             }
             return;
         };
+        // Mod buttons keep the viewer's focus and pass every key through held(), including X11.
+        if self.mod_key(event, held, window, cx) {
+            return cx.stop_propagation();
+        }
         if self.confirmation.is_some() {
             cx.stop_propagation();
             if !held && self.confirmation_key(&event.keystroke, cx) {
@@ -6184,8 +6216,10 @@ impl Render for Viewer {
         };
         self.answering.follow_selection(self.selection.single());
         self.follow_work_settings();
-        let viewport = self.viewport(window);
-        self.keep_board_fitted(viewport, window.viewport_size());
+        let mods = self.prepare_mod_chrome(self.canvas_base(window, self.work.open), cx);
+        let viewport = mods.board;
+        let mod_docks = self.mod_fit_docks();
+        self.keep_board_fitted(viewport, board_tabs::FitRoom { window: window.viewport_size(), mod_docks });
         if let Some((started, from)) = self.zoom_clamp {
             let remaining = 1. - started.elapsed().as_secs_f64() / 0.14;
             if remaining <= 0. || self.camera.zoom() <= 1. {
@@ -6236,10 +6270,10 @@ impl Render for Viewer {
         self.sync_work(cx);
         self.refresh_work();
         let panel_width = self.work.width(window_width.into());
-        let mut beside = [0.; 2];
+        let beside = [viewport.x as f32, (f64::from(window_width) - viewport.x - viewport.w) as f32];
+        let below = f64::from(window.viewport_size().height) - viewport.y - viewport.h;
         if self.work.open {
             board = board.child(self.work_panel(panel_width, window, cx));
-            beside[usize::from(self.work.side() == Side::Right)] = panel_width as f32;
         }
         self.follow_question_times(cx);
         self.renew_menu(window);
@@ -6340,6 +6374,7 @@ impl Render for Viewer {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                viewer.exit_mod_keys(cx);
                 viewer.agent_calls.acted();
                 if viewer.point_press(event, window, cx) || viewer.press_again(event, window, cx) {
                     return cx.stop_propagation();
@@ -6423,6 +6458,7 @@ impl Render for Viewer {
                     }
                 }),
             )
+            .children(self.begin_mod_buttons(window, cx))
             .child(board)
             .children(slim)
             .children(status.map(|(tabs, status, asks)| {
@@ -6482,11 +6518,13 @@ impl Render for Viewer {
                 .then(|| input_handler(cx)))
             .children(self.terminal_input(cx))
             .children(self.browser_input(window, cx))
-            .children(self.prompt_and_tile_bars(footer_height, beside, pixels(viewport.h), cx))
+            .children(self.prompt_and_tile_bars(below, beside, pixels(viewport.h), cx))
             .children(self.lit_bar(cx))
             .children(self.drawing_overlay(viewport, cx))
-            .children(self.way_back(viewport, footer_height, cx))
-            .children(self.tile_preview(window))
+            .children(self.mod_overlays(mods, cx))
+            .children(self.way_back(viewport, below, cx).map(|pill| pill.child(self.cover_mod_buttons())))
+            .children(self.tile_preview(window).map(|tip| tip.child(self.cover_mod_buttons())))
+            .children(self.mod_key_ring())
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
@@ -7236,21 +7274,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_fitted_board_fits_a_resized_window_until_the_user_moves_the_view() {
+    fn a_fitted_board_fits_changed_chrome_and_windows_until_the_user_moves_the_view() {
         with_keyboard_board(json!([
             {"id":"obj_note", "type":"note", "rev":1, "z":0, "frame":{"x":0, "y":0, "w":3000, "h":2000}, "props":{}},
         ]), |cx, handle| {
             handle.update(cx, |viewer, _, _| {
                 let resize = |viewer: &mut Viewer, w: f64| {
-                    viewer.keep_board_fitted(Frame { x: 0., y: 0., w, h: 900. }, gpui::size(pixels(w), px(944.)));
+                    viewer.keep_board_fitted(Frame { x: 0., y: 0., w, h: 900. },
+                        board_tabs::FitRoom { window: gpui::size(pixels(w), px(900.)), mod_docks: [false; 5] });
                     viewer.camera.zoom()
                 };
                 viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
                 let narrow = resize(viewer, 700.);
                 let wide = resize(viewer, 1400.);
                 assert!(wide > 1.5 * narrow, "{narrow} -> {wide}");
+                let frame = Frame { x: 0., y: 0., w: 1400., h: 600. };
+                let window = gpui::size(px(1400.), px(900.));
+                let wide_at = viewer.camera.offset;
+                viewer.hide_board_chrome = true;
+                viewer.keep_board_fitted(frame, board_tabs::FitRoom { window, mod_docks: [false; 5] });
+                assert_eq!((viewer.camera.zoom(), viewer.camera.offset), (wide, wide_at), "ordinary chrome moved the board");
+                viewer.hide_board_chrome = false;
+                // A mod dock takes space without resizing the window.
+                viewer.keep_board_fitted(frame, board_tabs::FitRoom { window, mod_docks: [false, true, false, false, false] });
+                let above_dock = viewer.camera.zoom();
+                assert!(above_dock < wide);
                 viewer.camera.pan([8., 0.]);
-                assert_eq!(resize(viewer, 700.), wide, "the user's own view changed");
+                let panned = viewer.camera.offset;
+                assert_eq!(resize(viewer, 700.), above_dock, "the user's own view changed");
+                assert_eq!(viewer.camera.offset, panned);
                 // The window gets its size after the board came and before it is drawn.
                 viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
                 assert_eq!(resize(viewer, 1400.), wide);

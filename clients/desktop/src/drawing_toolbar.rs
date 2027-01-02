@@ -69,7 +69,7 @@ impl Layout {
             let w = f64::from(side * count as f32 + px(more + AROUND));
             Frame { x: viewport.x + (viewport.w - w) / 2., y, w, h: f64::from(side + px(AROUND)) }
         };
-        let bounds = bar(12., if writable { TOOLS.len() } else { 1 }, TOOL, 0.);
+        let bounds = bar(viewport.y + 12., if writable { TOOLS.len() } else { 1 }, TOOL, 0.);
         let below = bounds.y + bounds.h + f64::from(GAP);
         let styles = (writable && styled).then(|| bar(below, SWATCHES.len() + 1, STYLE, 1. + 2. * INSET));
         Self { bounds, styles, writable }
@@ -81,7 +81,7 @@ impl Layout {
     }
 
     fn fits(self, space: Frame) -> bool {
-        self.bounds.w.max(self.styles.map_or(0., |styles| styles.w)) <= space.w && self.bottom() + f64::from(GAP) <= space.h
+        self.bounds.w.max(self.styles.map_or(0., |styles| styles.w)) <= space.w && self.bottom() + f64::from(GAP) <= space.y + space.h
     }
 
 }
@@ -110,7 +110,7 @@ impl Viewer {
     /// How far down `viewport` the toolbar reaches, also while a dialog hides it.
     pub(super) fn toolbar_bottom(&self, viewport: Frame) -> f64 {
         let bar = Layout::new(viewport, self.chrome_text(), true, false);
-        if self.hide_board_chrome || !bar.fits(viewport) { 0. } else { bar.bottom() }
+        if self.hide_board_chrome || self.mod_replaces_tools(viewport) || !bar.fits(viewport) { 0. } else { bar.bottom() - viewport.y }
     }
 
     /// What is free in the row of the toolbar, `margin` from it and from the sides of `viewport`, in stretches of
@@ -118,7 +118,7 @@ impl Viewer {
     pub(super) fn beside_toolbar(&self, viewport: Frame, margin: f64, height: f64, least: f64) -> (f64, Vec<[f64; 2]>) {
         let ends = [viewport.x + margin, viewport.x + viewport.w - margin];
         let bar = Layout::new(viewport, self.chrome_text(), true, false);
-        if self.hide_board_chrome || !bar.fits(viewport) {
+        if self.hide_board_chrome || self.mod_replaces_tools(viewport) || !bar.fits(viewport) {
             return (viewport.y + margin, vec![ends]);
         }
         let bar = bar.bounds;
@@ -129,11 +129,11 @@ impl Viewer {
 
     pub(super) fn view_below_toolbar(&self, viewport: Frame, shown: Frame) -> Option<Frame> {
         let toolbar = self.drawing_toolbar_layout(viewport).filter(|bar| bar.fits(viewport))?.bounds;
-        if !toolbar.intersects(shown) {
+        if self.mod_replaces_tools(viewport) || !toolbar.intersects(shown) {
             return None;
         }
         let top = toolbar.y + toolbar.h;
-        Some(Frame { y: top, h: viewport.h - top, ..viewport })
+        Some(Frame { y: top, h: (viewport.y + viewport.h - top).max(0.), ..viewport })
     }
 
     pub(super) fn drawing_overlay(&self, viewport: Frame, cx: &Context<Self>) -> Option<Canvas<[Option<AnyElement>; 3]>> {
@@ -155,9 +155,12 @@ impl Viewer {
         let toolbar = layout.map(|layout| (self.tools(layout.writable, chrome, cx), layout.styles.map(|_| self.styles(chrome, cx))));
         Some(canvas(move |_, window, cx| {
             // The Prompt measures itself in prepaint, before this sibling.
-            let dock = viewer.upgrade().map_or(0., |viewer| viewer.read(cx).composer_dock_height());
+            let (dock, replaced) = viewer.upgrade().map_or((0., false), |viewer| {
+                let viewer = viewer.read(cx);
+                (viewer.composer_dock_height(), viewer.mod_replaces_tools(viewport))
+            });
             let space = Frame { h: (viewport.h - dock).max(0.), ..viewport };
-            let shown = layout.filter(|bar| bar.fits(space));
+            let shown = layout.filter(|bar| !replaced && bar.fits(space));
             let (tools, styles) = toolbar.zip(shown).map_or((None, None), |((tools, styles), layout)| {
                 let mut place = |bar: Div, bounds: Frame| {
                     let mut bar = bar.into_any_element();
@@ -172,11 +175,11 @@ impl Viewer {
                 let mut notice = starts.into_any_element();
                 let measured = notice.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
                 let [w, h] = [measured.width, measured.height].map(f64::from);
-                let top = ((space.h - h) / 2.).max(shown.map_or(0., |bar| bar.bottom() + f64::from(GAP)));
-                if top + h > space.h || w > space.w {
+                let top = (space.y + (space.h - h) / 2.).max(shown.map_or(space.y, |bar| bar.bottom() + f64::from(GAP)));
+                if top + h > space.y + space.h || w > space.w {
                     return None;
                 }
-                notice.prepaint_at(point(pixels(((space.w - w) / 2.).round()), pixels(top.round())), window, cx);
+                notice.prepaint_at(point(pixels((space.x + (space.w - w) / 2.).round()), pixels(top.round())), window, cx);
                 Some(notice)
             });
             [notice, tools, styles]

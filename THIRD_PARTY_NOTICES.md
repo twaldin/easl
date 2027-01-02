@@ -46,6 +46,17 @@ They hold `easld` and [zmx](https://github.com/neurosnap/zmx)'s own release bina
 | [goldmark](https://github.com/yuin/goldmark) | 1.7.17 | MIT | (c) 2019 Yusuke Inuzuka |
 | [golang.org/x/net](https://pkg.go.dev/golang.org/x/net), [x/sys](https://pkg.go.dev/golang.org/x/sys), [x/text](https://pkg.go.dev/golang.org/x/text), and [Go](https://go.dev)'s standard library | 0.55.0, 0.45.0, 0.37.0, 1.26 | BSD-3-Clause (the text under "Go image") | Copyright 2009 The Go Authors |
 
+### Easl Desktop mod interpreter
+
+The mod engine is compiled to WebAssembly. Its source and build script are in `clients/desktop/src/mods/guest`.
+
+| Component | Version | License | Copyright |
+| --- | --- | --- | --- |
+| [QuickJS-NG](https://github.com/quickjs-ng/quickjs) | 0.18.0 | MIT | (c) 2017-2026 Fabrice Bellard, 2017-2024 Charlie Gordon, 2023-2026 Ben Noordhuis and Saúl Ibarra Corretgé |
+| [rquickjs](https://github.com/DelSkayn/rquickjs) | 0.15.0 | MIT | rquickjs contributors |
+| [wasi-libc](https://github.com/WebAssembly/wasi-libc) | wasi-sdk 24 | MIT or Apache-2.0 with LLVM exception | WebAssembly Community Group and contributors |
+| [Wasmi](https://github.com/wasmi-labs/wasmi) | 2.0.6 | MIT or Apache-2.0 | Wasmi contributors |
+
 ### Inside the libghostty binary
 
 `libghostty.a`, the xcframework libghostty-spm downloads and easl links statically, is Ghostty built by Zig 0.16 together with these libraries, Zig packages and fonts. Versions are the ones Ghostty pins at commit 3c47ca159368 (its `build.zig.zon` and those under `pkg/` and `src/stb/`); the archive's object files, symbols and embedded font names match them.
