@@ -35,6 +35,11 @@ impl Picked {
         (self.selects && (from.0..=to.0).contains(&index) && start < end).then_some(start..end)
     }
 
+    /// Whether the pointer still holds it.
+    pub(super) fn held(&self) -> bool {
+        self.held.is_some()
+    }
+
     pub(super) fn key(&self) -> (Spot, Spot, bool) {
         (self.from, self.to, self.selects)
     }

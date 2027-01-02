@@ -17,7 +17,7 @@ use easl_desktop::{BoardObject, Camera, Drawer, Frame, Kind, Link, Scene, PageLo
 use crate::palette::rgb;
 use gpui::{
     Canvas, Context, CursorStyle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, div,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, div,
     prelude::*, px, };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
@@ -1346,7 +1346,7 @@ impl Browsers {
         self.over == Some(ticket)
     }
 
-    pub(super) fn begin_wheel(&mut self, target: Target, event: &ScrollEvent, started: bool) -> Wheel {
+    pub(super) fn begin_wheel(&mut self, target: Target, event: &ScrollEvent, origin: Option<Point<Pixels>>) -> Wheel {
         self.point(Some(target.ticket));
         let gesture = if self.active(target.ticket).is_some_and(|job| job.scroll_gestures) {
             self.next_gesture += 1;
@@ -1355,7 +1355,8 @@ impl Browsers {
             None
         };
         let precise = matches!(event.delta, ScrollDelta::Pixels(_));
-        let mut wheel = Wheel::new(target.ticket, target.point(xy(event.position)), gesture, event.modifiers.shift, precise, started);
+        let position = target.point(xy(origin.unwrap_or(event.position)));
+        let mut wheel = Wheel::new(target.ticket, position, gesture, event.modifiers.shift, precise, origin.is_some());
         if precise {
             wheel.scale = [target.size[0] / target.fit.w, target.size[1] / target.fit.h];
         }
@@ -2695,7 +2696,7 @@ pub(crate) mod tests {
         let target = Target { ticket: 1, fit: Frame { x: 0., y: 0., w: 10., h: 10. }, size: [10.; 2] };
         let mut scroll = ScrollEvent { position: gpui::point(px(1.), px(2.)), ..Default::default() };
         scroll.delta = ScrollDelta::Pixels(gpui::point(px(0.), px(5.)));
-        let mut legacy = browsers.begin_wheel(target, &scroll, true);
+        let mut legacy = browsers.begin_wheel(target, &scroll, Some(scroll.position));
         scroll.touch_phase = TouchPhase::Moved;
         browsers.wheel(&mut legacy, &scroll);
         assert_eq!(next_event(&events), json!({"kind":"scroll", "x":1., "y":2., "dx":0., "dy":5.,
@@ -2706,13 +2707,13 @@ pub(crate) mod tests {
         let half = Target { fit: Frame { x: 0., y: 0., w: 5., h: 5. }, ..target };
         for (delta, dy) in [(ScrollDelta::Pixels(gpui::point(px(0.), px(5.))), 10.), (ScrollDelta::Lines(gpui::point(0., 1.)), 1.)] {
             let scroll = ScrollEvent { delta, ..scroll.clone() };
-            let mut wheel = browsers.begin_wheel(half, &scroll, false);
+            let mut wheel = browsers.begin_wheel(half, &scroll, None);
             browsers.wheel(&mut wheel, &scroll);
             assert_eq!(next_event(&events)["dy"], dy);
         }
 
         browsers.jobs[0].as_mut().unwrap().scroll_gestures = true;
-        let mut wheel = browsers.begin_wheel(target, &scroll, true);
+        let mut wheel = browsers.begin_wheel(target, &scroll, Some(scroll.position));
         for (phase, dy, expected_phase, expected_momentum) in [
             (TouchPhase::Moved, 5., 1, 0),
             (TouchPhase::Ended, 0., 8, 0),

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prove on private X11 and easld that the tile bar steps through a board: a click, past both ends, a scroll that one
-Back undoes, into a group and out of it, the color of an agent that needs the user, and the card over a hovered tick.
+Back undoes, a scroll that stays with what it began over, the keys back from the work panel, into a group and out of it,
+the color of an agent that needs the user, and the card over a hovered tick, also once the board puts another tile there.
 It reads the ticks from the screen, and saves a capture of each state."""
 import argparse
 from contextlib import ExitStack
@@ -75,6 +76,8 @@ class Bar:
     def __init__(self, box, window):
         self.box, self.window = box, window
         self.hidden_prompt = False
+        # What an open work panel takes at the right.
+        self.panel = 0
 
     def wait(self, label, probe):
         return until(label, self.window.process, probe, timeout=30)
@@ -95,8 +98,8 @@ class Bar:
         if self.hidden_prompt:
             bottom = self.window.canvas_height - OVER_FOOTER
         else:
-            bottom = prompt_dock_top(image, self.window.canvas_height) - OVER_PROMPT
-        top, middle = bottom - HEIGHT, image.width // 2
+            bottom = prompt_dock_top(image, self.window.canvas_height, image.width - self.panel) - OVER_PROMPT
+        top, middle = bottom - HEIGHT, (image.width - self.panel) // 2
         pixels = image.load()
         edge = lambda x, y: match(pixels[x, y], "edge")
         require(edge(middle, top) and edge(middle, bottom - 1) and match(pixels[middle, top + 2], "floating"),
@@ -236,7 +239,7 @@ def journey(box, viewer, easld, receipt, save):
         def quit(bar):
             bar.window.quit()
 
-        bar, board = launch("main")
+        bar, board_id = launch("main")
 
         def report(tile, state, **extra):
             rpc(endpoint, "agent.report", tile=tile, kind="fixture", state=state, **extra)
@@ -273,6 +276,80 @@ def journey(box, viewer, easld, receipt, save):
             bar.shows("one Back goes where the scrolling began", 12, current=0)
             case("scroll_then_back")
 
+            over, board = (ticks[5][0], bar.middle()), (bar.window.width // 2, 200)
+
+            def turn(*places):
+                """One turn of the wheel: a notch down at each of `places`."""
+                time.sleep(.4)
+                bar.window.xdo(*(part for at in places for part in ("mousemove", "--window", bar.window.id, *at, "click", 5)))
+                bar.away()
+                time.sleep(.5)
+
+            turn(over, board, board)
+            bar.shows("a scroll that began over the bar steps on past it", 12, current=3)
+            turn(board, over, over)
+            bar.shows("a scroll that began over the board leaves the bar", 12, current=3)
+            case("scroll_keeps_its_owner")
+
+            # A step, a pan, and a step, faster than the second that a run of scrolling may pause.
+            time.sleep(.4)
+            wheel = "mousemove", "--window", bar.window.id, *over, "click", 5
+            bar.window.xdo(*wheel, "mousemove", "--window", bar.window.id, *board, "keydown", "space", "mousedown", 1,
+                           "mousemove", "--window", bar.window.id, board[0] + 60, board[1] + 40, "mouseup", 1, "keyup", "space", *wheel)
+            bar.away()
+            bar.shows("a step on each side of a pan", 12, current=5)
+            bar.window.xdo("key", "ctrl+bracketleft")
+            bar.shows("one Back stops where the board was panned", 12, current=4)
+            case("back_to_a_pan")
+
+            bar.pick(0)
+            bar.shows("the first tile again", 12, current=0)
+            bar.window.xdo("key", "h")
+            bar.panel = 380
+            x = bar.shows("the bar beside the work panel", 12, current=0)[5][0]
+            bar.move(x, over[1])
+            bar.window.xdo("click", 5)
+            bar.move(3, 60)
+            bar.shows("a step while the work panel has the keys", 12, current=1)
+            bar.window.xdo("key", "Tab")
+            bar.shows("Tab goes on from the tile that a scroll went to", 12, current=2)
+            bar.shot("keys-from-the-work-panel")
+            # Tab opened the note's text, which Escape leaves.
+            bar.window.xdo("key", "Escape", "h")
+            bar.panel = 0
+            bar.shows("the bar without the work panel", 12, current=2)
+            case("keys_from_the_work_panel")
+
+            bar.pick(0)
+            bar.shows("the first tile, with the whole window", 12, current=0)
+            # The card's title is at its left, in the line above its last. The bar is found before the card stands.
+            left = max(ticks[1][0] - CARD // 2, PADDING) + 1 + PADDING
+            bottom = bar.find(bar.window.capture())[1] - 2 * PADDING - 1 - 16
+
+            def title():
+                return bar.window.capture().crop((left, bottom - 16, left + 120, bottom)).tobytes()
+
+            bar.hover(1)
+            before = title()
+            bar.shot("preview-before-a-move")
+            rpc(endpoint, "object.update", board=board_id, id="obj_g1", frame=dict(x=2880))
+
+            def other():
+                now = title()
+                require(now != before, "the card is of a tile whose tick went elsewhere")
+                return now
+
+            moved = bar.wait("the tile that the board put under the pointer", other)
+            bar.shot("preview-after-a-move")
+            bar.away()
+            bar.hover(1)
+            require(title() == moved, "the card was not of the tick under the pointer")
+            bar.away()
+            rpc(endpoint, "object.update", board=board_id, id="obj_g1", frame=dict(x=960))
+            bar.pick(0)
+            bar.shows("the first tile once more", 12, current=0)
+            case("preview_after_a_move")
+
             report("obj_working", "working")
             report("obj_done", "working")
             bar.shows("working agents", 12, current=0, colors={4: "muted", 5: "working", 6: "working"})
@@ -293,7 +370,7 @@ def journey(box, viewer, easld, receipt, save):
             # A tile made far off the view after it zoomed in was never drawn, so it has no picture.
             bar.away()
             bar.pick(0)
-            far = rpc(endpoint, "object.create", board=board, type="note", overlap="allow",
+            far = rpc(endpoint, "object.create", board=board_id, type="note", overlap="allow",
                       frame=dict(x=0, y=60000, w=900, h=600), props=dict(title="Far away", markdown="Never drawn."))
             bar.shows("the new tile", 13, current=0)
             card_height = bar.hover(12)
@@ -302,7 +379,7 @@ def journey(box, viewer, easld, receipt, save):
             case("hover_text", height=card_height)
 
             bar.away()
-            rpc(endpoint, "object.delete", board=board, id=far["object"]["id"])
+            rpc(endpoint, "object.delete", board=board_id, id=far["object"]["id"])
             bar.shows("the far tile is gone", 12, current=0)
             bar.window.xdo("key", "Escape", "ctrl+9")
 

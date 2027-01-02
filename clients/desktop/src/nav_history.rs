@@ -1,10 +1,12 @@
 use super::{BODY_ZOOM, Selection};
 use super::board_tabs::BoardKey;
 use easl_desktop::{BoardObject, Camera, Frame, Scene};
-use std::{borrow::Cow, collections::VecDeque, time::Instant};
+use std::{borrow::Cow, collections::VecDeque, time::{Duration, Instant}};
 
 const TARGET_BYTES: usize = 1024;
 const LIMIT: usize = 64;
+/// Steps by scrolling that are this close together are one Back.
+const RUN: Duration = Duration::from_secs(1);
 const MARGIN: f64 = 20.;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +138,8 @@ pub(super) struct History {
     pub(super) board: Option<BoardKey>,
     /// The line that the next jump goes to in its target.
     pub(super) code: Option<CodeJump>,
+    /// When scrolling last stepped, if the last jump is that step's.
+    run: Option<Instant>,
 }
 
 impl History {
@@ -168,22 +172,24 @@ impl History {
         selection.select(target);
     }
 
-    /// Takes the last jump on to `target`, so that one Back undoes both: only while it is the last
-    /// one and it went to `from`.
-    pub(super) fn extend(
-        &mut self, camera: &mut Camera, selection: &mut Selection, after: Camera, target: &str, from: &str,
-    ) -> bool {
-        if self.cursor != self.jumps.len() {
-            return false;
+    /// A jump by a step of scrolling. Soon after another it takes that one on to `target`, so that one
+    /// Back undoes both, unless the view or the selection is no longer where that one went.
+    pub(super) fn scroll(&mut self, camera: &mut Camera, selection: &mut Selection, after: Camera, target: &str) {
+        let runs = self.run.is_some_and(|last| last.elapsed() < RUN);
+        let last = self.jumps.back_mut().filter(|jump| {
+            runs && camera.offset == jump.after.offset && camera.zoom() == jump.after.zoom()
+                && matches!(&jump.target, LandingSelection::Target(id) if selection.single() == Some(id))
+        });
+        if let Some(jump) = last {
+            jump.after = after;
+            jump.target = LandingSelection::Target(target.to_owned());
+            self.code = None;
+            *camera = after;
+            selection.select(target);
+        } else {
+            self.jump(camera, selection, after, target, true);
         }
-        let Some(jump) = self.jumps.back_mut().filter(|jump| matches!(&jump.target, LandingSelection::Target(id) if id == from))
-        else { return false };
-        jump.after = after;
-        jump.target = LandingSelection::Target(target.to_owned());
-        self.code = None;
-        *camera = after;
-        selection.select(target);
-        true
+        self.run = Some(Instant::now());
     }
 
     pub(super) fn paste_reveal(&mut self, before: Camera, selected: &Selection, after: Camera, ids: &[String]) {
@@ -204,6 +210,7 @@ impl History {
     }
 
     fn push(&mut self, jump: Jump) {
+        self.run = None;
         self.jumps.truncate(self.cursor);
         if self.jumps.len() == LIMIT {
             self.jumps.pop_front();
@@ -295,6 +302,7 @@ impl History {
         scene: &Scene,
         anchor: [f64; 2],
     ) {
+        self.run = None;
         let jump = &self.jumps[dest.index];
         let mut next = match dest.step {
             Step::Back => {

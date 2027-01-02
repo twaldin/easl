@@ -14,7 +14,7 @@ use super::{
 };
 use crate::palette::{HIGHLIGHT, INK, MUTED, rgb};
 use easl_desktop::{BoardObject, Frame, Kind, Scene};
-use gpui::{AnyElement, Context, Div, MouseButton, Pixels, ScrollEvent, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, MouseButton, Pixels, ScrollEvent, SharedString, Task, Window, div, prelude::*, px};
 use std::time::Duration;
 
 /// How wide the percents are in a title bar, and each of the signs beside them, at 100%.
@@ -37,6 +37,12 @@ pub(super) struct WheelZoom {
 /// `level` as it shows and is saved, in steps of 5%.
 fn stepped(level: f64) -> f64 {
     (level * 20.).round() / 20.
+}
+
+/// Whether the keys are held with which the wheel zooms a tile's content.
+fn zoom_keys(event: &ScrollEvent, cx: &App) -> bool {
+    let keys = event.modifiers;
+    keys.alt && keys.secondary(cx) && !keys.shift
 }
 
 /// Where the wheel takes `level`, at least once to 100% on its way past it.
@@ -153,11 +159,15 @@ impl Viewer {
         self.drain_edits();
     }
 
+    /// Whether `event` goes on with a zoom of a tile's content, wherever the pointer went since.
+    pub(super) fn wheel_still_zooms(&self, event: &ScrollEvent, cx: &App) -> bool {
+        zoom_keys(event, cx) && self.wheel_zoom.as_ref().is_some_and(|zoom| !zoom.sent)
+    }
+
     /// Whether the wheel is one that zooms a tile's content, which then does nothing else, also
     /// where there is none to zoom.
     pub(super) fn wheel_zooms_tile(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
-        let keys = event.modifiers;
-        if !keys.alt || !keys.secondary(cx) || keys.shift {
+        if !zoom_keys(event, cx) {
             self.end_wheel_zoom();
             return false;
         }
