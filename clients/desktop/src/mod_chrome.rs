@@ -208,6 +208,11 @@ impl Viewer {
         self.scene.is_some() && !self.hide_board_chrome
     }
 
+    pub(super) fn mod_fit_docks(&self) -> [bool; 5] {
+        let [top, bottom, left, right, _, prompt] = self.mod_chrome.occupied;
+        [top, bottom, left, right, prompt]
+    }
+
     pub(super) fn mod_layout(&self, room: Frame) -> Layout {
         let occupied = if self.mod_chrome_visible() { self.mod_chrome.occupied[..4].try_into().unwrap() } else { [false; 4] };
         Layout::new(room, occupied, self.chrome_text().px(1.).into())
@@ -257,7 +262,9 @@ impl Viewer {
         if self.mod_chrome.key.is_none() && key.key != "f6" {
             return false;
         }
-        if key.modifiers.modified() || !self.mod_button_keys(window) {
+        if key.modifiers.modified() || !self.mod_button_keys(window)
+            || key.key == "f6" && self.app_shortcut(key).is_some()
+        {
             self.exit_mod_keys(cx);
             return false;
         }
@@ -572,8 +579,12 @@ impl<'a, 'cx> Ui<'a, 'cx> {
         let painted = self.painted.clone();
         button.role(Role::Button).aria_label(label.clone()).tooltip(style::tip(label, Some("F6".into()), chrome))
             .child(canvas(|bounds, window, _| {
+                let mask = window.content_mask().bounds;
+                let edge = bounds.bottom_right();
+                let limit = mask.bottom_right();
                 (bounds.size.width > px(0.) && bounds.size.height > px(0.)
-                    && window.content_mask().bounds.intersect(&bounds) == bounds).then_some(bounds)
+                    && bounds.origin.x >= mask.origin.x && bounds.origin.y >= mask.origin.y
+                    && edge.x <= limit.x && edge.y <= limit.y).then_some(bounds)
             }, move |_, exposed, _, _| {
                 if let Some(bounds) = exposed {
                     painted.borrow_mut().buttons.push((recorded, bounds));

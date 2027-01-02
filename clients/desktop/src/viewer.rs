@@ -6218,7 +6218,8 @@ impl Render for Viewer {
         self.follow_work_settings();
         let mods = self.prepare_mod_chrome(self.canvas_base(window, self.work.open), cx);
         let viewport = mods.board;
-        self.keep_board_fitted(viewport);
+        let mod_docks = self.mod_fit_docks();
+        self.keep_board_fitted(viewport, board_tabs::FitRoom { window: window.viewport_size(), mod_docks });
         if let Some((started, from)) = self.zoom_clamp {
             let remaining = 1. - started.elapsed().as_secs_f64() / 0.14;
             if remaining <= 0. || self.camera.zoom() <= 1. {
@@ -7279,15 +7280,23 @@ mod tests {
         ]), |cx, handle| {
             handle.update(cx, |viewer, _, _| {
                 let resize = |viewer: &mut Viewer, w: f64| {
-                    viewer.keep_board_fitted(Frame { x: 0., y: 0., w, h: 900. });
+                    viewer.keep_board_fitted(Frame { x: 0., y: 0., w, h: 900. },
+                        board_tabs::FitRoom { window: gpui::size(pixels(w), px(900.)), mod_docks: [false; 5] });
                     viewer.camera.zoom()
                 };
                 viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
                 let narrow = resize(viewer, 700.);
                 let wide = resize(viewer, 1400.);
                 assert!(wide > 1.5 * narrow, "{narrow} -> {wide}");
-                // The dock takes space without resizing the window.
-                viewer.keep_board_fitted(Frame { x: 0., y: 0., w: 1400., h: 600. });
+                let frame = Frame { x: 0., y: 0., w: 1400., h: 600. };
+                let window = gpui::size(px(1400.), px(900.));
+                let wide_at = viewer.camera.offset;
+                viewer.hide_board_chrome = true;
+                viewer.keep_board_fitted(frame, board_tabs::FitRoom { window, mod_docks: [false; 5] });
+                assert_eq!((viewer.camera.zoom(), viewer.camera.offset), (wide, wide_at), "ordinary chrome moved the board");
+                viewer.hide_board_chrome = false;
+                // A mod dock takes space without resizing the window.
+                viewer.keep_board_fitted(frame, board_tabs::FitRoom { window, mod_docks: [false, true, false, false, false] });
                 let above_dock = viewer.camera.zoom();
                 assert!(above_dock < wide);
                 viewer.camera.pan([8., 0.]);

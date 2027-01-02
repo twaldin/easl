@@ -305,8 +305,16 @@ async fn watch_board_attention(
 struct Fitted {
     shows: Shows,
     view: SavedViewport,
-    /// The part of the viewport clear of chrome when the viewer chose this view.
-    clear: Frame,
+    /// Size reported at the last paint, with the parts reserved by mods.
+    rendered: Option<FitRoom>,
+    /// The viewport used before the first paint.
+    chosen: Frame,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct FitRoom {
+    pub window: gpui::Size<gpui::Pixels>,
+    pub mod_docks: [bool; 5],
 }
 
 struct Parked {
@@ -1554,7 +1562,7 @@ impl Viewer {
             } else {
                 let clear = self.clear_of_chrome_on(Some(scene), viewport);
                 Shows::Work.aim(&mut camera, scene, clear);
-                fitted = Some(Fitted { shows: Shows::Work, view: SavedViewport::of(camera), clear });
+                fitted = Some(Fitted { shows: Shows::Work, view: SavedViewport::of(camera), rendered: None, chosen: viewport });
             }
             camera
         });
@@ -1595,36 +1603,34 @@ impl Viewer {
 
     /// Zoom to Fit: the main cluster of work, and all of the board from there.
     pub(super) fn fit_board(&mut self, viewport: Frame) {
-        let clear = self.clear_of_chrome(viewport);
         let before = SavedViewport::of(self.camera);
-        self.show_board(Shows::Main, clear);
+        self.show_board(Shows::Main, viewport, None);
         if SavedViewport::of(self.camera) == before {
-            self.show_board(Shows::All, clear);
+            self.show_board(Shows::All, viewport, None);
         }
     }
 
-    fn show_board(&mut self, shows: Shows, clear: Frame) {
+    fn show_board(&mut self, shows: Shows, viewport: Frame, rendered: Option<FitRoom>) {
+        let clear = self.clear_of_chrome(viewport);
         if let Some(scene) = &self.scene
             && shows.aim(&mut self.camera, scene, clear)
         {
-            self.board_tabs.fitted = Some(Fitted { shows, view: SavedViewport::of(self.camera), clear });
+            self.board_tabs.fitted = Some(Fitted { shows, view: SavedViewport::of(self.camera), rendered, chosen: viewport });
         }
     }
 
-    /// Keep an untouched view fitted as the window or the chrome around the board changes.
-    pub(super) fn keep_board_fitted(&mut self, viewport: Frame) {
+    /// A fitted view follows a resize or a mod's layout, not each ordinary change to the chrome.
+    pub(super) fn keep_board_fitted(&mut self, viewport: Frame, room: FitRoom) {
         let Some(fitted) = self.board_tabs.fitted else { return };
         if fitted.view != SavedViewport::of(self.camera) {
             self.board_tabs.fitted = None;
             return;
         }
-        let clear = self.clear_of_chrome(viewport);
-        if fitted.clear == clear {
+        self.board_tabs.fitted = Some(Fitted { rendered: Some(room), ..fitted });
+        if fitted.rendered.map_or(fitted.chosen == viewport && !room.mod_docks[4], |old| old == room) {
             return;
         }
-        // Also record the available space on an empty board, where there is nothing to aim at.
-        self.board_tabs.fitted = Some(Fitted { clear, ..fitted });
-        self.show_board(fitted.shows, clear);
+        self.show_board(fitted.shows, viewport, Some(room));
         // The user did not choose this view, so there is nothing to come back to.
         if let Some(viewport) = &mut self.board_tabs.viewport {
             viewport.last = SavedViewport::of(self.camera);

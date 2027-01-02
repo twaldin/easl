@@ -25,7 +25,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 /// The folder in the config directory.
@@ -35,6 +35,7 @@ const KEPT: &str = ".kept.json";
 const KEPT_BYTES: u64 = 32 << 20;
 const MODS: usize = 16;
 const TOO_MANY: &str = "easl runs the first 16 mods";
+const SAVE_GAP: Duration = Duration::from_secs(2);
 /// The most bytes of a mod's file, and of its state.
 const FILE: u64 = 64 << 10;
 const STATE: usize = 1 << 20;
@@ -152,6 +153,8 @@ struct Mods {
     disk_unreadable: bool,
     disk_error: Option<Arc<str>>,
     live: BTreeMap<String, Live>,
+    missing_since: BTreeMap<String, Instant>,
+    primed: bool,
     /// None while there is no mod to run.
     engine: Option<Engine>,
 }
@@ -163,7 +166,7 @@ impl Mods {
         let _ = write_guide(&dir, &commands);
         Self {
             dir, commands, kept: Arc::default(), unsaved: None, disk_unreadable: false, disk_error: None,
-            live: BTreeMap::new(), engine: None,
+            live: BTreeMap::new(), missing_since: BTreeMap::new(), primed: false, engine: None,
         }
     }
 
@@ -279,14 +282,19 @@ impl Mods {
     fn read(&mut self, reload: BTreeSet<String>, resetting: bool, fresh: bool) {
         let files = files(&self.dir);
         if fresh {
-            let missing: Vec<_> = self.kept.keys().filter(|name| !files.contains_key(*name)
+            let now = Instant::now();
+            let gone: Vec<_> = self.kept.keys().filter(|name| !files.contains_key(*name)
                 && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
                 && fs::symlink_metadata(self.dir.join(format!("{name}.js"))).is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
                 .cloned().collect();
-            for name in missing { self.forget(&name); }
+            for name in gone { self.observed_missing(&name, now); }
+            self.primed = true;
         }
         self.live.retain(|name, _| files.contains_key(name));
         for (name, file) in files {
+            if fresh && self.missing_since.remove(&name).is_some_and(|since| since.elapsed() >= SAVE_GAP) {
+                self.forget(&name);
+            }
             let changed = reload.contains(&name);
             match self.live.get_mut(&name) {
                 Some(live) if !changed && live.file == file => continue,
@@ -313,7 +321,7 @@ impl Mods {
         let file = source(&self.dir.join(format!("{name}.js")));
         let Some(file) = file else {
             self.live.remove(name);
-            self.forget(name);
+            self.observed_missing(name, Instant::now());
             if self.live.is_empty() { self.engine = None; }
             return;
         };
@@ -337,6 +345,9 @@ impl Mods {
                     if !asks.contains(permission) { asks.push(permission.clone()); }
                 }
                 if asks.is_empty() || approval.is_some_and(|approved| exact_permissions(&asks, approved)) {
+                    if self.kept.get(name).and_then(|kept| kept.good.as_deref()) != Some(source.as_str()) {
+                        self.live.get_mut(name).unwrap().changed_file();
+                    }
                     self.keep(name, |kept| {
                         if kept.allowed.as_ref() != described.permissions || kept.off.is_some() {
                             kept.epoch = kept.epoch.wrapping_add(1);
@@ -363,7 +374,8 @@ impl Mods {
         }
         live.error = error;
         if live.panels.is_empty()
-            && let Some(good) = self.kept.get(name).and_then(|kept| kept.good.clone())
+            && let Some(kept) = self.kept.get(name).filter(|kept| kept.off.is_none())
+            && let Some(good) = kept.good.clone()
             && let Ok(described) = self.run(&good, &Map::new())
             && self.missing(name, &described).next().is_none()
         {
@@ -443,7 +455,15 @@ impl Mods {
         }
     }
 
+    fn observed_missing(&mut self, name: &str, now: Instant) {
+        if !self.kept.contains_key(name) { return; }
+        // Editors can briefly move an old file away before writing its replacement.
+        let expired = !self.primed || now.duration_since(*self.missing_since.entry(name.to_owned()).or_insert(now)) >= SAVE_GAP;
+        if expired { self.forget(name); }
+    }
+
     fn forget(&mut self, name: &str) {
+        self.missing_since.remove(name);
         if self.kept.contains_key(name) {
             self.unsaved.get_or_insert_with(|| self.kept.clone());
             Arc::make_mut(&mut self.kept).remove(name);

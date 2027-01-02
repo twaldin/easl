@@ -249,6 +249,31 @@ fn removed_permissions_and_deleted_mods_require_a_new_approval() {
 }
 
 #[test]
+fn replacing_a_mod_in_two_steps_keeps_its_last_accepted_version() {
+    let home = Home::new();
+    let mut mods = home.mods();
+    home.write("pen.js", &palette("Pen"));
+    mods.take(Ask::Read);
+    mods.take(allow(&only(&mods)));
+    let file = mods.dir.join("pen.js");
+    fs::rename(&file, mods.dir.join("pen.js~")).unwrap();
+    mods.take(Ask::Read);
+    assert!(mods.shown().is_empty());
+    home.write("pen.js", "export default {");
+    mods.take(Ask::Read);
+    let restored = only(&mods);
+    assert_eq!(first(&restored).as_deref(), Some("Pen 0"));
+    assert!(restored.error.is_some() && restored.asks.is_empty());
+
+    fs::remove_file(&file).unwrap();
+    mods.take(Ask::Read);
+    mods.missing_since.insert("pen".into(), Instant::now() - SAVE_GAP);
+    home.write("pen.js", &palette("New"));
+    mods.take(Ask::Read);
+    assert_eq!(only(&mods).asks, [draw()]);
+}
+
+#[test]
 fn turning_a_mod_off_preserves_its_last_good_until_access_is_revoked() {
     let home = Home::new();
     let mut mods = home.mods();
