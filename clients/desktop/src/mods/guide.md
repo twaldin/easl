@@ -30,6 +30,6 @@ export default {
 - **The code reaches nothing.** There is no `fetch`, `require`, `import`, `process`, timer or file. Each run has 2 seconds and 32 MB, and starts anew: keep what must last in `state`. The state is gone when easl quits or the file changes.
 - **Permissions are the user's to give.** List exactly what the buttons do. An edit that adds permission waits, and the version before it stays. When the new version is accepted, permissions it no longer lists are removed. Settings shows what is allowed even when a mod is off.
 - **A broken file changes nothing.** The last good version stays, also after a restart. easl shows the user what is wrong.
-- **The user can turn a mod off.** Your file and its last good version stay, and the mod comes back when you change it or turn it on. Revoking access also removes the accepted copy and its permissions.
+- **The user can turn a mod off.** Your file and its last good version stay. Editing a draft that easl could read when it was turned off can bring it back; otherwise turn it on in Settings. Revoking access also removes the accepted copy and its permissions.
 
 Write the whole file at once, such as to `NAME.js.new` and then `mv`. Leave `.kept.json` alone: it holds what the user allowed.

@@ -457,6 +457,8 @@ fn reset_keeps_an_unreadable_mod_off_when_its_draft_is_readable_again() {
         assert!(!shown.on && shown.panels.is_empty());
     }
 
+    mods.take(Ask::Turn { name: "pen".into(), on: true });
+    assert_eq!(first(&only(&mods)).as_deref(), Some("Pen 0"));
     for i in 0..MODS { home.write(&format!("a{i:02}.js"), "export default {}"); }
     mods.take(Ask::Reset);
     fs::remove_file(path.with_file_name("a00.js")).unwrap();
