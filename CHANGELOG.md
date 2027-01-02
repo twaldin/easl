@@ -2,6 +2,14 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.25
+
+**Added**
+- Add native panels from JavaScript files in `mods/`. Float them over the board, dock them to an edge, or put them above Prompt. Approve what a panel can do in **Settings → Mods**. The installed `mods/AGENTS.md` includes an example.
+
+**Fixed**
+- A broken settings, theme, shortcuts, or mod edit keeps the last accepted version. Settings can restore appearance and shortcut defaults or turn off mods without discarding your drafts.
+
 ## desktop-v0.3.24
 
 **Fixed**
