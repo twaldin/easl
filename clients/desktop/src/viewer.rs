@@ -6421,7 +6421,7 @@ fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Opt
 
 impl Viewer {
     fn scroll_board(&mut self, event: &gpui::ScrollEvent, over_work: bool, window: &mut Window, cx: &mut Context<Self>) {
-        use terminal_view::ScrollChrome::WorkPanel;
+        use terminal_view::{ChromeScroll, ScrollChrome::WorkPanel};
 
         if event.touch_phase != gpui::TouchPhase::Cancelled
             && (self.dialogs().into_iter().any(|open| open) || self.drag.as_ref().is_some_and(Drag::canvas))
@@ -6429,9 +6429,9 @@ impl Viewer {
             return;
         }
         match self.scroll_chrome(event, over_work.then_some(WorkPanel), window, cx) {
-            Some(WorkPanel) if over_work => return, // Keep GPUI's native list scrolling.
-            Some(_) => return cx.stop_propagation(),
-            None => {}
+            ChromeScroll::Owned(WorkPanel) if over_work => return, // Keep GPUI's native list scrolling.
+            ChromeScroll::Owned(_) | ChromeScroll::Swallow => return cx.stop_propagation(),
+            ChromeScroll::Pass => {}
         }
         if over_work {
             cx.stop_propagation();

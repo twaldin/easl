@@ -566,6 +566,13 @@ pub(super) enum ScrollChrome {
     WorkPanel,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChromeScroll {
+    Owned(ScrollChrome),
+    Swallow,
+    Pass,
+}
+
 enum ScrollRoute {
     Canvas,
     Chrome(ScrollChrome),
@@ -947,16 +954,20 @@ impl Terminals {
     /// Pins a scroll over the tile bar or Work panel before the underlying controls see it.
     pub(super) fn scroll_chrome(
         &mut self, event: &ScrollEvent, phase: Option<TouchPhase>, over: Option<ScrollChrome>, browsers: &Browsers,
-    ) -> Option<ScrollChrome> {
+    ) -> ChromeScroll {
         let held = self.scroll.as_ref().and_then(|gesture| match gesture.route {
             Some(ScrollRoute::Chrome(owner)) => Some(owner),
             _ => None,
         });
         if phase == Some(TouchPhase::Cancelled) || (held.is_none() && over.is_none()) {
-            return None;
+            return ChromeScroll::Pass;
         }
         let (device, now) = ((event.source, matches!(event.delta, ScrollDelta::Pixels(_))), Instant::now());
         let owner = if ScrollGesture::fresh(self.scroll.as_ref(), device, phase, now) {
+            if over == Some(ScrollChrome::TileBar) && phase.is_some_and(|phase| phase != TouchPhase::Started) {
+                self.discard_scroll(event, browsers);
+                return ChromeScroll::Swallow;
+            }
             over.filter(|&owner| {
                 phase.is_none_or(|phase| phase == TouchPhase::Started)
                     // Native list scrolling does not require the adapter to have sent a start.
@@ -964,13 +975,14 @@ impl Terminals {
             })
         } else {
             held
-        }?;
+        };
+        let Some(owner) = owner else { return ChromeScroll::Pass };
         if phase.is_some() {
             self.discarded_scroll.take_if(|discarded| *discarded == device);
         }
         ScrollGesture::observe(&mut self.scroll, device, phase, event.position, now, browsers);
         self.scroll.as_mut().unwrap().route = Some(ScrollRoute::Chrome(owner));
-        Some(owner)
+        ChromeScroll::Owned(owner)
     }
 
     pub(super) fn cancel_scroll_for_go_to(&mut self, browsers: &Browsers) {

@@ -2,7 +2,7 @@
 use super::composer::Dock;
 use super::shortcuts_config::Action;
 use super::style::{floating, floating_bar, icon_button};
-use super::{Viewer, app_menu, attention, get_around::is_tile, icons, nav_history, pixels, terminal_view::{self, ScrollChrome}};
+use super::{Viewer, app_menu, attention, get_around::is_tile, icons, nav_history, pixels, terminal_view::{self, ChromeScroll, ScrollChrome}};
 use crate::palette::{ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, rgb};
 use crate::settings;
 use easl_desktop::{BoardObject, Kind, Scene};
@@ -338,7 +338,7 @@ impl Viewer {
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             // One that began on the canvas goes on to the window, which scrolls what it began over.
             .on_scroll(cx.listener(|viewer, event: &ScrollEvent, window, cx| {
-                if viewer.scroll_chrome(event, Some(ScrollChrome::TileBar), window, cx).is_some() {
+                if viewer.scroll_chrome(event, Some(ScrollChrome::TileBar), window, cx) != ChromeScroll::Pass {
                     cx.stop_propagation();
                 }
             }))
@@ -352,19 +352,19 @@ impl Viewer {
     /// Resolves chrome ownership before the canvas and steps only for a tile-bar scroll.
     pub(super) fn scroll_chrome(
         &mut self, event: &ScrollEvent, over: Option<ScrollChrome>, window: &mut Window, cx: &mut Context<Self>,
-    ) -> Option<ScrollChrome> {
+    ) -> ChromeScroll {
         if self.dialogs().into_iter().any(|open| open) || self.wheel_still_zooms(event, cx) {
-            return None;
+            return ChromeScroll::Pass;
         }
         let phase = terminal_view::scroll_phase(event);
-        let owner = self.terminals.scroll_chrome(event, phase, over, &self.browsers)?;
-        if owner == ScrollChrome::TileBar {
+        let outcome = self.terminals.scroll_chrome(event, phase, over, &self.browsers);
+        if outcome == ChromeScroll::Owned(ScrollChrome::TileBar) {
             let steps = self.tile_bar.steps(event.delta, phase);
             if steps != 0 {
                 self.step_tile_bar(steps, StepOrigin::Wheel, window, cx);
             }
         }
-        Some(owner)
+        outcome
     }
 
     fn current_tick(&self) -> Option<usize> {
@@ -915,6 +915,28 @@ mod tests {
             let (tile, [x, y]) = place(cx, handle);
             assert_eq!((tile.as_str(), x), ("obj_2", landed.1[0]), "the bar took the fingers that the board had");
             assert!((landed.1[1] - 110. - y).abs() < 1e-3, "{y}");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stray_phased_momentum_over_the_bar_moves_neither_the_bar_nor_the_board() {
+        use TouchPhase::*;
+        if !with_tile_bar("viewer::tile_bar::tests::stray_phased_momentum_over_the_bar_moves_neither_the_bar_nor_the_board") {
+            return;
+        }
+        with_keyboard_board(row([0, 1, 2, 3, 4]), |cx, handle| {
+            let bar = handle.update(cx, |viewer, window, _| tile_bar_middle(viewer, window)).unwrap();
+            let board = point(bar.x, bar.y - px(200.));
+            draw(cx, handle);
+            let before = place(cx, handle);
+            for (at, phase) in [(bar, Moved), (bar, Ended), (board, Moved)] {
+                scroll(cx, handle, at, dragged(0., -60.), Some(phase));
+                assert_eq!(place(cx, handle), before, "stray momentum over the bar moved the bar or board");
+            }
+            // A fresh gesture afterward works normally.
+            scroll(cx, handle, bar, dragged(0., -30.), Some(Started));
+            assert_eq!(place(cx, handle).0, "obj_0");
         });
     }
 
