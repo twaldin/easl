@@ -376,6 +376,8 @@ A normal launch writes `agent-guide/AGENTS.md` and the matching board API types 
 
 A JavaScript file in `mods/` next to `settings.json` can add a native panel. Panels float, dock to an edge, or sit above the prompt. Easl writes `mods/AGENTS.md` and `mods/easl.d.ts` with an example and this version's contract. Save a draft to update it while Easl is open, without switching away from the window.
 
+An `agents` item shows live agent names and states from the board in this window. It can filter by a name prefix. Easl draws the list without giving board data to the mod's JavaScript.
+
 Approve the declared permissions in **Settings… ▸ Mods**. Mod code returns panel data. It cannot read keystrokes or use files, the network, or programs directly. Buttons can call approved Easl commands, approved board methods, or run an exact command on the board's computer. Run works with local boards and Unix hosts over SSH, not custom relays or SSH subsystem connections.
 
 A broken edit keeps the last accepted panel, including after restart. **Revoke access** removes a mod's approvals. **Reset desktop configuration** turns mods off without deleting their files. To bring back a mod after the reset, choose **Turn on**. To use visible mod buttons from the board, press **F6**, use the arrows to move the ring, and press Enter or Space. Escape or F6 returns to the board; Tab still moves between tiles.
