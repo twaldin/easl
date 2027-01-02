@@ -575,20 +575,43 @@ impl WebTiles {
         let runs = |id: &String| overview && self.next.contains(id) || reads && self.plain(id).is_none();
         let does = |wanted: &Wanted| !calm && self.entries.get(&wanted.id).is_some_and(Entry::does);
         let later = |wanted: &Wanted| !wanted.sharper && (does(wanted) || runs(&wanted.id));
-        let free = self.wanted.iter().filter(|wanted| !busy(&wanted.id) && !(wanted.sharper && wait) && !later(wanted));
-        let next = free.clone().filter(blank).chain(free.filter(|wanted| !blank(wanted))).find_map(fitting);
+        let mut free = self.wanted.iter().filter(|wanted| !busy(&wanted.id) && !(wanted.sharper && wait) && !later(wanted));
+        let next = free.clone().filter(blank).chain(free.clone().filter(|wanted| !blank(wanted))).find_map(fitting);
         let put_off = self.wanted.iter().any(|wanted| !wanted.sharper && does(wanted));
         let none = self.wanted.iter().all(|wanted| wanted.sharper || later(wanted));
-        self.put_off |= put_off;
         if next.is_some() || !self.jobs.is_empty() || none {
+            self.put_off |= put_off;
             return next;
         }
-        let (id, entry) = self.entries.iter_mut()
+        let oversized = self.entries.iter()
             .filter(|(_, entry)| entry.seen == self.frame)
-            .filter(|(_, entry)| entry.still.as_ref().is_some_and(|still| still.bytes() > 2 * cost(entry.size, entry.scale)))
-            .max_by_key(|(_, entry)| entry.still.as_ref().map(Still::bytes))?;
+            .filter_map(|(id, entry)| {
+                let bytes = entry.still.as_ref()?.bytes();
+                (bytes > 2 * cost(entry.size, entry.scale)).then_some((id, bytes, entry.scale))
+            })
+            .max_by_key(|&(_, bytes, _)| bytes);
+        let demote = oversized.or_else(|| {
+            if !free.any(|wanted| blank(&wanted)) {
+                return None;
+            }
+            let active = |id: &str| self.hovers(id) || self.live.iter().any(|live| live.id == id);
+            self.entries.iter()
+                .filter(|(_, entry)| entry.seen == self.frame)
+                .filter_map(|(id, entry)| {
+                    let still = entry.still.as_ref()?;
+                    let scale = [0.5, 0.25].map(|part| entry.scale * part).into_iter().find(|&scale| {
+                        still.scale.is_none_or(|drawn| scale < drawn * 0.99) && still.bytes() > 2 * cost(entry.size, scale)
+                    })?;
+                    Some((id, still.bytes(), scale))
+                })
+                .max_by_key(|&(id, bytes, _)| (!active(id), bytes))
+        });
+        let demote = demote.map(|(id, _, scale)| (id.clone(), scale));
+        self.put_off |= put_off;
+        let (id, scale) = demote?;
+        let entry = self.entries.get_mut(&id)?;
         entry.key = None;
-        Some(Wanted { id: id.clone(), size: entry.size, scale: entry.scale, sharper: false, away: 0. })
+        Some(Wanted { id, size: entry.size, scale, sharper: false, away: 0. })
     }
 
     /// The nearest tile out of view that has no picture, once those in view need none, if there is room for it.
@@ -1930,6 +1953,75 @@ mod tests {
         tiles.begin([0.; 2]);
         assert!(matches!(tiles.observe(object, 2., 2., true), Some(Art::Local(Some(_), None))));
         assert_eq!(tiles.choose(|_| false).unwrap().scale, tier(body_size(object), 2.));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saturated_target_scale_cache_yields_for_missing_visible_tiles_without_oscillating() {
+        let mut tiles = WebTiles::default();
+        let tile = |at: usize, kind: &str| -> BoardObject {
+            serde_json::from_str(&json!({
+                "id": format!("obj_sat{at}"), "type": kind, "rev": 1, "z": at,
+                "frame": {"x": at * 4200, "y": 0, "w": 4098, "h": 4125},
+                "props": if kind == "video" { json!({"path": "clip.mp4"}) } else { json!({"html": "Hi"}) }
+            }).to_string()).unwrap()
+        };
+        let cached: Vec<_> = (0..16).map(|at| tile(at, if at < 8 { "video" } else { "html" })).collect();
+        let missing_video = tile(16, "video");
+        let missing_html = tile(17, "html");
+        let full = drawn(1024, 1).image.unwrap();
+        let half = drawn(512, 2).image.unwrap();
+
+        tiles.begin([0.; 2]);
+        for object in &cached {
+            let size = body_size(object);
+            tiles.entries.entry(object.id.clone()).or_default().seen = tiles.frame;
+            tiles.keep(&object.id, size, Some(0.25), Drawn { image: Some(full.clone()), ..drawn(1, 1) }, |_| ());
+        }
+        assert_eq!(held(&tiles), CACHE_BYTES);
+
+        // Cache is saturated at target scale (0.25); shrink one existing still to 0.125 so missing tiles fit.
+        tiles.begin([0.; 2]);
+        for object in &cached {
+            tiles.passes(object, Some(0.2));
+        }
+        let _ = tiles.observe(&missing_video, 0.2, 0., true);
+        tiles.passes(&missing_html, Some(0.2));
+        let demoted = tiles.choose(|_| false).expect("saturated cache stalled missing visible tile");
+        assert!(cached.iter().any(|object| object.id == demoted.id));
+        assert_eq!(demoted.scale, 0.125);
+        let mut replaced = 0;
+        tiles.keep(&demoted.id, demoted.size, Some(demoted.scale), Drawn { image: Some(half.clone()), ..drawn(1, 2) }, |old| {
+            assert!(Arc::ptr_eq(&old, &full));
+            replaced += 1;
+        });
+        assert_eq!(replaced, 1);
+
+        // Admit both the missing video and missing html at 0.125 with zero evictions.
+        for _ in 0..2 {
+            tiles.begin([0.; 2]);
+            for object in &cached {
+                tiles.passes(object, Some(0.2));
+            }
+            if tiles.still(&missing_video.id).is_none() {
+                let _ = tiles.observe(&missing_video, 0.2, 0., true);
+            } else {
+                tiles.passes(&missing_video, Some(0.2));
+            }
+            tiles.passes(&missing_html, Some(0.2));
+            let next = tiles.choose(|_| false).expect("freed room should admit missing tile");
+            assert!(next.id == missing_video.id || next.id == missing_html.id);
+            assert_eq!(next.scale, 0.125);
+            tiles.keep(&next.id, next.size, Some(next.scale), Drawn { image: Some(half.clone()), ..drawn(1, 3) }, |_| panic!("evicted a visible preview"));
+        }
+
+        // Once all visible tiles have stills, passes() + choose() stay still (no upgrade/shrink carousel).
+        tiles.begin([0.; 2]);
+        for object in cached.iter().chain([&missing_video, &missing_html]) {
+            tiles.passes(object, Some(0.2));
+        }
+        assert!(cached.iter().chain([&missing_video, &missing_html]).all(|object| tiles.still(&object.id).is_some()));
+        assert!(tiles.choose(|_| false).is_none(), "settled saturated cache kept scheduling captures");
     }
 
     #[cfg(target_os = "linux")]
