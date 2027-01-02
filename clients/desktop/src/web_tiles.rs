@@ -480,16 +480,25 @@ impl WebTiles {
         Some(Art::Local(image, label))
     }
 
-    /// Queue missing or stale HTML previews without waiting for the overview's miniature painter.
-    pub(super) fn passes(&mut self, object: &BoardObject, overview: Option<f32>) {
-        if let Some(display) = overview
+    /// Keep visible overview previews in the cache at the density the canvas needs.
+    pub(super) fn passes(&mut self, object: &BoardObject, overview: Option<f64>) {
+        if let Some(density) = overview
             && self.draws() && object.kind == Kind::Html
-            && self.entries.get(&object.id).is_none_or(|entry| entry.seen != self.frame
-                && (entry.still.is_none() || entry.again || entry.rev < object.rev
-                    || entry.still.as_ref().and_then(|still| still.scale)
-                        .is_some_and(|scale| scale < still_scale(object, body_size(object), 0., display) - 0.01)))
         {
-            self.observe(object, BODY_ZOOM * f64::from(display), display, true);
+            let size = body_size(object);
+            let scale = tier(size, density);
+            match self.entries.get_mut(&object.id) {
+                Some(entry) if entry.seen == self.frame => {}
+                Some(entry) if entry.rev >= object.rev && entry.size == size && !entry.again
+                    && entry.still.as_ref().is_some_and(|still| still.scale.is_none_or(|drawn| drawn >= scale - 0.01)) =>
+                {
+                    (entry.seen, entry.scale) = (self.frame, scale);
+                }
+                _ => {
+                    // The overview's picture only needs to be sharp at its own zoom, not at 100%.
+                    self.observe(object, density, 0., true);
+                }
+            }
         }
         if let Some(entry) = self.entries.get_mut(&object.id) {
             entry.passed = self.frame;
@@ -1847,25 +1856,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_overview_html_picture_is_already_sharp_at_reading_size() {
+    fn an_overview_keeps_its_html_previews_and_sharpens_them_on_zoom() {
         let mut tiles = WebTiles::default();
-        visit(&mut tiles, "a", "one");
-        let object: BoardObject = serde_json::from_str(r#"{
-            "id":"obj_page", "type":"html", "rev":1, "z":0,
-            "frame":{"x":0, "y":0, "w":400, "h":300}, "props":{"html":"Hi"}
-        }"#).unwrap();
-        tiles.keep(&object.id, body_size(&object), Some(0.5), drawn(32, 1), |_| ());
-        tiles.entries.get_mut(&object.id).unwrap().again = true;
+        let objects: Vec<BoardObject> = (0..5).map(|at| serde_json::from_str(&json!({
+            "id": format!("obj_page{at}"), "type": "html", "rev": 1, "z": at,
+            "frame": {"x": at * 1050, "y": 0, "w": 1050, "h": 1050}, "props": {"html": "Hi"}
+        }).to_string()).unwrap()).collect();
+        let large = drawn(2048, 1).image.unwrap();
+        tiles.begin([0.; 2]);
+        for object in &objects[..4] {
+            let size = body_size(object);
+            tiles.entries.entry(object.id.clone()).or_default().seen = tiles.frame;
+            tiles.keep(&object.id, size, Some(tier(size, 2.)), Drawn { image: Some(large.clone()), ..drawn(1, 1) }, |_| ());
+        }
+
+        tiles.begin([0.; 2]);
+        for object in &objects {
+            tiles.passes(object, Some(0.2));
+        }
+        let smaller = tiles.choose(|_| false).unwrap();
+        assert_ne!(smaller.id, objects[4].id, "make room rather than evict a visible page");
+        assert_eq!(smaller.scale, 0.25);
+        tiles.keep(&smaller.id, smaller.size, Some(smaller.scale), drawn(263, 2), |_| ());
+
         for _ in 0..2 {
             tiles.begin([0.; 2]);
-            tiles.passes(&object, Some(2.));
-            assert!(tiles.waits(&object.id), "the cached miniature stopped the preview from refreshing");
+            for object in &objects {
+                tiles.passes(object, Some(0.2));
+            }
+            if let Some(next) = tiles.choose(|_| false) {
+                assert_eq!((&next.id, next.scale), (&objects[4].id, 0.25));
+                tiles.keep(&next.id, next.size, Some(next.scale), drawn(263, 3), |_| panic!("evicted a visible preview"));
+            }
         }
-        let next = tiles.choose(|_| false).unwrap();
-        tiles.keep(&object.id, next.size, Some(next.scale), drawn(64, 1), |_| ());
+        assert!(objects.iter().all(|object| tiles.still(&object.id).is_some()));
+        assert!(tiles.choose(|_| false).is_none(), "a still board kept scheduling captures");
+
+        let object = &objects[4];
         tiles.begin([0.; 2]);
-        assert!(matches!(tiles.observe(&object, 2., 2., true), Some(Art::Local(Some(_), _))));
-        assert!(!tiles.waits(&object.id), "zooming in asked for a sharper copy of the same page");
+        assert!(matches!(tiles.observe(object, 2., 2., true), Some(Art::Local(Some(_), _))));
+        assert_eq!(tiles.choose(|_| false).unwrap().scale, tier(body_size(object), 2.));
     }
 
     #[cfg(unix)]

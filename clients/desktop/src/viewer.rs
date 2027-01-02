@@ -5931,7 +5931,7 @@ impl Viewer {
                     }
                 }
                 if page {
-                    self.web.passes(object, far.then_some(scale));
+                    self.web.passes(object, far.then_some(zoom * f64::from(scale)));
                     if far && object.kind == Kind::Html {
                         // A page's first frame may not have all of it.
                         self.browsers.draw_on(object);
