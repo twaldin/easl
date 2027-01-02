@@ -568,9 +568,10 @@ fn a_run_ends_within_its_time_memory_and_stack() {
 
 #[test]
 fn what_is_not_in_the_contract_is_refused_and_says_where() {
-    let button = |press: &str| format!(
-        r#"export default {{ api: 1, view: () => [{{ place: "float", items: [{{ type: "button", label: "Go", press: {press} }}] }}] }};"#
+    let item = |item: &str| format!(
+        r#"export default {{ api: 1, view: () => [{{ place: "float", items: [{item}] }}] }};"#
     );
+    let button = |press: &str| item(&format!(r#"{{ type: "button", label: "Go", press: {press} }}"#));
     for (source, error) in [
         (button("() => 1"), "press is a function"),
         (button("{ key: 'a' }"), "unknown variant `key`"),
@@ -579,6 +580,8 @@ fn what_is_not_in_the_contract_is_refused_and_says_where() {
         (says("''"), "is not a text"),
         (says("'x'.repeat(501)"), "is not a text"),
         (says("null.x"), "cannot read property 'x' of null at view (mod.js:1:"),
+        (item("{ type: 'agents', limit: 0 }"), "an agents item must show 1 to 24 rows"),
+        (item("{ type: 'agents', limit: 25 }"), "an agents item must show 1 to 24 rows"),
         (says("1").replace("float", "middle"), "unknown variant `middle`"),
         (says("1").replace("api: 1,", "api: 1, keys: 'Enter',"), "unknown field `keys`"),
         (says("1").replace("api: 1,", "api: 1, permissions: [{ command: 'nope' }],"), "no command \"nope\""),

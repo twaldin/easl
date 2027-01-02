@@ -235,7 +235,15 @@ pub enum Item {
     Row { items: Vec<Item> },
     Column { items: Vec<Item> },
     Rule,
+    Agents {
+        #[serde(default)]
+        prefix: Option<Arc<str>>,
+        #[serde(default = "agent_limit")]
+        limit: u8,
+    },
 }
+
+fn agent_limit() -> u8 { 8 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -323,6 +331,12 @@ fn check(items: &[Item], permissions: &[Permission], count: &mut usize, depth: u
         }
         Item::Row { items } | Item::Column { items } => check(items, permissions, count, depth + 1),
         Item::Rule => Ok(()),
+        Item::Agents { prefix, limit } => {
+            if !(1..=24).contains(limit) {
+                return Err("an agents item must show 1 to 24 rows".into());
+            }
+            prefix.iter().try_for_each(|prefix| written(prefix))
+        }
     })
 }
 
