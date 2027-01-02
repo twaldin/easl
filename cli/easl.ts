@@ -34,6 +34,7 @@ import { createInterface } from "node:readline";
 import catalog from "../schema/easl-api.json";
 import { CanvasClient, CanvasError, DEFAULT_SOCKET, ENV_DEFAULTS, type Agent } from "../clients/ts/src/index";
 import { metricsText, type Metrics } from "./metrics-text";
+import { MESSAGES_HELP, messages } from "./messages";
 
 type Schema = {
   type?: string | string[];
@@ -92,6 +93,7 @@ function usage(help = false): never {
     "       easl <namespace>.<method> [--json '{...}' | --json @file | --json @-] [--key value] [--flag]",
     "       easl get <id> [--as graph]",
     "       easl tell <name[@board]> <text> [--when next-turn] [--from <label>] [--message <msg_id>]",
+    "       easl messages [list|init|post|reply] [--board <id>]   (shared canvas updates and live agents)",
     "       easl render <id|id,id|x,y,w,h> [--out file.png] [--scale 2] [--full]",
     "       easl open <path[:N[-M]]>   (a video in a video tile, html/pdf in a browser tile, else code at lines N-M)",
     "       easl browser <verb> [<tile>] [--key value] [--json '{...}']   (open [url] | list | close | navigate, snapshot, click, …)",
@@ -360,6 +362,20 @@ const argv = process.argv.slice(2);
 const helpCommand = argv[0] === "help";
 if (helpCommand) argv.shift();
 if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h") usage(true);
+
+if (argv[0] === "messages") {
+  if (helpCommand || argv.slice(1).some((arg) => arg === "--help" || arg === "-h")) console.log(MESSAGES_HELP);
+  else {
+    try {
+      console.log(JSON.stringify(await messages(argv.slice(1)), null, 2));
+    } catch (error) {
+      if (error instanceof CanvasError) console.error(`${error.code}: ${error.message}`);
+      else console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
+  }
+  process.exit();
+}
 
 if (argv[0] === "methods") {
   if (argv[1] === "--help" || argv[1] === "-h") usage(true);

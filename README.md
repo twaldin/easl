@@ -17,6 +17,7 @@ Why I built easl, and a video of Claude Code explaining it on the board: [the la
 - **notes, html pages and drawing.** Notes you type in, sandboxed HTML pages agents write, and shapes, arrows and ink from you or the agent.
 - **who needs you, at every zoom.** A ring and a bubble on the terminal that waits for you, and a panel with your questions, agents, pull requests and whatever else you feed it.
 - **agents keep running when you quit.** Terminals live in [zmx](https://github.com/neurosnap/zmx) sessions. Quit, crash or update easl and they keep working. Boards on another machine open over SSH.
+- **an opt-in Messages group.** Create it with `easl messages init --board <id>`. Use `easl messages` to read shared updates and find live agents, `easl messages post "update"` or `easl messages reply <note-id> "reply"` to write on the canvas, and `easl tell` when you want to reach an agent directly.
 
 **works with** Claude Code, Codex, opencode and Gemini CLI (before 0.60) with no setup, [omp](https://github.com/can1357/oh-my-pi) with one symlink, and any other CLI by pasting.
 
