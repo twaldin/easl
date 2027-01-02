@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use easl_desktop::{
-    Answer, Answered, Answers, BoardTarget, BoardUpdate, Closing, CodeLocation, Follower, Host, Link,
+    Answer, Answered, Answers, BoardTarget, BoardUpdate, ClosedBoard, Closing, CodeLocation, Follower, Host, HostBoards, Link,
     NoteText, OpenBoard, Opened, QuestionStep, Scene, Seen, TransportError, Worktree, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
@@ -2888,6 +2888,59 @@ fn no_open_board_follows_none_and_a_refused_listing_leaves_the_link_up() {
         });
         peer.list(listing()).await;
         assert_eq!(listed.await.unwrap(), open_boards());
+        drop(updates);
+        worker.await;
+    });
+}
+
+/// The switcher also lists the boards the host says are closed, with the host's own root for each,
+/// the most recently saved first. An entry that does not say it is not open, is archived, another
+/// host's, or has no root is not one of them.
+#[test]
+fn the_host_lists_its_closed_boards_for_the_switcher() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let mut follower = Follower::new(Link::Socket(path));
+        let (mut peer, updates, host, _answers, worker) =
+            connect(&mut follower, &listener, BoardTarget::HostOnly).await;
+        peer.subscribe_host().await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Selected(None)));
+
+        let listed = smol::spawn({
+            let host = host.clone();
+            async move { host.boards().await }
+        });
+        peer.list(json!([
+            {"board": "brd_never", "root": "~/never saved", "open": false, "updatedAt": 5},
+            {"board": "brd_old", "root": "/work/old/", "open": false, "objects": 2,
+             "updatedAt": "2026-01-01T00:00:00Z"},
+            {"board": "brd_unsaid", "root": "/unsaid"},
+            {"board": "brd_archived", "root": "/gone", "open": false, "archived": true},
+            {"board": "brd_remote", "root": "/remote", "open": false, "remote": true},
+            {"board": "brd_rootless", "open": false},
+            {"board": "brd_blank", "root": "", "open": false},
+            {"board": "brd_new", "root": "/work/new", "title": "New", "open": false,
+             "updatedAt": "2026-12-01T00:00:00Z"},
+            {"board": BOARD, "root": "/work/live", "open": true},
+        ]))
+        .await;
+        let closed = |id: &str, title: &str, root: &str, objects| ClosedBoard {
+            id: id.into(),
+            title: title.into(),
+            root: root.into(),
+            objects,
+        };
+        assert_eq!(
+            listed.await.unwrap(),
+            HostBoards {
+                open: vec![open_board(BOARD, "live", Some("/work/live"), None)],
+                closed: vec![
+                    closed("brd_new", "New", "/work/new", None),
+                    closed("brd_old", "old", "/work/old/", Some(2)),
+                    closed("brd_never", "never saved", "~/never saved", None),
+                ],
+            }
+        );
         drop(updates);
         worker.await;
     });
