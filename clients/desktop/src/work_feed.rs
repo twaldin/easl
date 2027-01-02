@@ -700,36 +700,7 @@ impl Commands {
     }
 
     async fn here(&self, args: &[&str], within: Duration) -> Result<Vec<u8>, String> {
-        let mut output = Vec::new();
-        let into = &mut output;
-        let ended = self
-            .host
-            .command(RUN_HERE, args)
-            .run(|pipe| async move {
-                let read = async {
-                    pipe.take(OUTPUT as u64 + 1).read_to_end(into).await.map_err(io_error("run command"))?;
-                    // The relay only tells how a process ended after a failure.
-                    Err(TransportError::Unsent)
-                };
-                let stopped = async {
-                    let _ = self.stop.recv().await;
-                    Ok(())
-                };
-                future::or(stopped, before_deadline(Instant::now() + within, "run command", read)).await
-            })
-            .await;
-        let (source, exit, said) = match ended {
-            Ok(()) => return Err(refusal(None, None, "")),
-            Err(TransportError::RelayEnded { source, exit, said }) => (*source, exit, said),
-            Err(source) => (source, None, None),
-        };
-        match (source, exit) {
-            (TransportError::Io { source, .. }, _) if source.kind() == io::ErrorKind::TimedOut => Err(too_late(within)),
-            (TransportError::Unsent, _) if output.len() > OUTPUT => Err(too_long()),
-            (TransportError::Unsent, None) => Ok(output),
-            (TransportError::Unsent, Some(exit)) => Err(refusal(Some(code(exit)), said.as_deref(), args[1])),
-            (error, _) => Err(error.to_string()),
-        }
+        local_output(self.host.command(RUN_HERE, args), args[1], &self.stop, within).await
     }
 
     async fn there(&self, args: &[&str], within: Duration) -> Result<Vec<u8>, String> {
@@ -771,6 +742,35 @@ impl Commands {
         *helper = Some(Helper { orders, late: late.clone() });
         smol::spawn(help(self.host.command(HELPER, &[JOB]), queue, ends, self.stop.clone(), self.alive.clone())).detach();
         late
+    }
+}
+
+async fn local_output(relay: Relay, program: &str, stop: &Receiver<()>, within: Duration) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    let into = &mut output;
+    let ended = relay.run(|pipe| async move {
+        let read = async {
+            pipe.take(OUTPUT as u64 + 1).read_to_end(into).await.map_err(io_error("run command"))?;
+            // The relay only includes the process's status when the reader returns an error.
+            Err(TransportError::Unsent)
+        };
+        let stopped = async {
+            let _ = stop.recv().await;
+            Ok(())
+        };
+        future::or(stopped, before_deadline(Instant::now() + within, "run command", read)).await
+    }).await;
+    let (source, exit, said) = match ended {
+        Ok(()) => return Err(refusal(None, None, "")),
+        Err(TransportError::RelayEnded { source, exit, said }) => (*source, exit, said),
+        Err(source) => (source, None, None),
+    };
+    match (source, exit) {
+        (TransportError::Io { source, .. }, _) if source.kind() == io::ErrorKind::TimedOut => Err(too_late(within)),
+        (TransportError::Unsent, _) if output.len() > OUTPUT => Err(too_long()),
+        (TransportError::Unsent, None) => Ok(output),
+        (TransportError::Unsent, Some(exit)) => Err(refusal(Some(code(exit)), said.as_deref(), program)),
+        (error, _) => Err(error.to_string()),
     }
 }
 
@@ -829,6 +829,31 @@ impl Turn {
         self.due = Some(now + wait);
         std::mem::take(&mut self.reading)
     }
+}
+
+/// Runs one user-confirmed command with the same limits and host as Work panel actions.
+pub async fn run_host_command(link: &Link, argv: &[String]) -> Result<String, String> {
+    let (_program, _args) = argv.split_first().filter(|(program, _)| !program.is_empty()).ok_or("No program to run.")?;
+    #[cfg(windows)]
+    if matches!(link, Link::Relay(relay) if relay.local_socket().is_some()) {
+        let (_open, stop) = channel::bounded(1);
+        let bytes = local_output(Relay::local_program(_program, _args), _program, &stop, LIMIT).await?;
+        return command_text(bytes);
+    }
+    let host = CodeHost::of(link).ok_or("This connection cannot run commands.")?;
+    let (open, stop) = channel::bounded(1);
+    let (alive, gone) = channel::bounded::<()>(1);
+    let commands = Commands { host, helper: Arc::default(), path: Arc::default(), home: Arc::default(), stop, alive };
+    Work::Path.run(&commands).await;
+    let result = commands.run(argv, LIMIT).await;
+    drop(open);
+    drop(commands);
+    let _ = gone.recv().await;
+    result.and_then(command_text)
+}
+
+fn command_text(bytes: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|_| "Command did not return UTF-8 text.".into())
 }
 
 /// Reads `work.json` on `link`'s host and runs what it names, until `acts` closes. It resolves once

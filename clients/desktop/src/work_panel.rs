@@ -1976,7 +1976,7 @@ impl Viewer {
         if !self.work.open || self.dialogs().into_iter().any(|open| open) {
             return;
         }
-        let (at, board) = (xy(event.position), self.viewport(window));
+        let (at, board) = (xy(event.position), self.canvas_base(window, true));
         if board.contains(at) {
             if self.drawer {
                 self.set_drawer(false);
@@ -1988,7 +1988,7 @@ impl Viewer {
 
     /// Whether `at` is over the panel, whose list scrolls by itself.
     pub(super) fn over_panel(&self, at: [f64; 2], window: &Window) -> bool {
-        let board = self.viewport(window);
+        let board = self.canvas_base(window, self.work.open);
         self.work.open && at[1] < board.h && !(board.x..board.x + board.w).contains(&at[0])
     }
 }

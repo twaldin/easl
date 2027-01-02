@@ -1,6 +1,8 @@
 mod call_graph;
 mod graph_model;
 mod model;
+#[cfg(feature = "mods")]
+pub mod mods;
 mod transport;
 
 pub use call_graph::{Aim, Direction, Graph as CallGraph, Node as CallNode, Spec as CallSpec};
@@ -32,7 +34,7 @@ pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 #[cfg(feature = "viewer")]
 pub use transport::{CodeAnswer, CodeHost, file_url, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble};
 #[cfg(feature = "viewer")]
-pub use transport::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
+pub use transport::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work, run_host_command};
 pub use transport::{ClipboardObject, PasteObject};
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, Closing,

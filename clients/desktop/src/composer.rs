@@ -1188,6 +1188,7 @@ struct MentionPaste {
 }
 
 pub(super) struct Composer {
+    /// The measured dock without the mod row, whose current height comes from the viewport.
     pub(super) dock_height: Option<f64>,
     /// Whether `dock_height` has the row of what an agent asks in it.
     dock_asks: bool,
@@ -2213,7 +2214,9 @@ impl Composer {
         if self.focused && self.picker_open() {
             panel = panel.child(div().p(px(INSET)).child(self.picker_rows(chrome, cx)));
         }
-        panel = panel.child(self.to_line(viewer, chrome, cx));
+        let mod_row = viewer.mod_prompt(cx);
+        let mod_height = mod_row.as_ref().map_or(0., |(height, _)| f64::from(*height));
+        panel = panel.children(mod_row.map(|(_, row)| row)).child(self.to_line(viewer, chrome, cx));
         if let Some(asking) = self.first_asking() {
             panel = panel.child(self.asking_row(asking, chrome, cx));
         }
@@ -2221,11 +2224,11 @@ impl Composer {
             panel = panel.child(self.banner_row(banner, chrome, cx));
         }
         panel = panel.child(self.text_row(viewer, canvas_height, chrome, cx));
-        let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
-            viewer.composer.dock_height = Some(bounds.size.height.into());
+        let measure = cx.listener(move |viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
+            viewer.composer.dock_height = Some(f64::from(bounds.size.height) - mod_height);
             viewer.composer.dock_asks = viewer.composer.first_asking().is_some();
         });
-        let room = canvas_height - px(self.dock_height.unwrap_or_default() as f32 + 20.);
+        let room = canvas_height - px((self.height(None, chrome) + mod_height) as f32 + 20.);
         div()
             .absolute()
             .bottom(px(footer as f32))

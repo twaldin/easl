@@ -11,7 +11,8 @@ publish = false
 [features]
 default = ["viewer"]
 session = ["dep:portable-pty", "dep:vt100"]
-viewer = ["session", "dep:base64", "dep:gpui", "dep:gpui_platform", "dep:gpui_wgpu", "dep:futures-channel", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:semver", "dep:wayland-backend", "dep:wayland-client", "dep:wayland-protocols", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:windows", "dep:windows-registry"]
+mods = ["dep:wasmi"]
+viewer = ["session", "mods", "dep:base64", "dep:gpui", "dep:gpui_platform", "dep:gpui_wgpu", "dep:futures-channel", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:semver", "dep:wayland-backend", "dep:wayland-client", "dep:wayland-protocols", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:windows", "dep:windows-registry"]
 
 [[bin]]
 name = "easl-desktop"
@@ -29,7 +30,7 @@ harness = false
 
 [dependencies]
 serde_json = { version = "1", features = ["raw_value"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 smol = "2.0.2"
 # Pinned GPUI with native key codes for Step capture and the opaque board lattice.
 gpui = { git = "https://github.com/twaldin/zed", rev = "4d9e4ed656e6fc48f3373c4c71b5aa004c9e6b18", default-features = false, optional = true }
@@ -46,6 +47,8 @@ vt100 = { version = "0.16.2", optional = true }
 regex = { version = "1", optional = true }
 # Which release is newer; cargo's own rules.
 semver = { version = "1", features = ["serde"], optional = true }
+# Interprets the JavaScript engine of mods, which is WebAssembly, so that a mod's code reaches nothing.
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "auto-dispatch"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -94,3 +97,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSError", "NSLocale", "NSObject", "NSString"], optional = true }
 block2 = { version = "0.6", optional = true }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"], optional = true }
+
+# Interpreting one run of a mod takes a second in an unoptimized wasmi, and some 5 ms in this one.
+[profile.dev.package]
+wasmi = { opt-level = 3 }
+wasmi_collections = { opt-level = 3 }
+wasmi_core = { opt-level = 3 }
+wasmi_ir = { opt-level = 3 }
+wasmparser = { opt-level = 3 }

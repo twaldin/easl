@@ -9,11 +9,12 @@ use crate::settings::{self, Accent, Change, Cursor, Footer, PromptBar, Settings,
 use crate::themes::{DARKS, LIGHTS, Oklch, ROUNDEST, Seeds, TINT, VIVID, gray, lightness};
 use gpui::{
     Bounds, Canvas, Context, Corners, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
+    ScrollHandle, ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
     px, quad, size, transparent_black, uniform_list,
 };
+use easl_desktop::mods::{Ask as ModAsk, Generation, Permission};
 use serde_json::{Value, json};
-use std::{ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -23,10 +24,11 @@ pub(super) enum Tab {
     Terminal,
     Board,
     Shortcuts,
+    Mods,
 }
 
 impl Tab {
-    const ALL: [Self; 5] = [Self::Theme, Self::Text, Self::Terminal, Self::Board, Self::Shortcuts];
+    const ALL: [Self; 6] = [Self::Theme, Self::Text, Self::Terminal, Self::Board, Self::Shortcuts, Self::Mods];
 
     const fn label(self) -> &'static str {
         match self {
@@ -35,6 +37,7 @@ impl Tab {
             Self::Terminal => "Terminal",
             Self::Board => "Board",
             Self::Shortcuts => "Shortcuts",
+            Self::Mods => "Mods",
         }
     }
 
@@ -45,6 +48,7 @@ impl Tab {
             Self::Terminal => icons::TERMINAL,
             Self::Board => icons::DIAGRAM,
             Self::Shortcuts => icons::KEYS,
+            Self::Mods => icons::DIAGRAM,
         }
     }
 
@@ -61,7 +65,7 @@ impl Tab {
             Self::Text => &[Row::UiFont, Row::CodeFont, Row::TextSize],
             Self::Terminal => &[Row::TerminalFont, Row::TerminalSize, Row::Cursor, Row::CopyOnSelect, Row::ClipboardWrite],
             Self::Board => &[Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::PanelSide, Row::PromptBar, Row::TileBar, Row::Footer, Row::Updates],
-            Self::Shortcuts => &[],
+            Self::Shortcuts | Self::Mods => &[],
         }
     }
 }
@@ -180,7 +184,84 @@ pub(super) struct SettingsWindow {
     typed: Option<(Seed, String)>,
     error: Option<SharedString>,
     reset_status: Option<SharedString>,
+    mod_buttons: RefCell<ModButtons>,
     scroll: ScrollHandle,
+}
+
+#[derive(Default)]
+struct ModButtons {
+    buttons: Vec<ModButton>,
+    focus: Option<ModFocus>,
+}
+
+struct ModFocus {
+    action: ModButton,
+    /// Until a render highlights this choice, there is nothing to activate.
+    row: Option<usize>,
+}
+
+impl ModButtons {
+    fn begin_render(&mut self) -> Option<ModFocus> {
+        self.buttons.clear();
+        self.focus.take()
+    }
+
+    fn draw(&mut self, action: &ModButton, row: usize, previous: &mut Option<ModFocus>, scroll: &ScrollHandle) -> bool {
+        self.buttons.push(action.clone());
+        let Some(mut focus) = previous.take_if(|focus| &focus.action == action) else { return false };
+        if focus.row != Some(row) {
+            scroll.scroll_to_item(row);
+        }
+        focus.row = Some(row);
+        self.focus = Some(focus);
+        true
+    }
+
+    fn choose(&mut self, down: bool) {
+        let index = self.focus.as_ref().and_then(|focus| self.buttons.iter().position(|button| button == &focus.action))
+            .map_or(0, |index| if down { (index + 1).min(self.buttons.len() - 1) } else { index.saturating_sub(1) });
+        self.focus = self.buttons.get(index).map(|action| ModFocus { action: action.clone(), row: None });
+    }
+
+    fn activate(&mut self, scroll: &ScrollHandle) -> Option<ModButton> {
+        let row = scroll.bounds_for_item(self.focus.as_ref()?.row?)?;
+        let view = scroll.bounds();
+        let offset = scroll.offset().y;
+        // A mouse scroll can move the ring off screen after it was drawn.
+        if row.top() + offset < view.top() - px(1.) || row.bottom() + offset > view.bottom() + px(1.) {
+            return None;
+        }
+        self.focus.take().map(|focus| focus.action)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ModButton {
+    Allow { name: Arc<str>, generation: Generation, permissions: Vec<Permission> },
+    Turn { name: Arc<str>, on: bool },
+    Revoke(Arc<str>),
+    Reset,
+}
+
+impl ModButton {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Allow { .. } => "Allow",
+            Self::Turn { on: true, .. } => "Turn on",
+            Self::Turn { on: false, .. } => "Turn off",
+            Self::Revoke(_) => "Revoke access",
+            Self::Reset => "Reset mods",
+        }
+    }
+
+    fn ask(self) -> ModAsk {
+        match self {
+            Self::Allow { name, generation, permissions } => ModAsk::Allow { name, generation, permissions },
+            Self::Turn { name, on } => ModAsk::Turn { name, on },
+            Self::Revoke(name) => ModAsk::Revoke { name },
+            Self::Reset => ModAsk::Reset,
+        }
+    }
 }
 
 fn at<T: PartialEq>(all: &[T], one: &T) -> usize {
@@ -410,23 +491,23 @@ impl SettingsWindow {
 
     pub(super) fn render(&self, viewer: &Viewer, cx: &Context<Viewer>) -> Div {
         let chrome = viewer.chrome_text();
+        let scroll = div().id("settings-body").size_full().pr_2().overflow_y_scroll().track_scroll(&self.scroll);
         let body = match &self.fonts {
-            Some(fonts) => self.font_list(fonts, chrome, cx),
-            None if self.tab == Tab::Theme => self.theme_page(viewer, chrome, cx),
-            None => div().flex().flex_col().children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
+            Some(fonts) => scroll.child(self.font_list(fonts, chrome, cx)),
+            None if self.tab == Tab::Theme => scroll.child(self.theme_page(viewer, chrome, cx)),
+            None if self.tab == Tab::Mods => self.mod_page(scroll, viewer, chrome, cx),
+            None => scroll.child(div().flex().flex_col().children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
                 div().py(px(2.)).when(at > 0, |line| line.border_t_1().border_color(rgb(HAIRLINE)))
                     .child(div().flex().items_center().justify_between().gap_4().px_2().mx(px(-8.)).min_h(chrome.px(44.)).rounded(control())
                         .when(self.at_keys(at), |row| row.bg(rgb(RAISED)))
                         .child(div().flex_none().text_size(chrome.px(13.)).child(row.label()))
                         .child(viewer.setting(row, chrome, cx)))
-            })).px_2(),
+            })).px_2()),
         };
         let reset = self.tab == Tab::Theme && viewer.config_dir.is_some() && self.fonts.is_none();
         let status = settings::get().recovery.clone().or_else(|| self.reset_status.clone());
         let body = div().flex().flex_col().gap_2()
-            .child(div().relative().flex_1().min_h_0()
-                .child(div().id("settings-body").size_full().pr_2().overflow_y_scroll().track_scroll(&self.scroll).child(body))
-                .child(scroll_cue(self.scroll.clone())))
+            .child(div().relative().flex_1().min_h_0().child(body).child(scroll_cue(self.scroll.clone())))
             .children(status.map(|status| {
                 div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(status)
             }))
@@ -448,6 +529,57 @@ impl SettingsWindow {
             });
         let close = |viewer: &mut Viewer| viewer.settings_window = None;
         dialog(self.tab, body, chrome, cx, close, close)
+    }
+
+    fn mod_page(
+        &self, body: Stateful<Div>, viewer: &Viewer, chrome: ChromeTextSize, cx: &Context<Viewer>,
+    ) -> Stateful<Div> {
+        let mods = viewer.shown_mods(cx);
+        let mut buttons = self.mod_buttons.borrow_mut();
+        let mut previous = buttons.begin_render();
+        let mut body = body.flex().flex_col();
+        if mods.is_empty() {
+            return body.child(div().px_2().text_size(chrome.px(13.)).text_color(rgb(MUTED))
+                .child("No mods. Add a .js file to the mods folder in your Easl configuration."));
+        }
+        let commands = super::shortcuts_config::Action::names();
+        let mut button = |action: ModButton, row| {
+            let index = buttons.buttons.len();
+            let focused = buttons.draw(&action, row, &mut previous, &self.scroll);
+            super::connect::button(action.label(), focused, false)
+                .id(("mod-setting", index)).h(chrome.px(28.)).text_size(chrome.px(12.))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    viewer.ask_mods(action.clone().ask(), cx);
+                }))
+        };
+        for (index, one) in mods.iter().enumerate() {
+            // Keep the controls separate from the potentially tall permission list for scroll_to_item.
+            let row = 2 * index + 1;
+            let allow = (!one.asks.is_empty()).then(|| button(ModButton::Allow {
+                name: one.name.clone(), generation: one.generation, permissions: one.asks.clone(),
+            }, row));
+            let toggle = button(ModButton::Turn { name: one.name.clone(), on: !one.on }, row);
+            let revoke = (!one.permissions.is_empty()).then(|| button(ModButton::Revoke(one.name.clone()), row));
+            let details = div().flex().flex_col().flex_none().gap_1().px_2().pt_2().text_size(chrome.px(13.))
+                .when(index > 0, |details| details.mt_2())
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(one.name.clone())))
+                .children(one.error.as_ref().map(|error| div().text_color(rgb(crate::palette::ERROR)).child(SharedString::from(error.clone()))))
+                .when(!one.permissions.is_empty(), |card| card
+                    .child(div().text_color(rgb(MUTED)).child("Allowed"))
+                    .children(one.permissions.iter().map(|permission| {
+                        div().text_color(rgb(MUTED)).child(permission.says(&commands))
+                    })))
+                .when(!one.asks.is_empty(), |card| card
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Requested"))
+                    .children(one.asks.iter().map(|permission| {
+                        div().text_color(rgb(INK)).child(permission.says(&commands))
+                    })));
+            body = body.child(details)
+                .child(div().flex().flex_none().flex_wrap().gap_2().mx_2().pt_1().pb_2().border_b_1()
+                    .border_color(rgb(HAIRLINE)).children(allow).child(toggle).children(revoke));
+        }
+        body.child(div().flex().flex_none().px_2().pt_4().child(button(ModButton::Reset, 2 * mods.len())))
     }
 
     fn at_keys(&self, at: usize) -> bool {
@@ -960,10 +1092,24 @@ impl Viewer {
             }
             return;
         }
+        if window.tab == Tab::Mods && !matches!(stroke.key.as_str(), "tab" | "escape") {
+            let buttons = window.mod_buttons.get_mut();
+            match stroke.key.as_str() {
+                "up" => buttons.choose(false),
+                "down" => buttons.choose(true),
+                "enter" | "space" => {
+                    if let Some(action) = buttons.activate(&window.scroll) {
+                        self.ask_mods(action.ask(), cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         window.keys = true;
         let rows = window.tab.rows();
         let reset = window.tab == Tab::Theme && self.config_dir.is_some();
-        let end = rows.len() - usize::from(!reset);
+        let end = rows.len().saturating_sub(usize::from(!reset));
         window.cursor = window.cursor.min(end);
         let row = rows.get(window.cursor).copied();
         match stroke.key.as_str() {
@@ -1009,5 +1155,30 @@ impl Viewer {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mod_focus_does_not_follow_a_replaced_button() {
+        let mut buttons = ModButtons::default();
+        let scroll = ScrollHandle::new();
+        let before = ModButton::Turn { name: "sample.js".into(), on: false };
+        let after = ModButton::Turn { name: "sample.js".into(), on: true };
+
+        buttons.draw(&before, 1, &mut None, &scroll);
+        buttons.choose(true);
+        let mut previous = buttons.begin_render();
+        assert!(buttons.draw(&before, 1, &mut previous, &scroll));
+
+        let mut previous = buttons.begin_render();
+        assert!(!buttons.draw(&after, 1, &mut previous, &scroll));
+        assert!(buttons.focus.is_none());
+
+        let mut previous = buttons.begin_render();
+        assert!(!buttons.draw(&before, 1, &mut previous, &scroll));
     }
 }

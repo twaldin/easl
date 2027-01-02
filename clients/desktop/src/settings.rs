@@ -864,8 +864,10 @@ fn config_events(mut events: &[u8]) -> bool {
     while let Some((header, rest)) = events.split_at_checked(size_of::<libc::inotify_event>()) {
         let len = u32::from_ne_bytes(header[12..16].try_into().unwrap()) as usize;
         let Some((name, next)) = rest.split_at_checked(len) else { break };
-        // Opening the existing lock for flock can report CLOSE_WRITE without a settings change.
-        if !name.starts_with(b"settings.lock\0") && !name.starts_with(b"shortcuts.lock\0") {
+        // Neither a lock nor a temporary file from an attempted write is a configuration edit.
+        let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+        let temporary = name.starts_with(b".") && (name.ends_with(b".new") || name.ends_with(b".tmp"));
+        if !temporary && !name.ends_with(b".lock") {
             return true;
         }
         events = next;
@@ -877,6 +879,27 @@ fn config_events(mut events: &[u8]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_write_does_not_trigger_a_reload_but_its_replacement_does() {
+        fn event(name: &str) -> Vec<u8> {
+            let mut event = vec![0; size_of::<libc::inotify_event>()];
+            event[12..16].copy_from_slice(&((name.len() + 1) as u32).to_ne_bytes());
+            event.extend(name.as_bytes());
+            event.push(0);
+            event
+        }
+        let mut batch = event(".lock");
+        batch.extend(event(".kept.json.14.new"));
+        batch.extend(event(".settings.json.14.tmp"));
+        assert!(!config_events(&batch));
+        for name in [".kept.json", "settings.json", "palette.js"] {
+            let mut with_replacement = batch.clone();
+            with_replacement.extend(event(name));
+            assert!(config_events(&with_replacement), "{name} must still reload");
+        }
+    }
 
     #[test]
     fn a_reopened_configuration_lock_can_take_an_exclusive_nfs_lock() {

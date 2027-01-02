@@ -154,6 +154,14 @@ macro_rules! actions {
                 match self { $(Self::$action => $id),+ }
             }
 
+            pub(super) fn from_id(id: &str) -> Option<Self> {
+                match id { $($id => Some(Self::$action),)+ _ => None }
+            }
+
+            pub(super) fn names() -> easl_desktop::mods::Commands {
+                Self::ALL.iter().map(|action| (action.id(), action.label())).collect()
+            }
+
             pub(crate) fn label(self) -> &'static str {
                 match self { $(Self::$action => $label),+ }
             }
