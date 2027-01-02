@@ -28,6 +28,21 @@ const STEP_PIXELS: f32 = 30.;
 /// Steps by scrolling that are this close together are one Back.
 const RUN: Duration = Duration::from_secs(1);
 
+/// What initiated a step through the tile bar, so independent wheel bursts and held keys keep
+/// separate Back stops while real held repeats still combine into one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepOrigin {
+    Click,
+    Wheel,
+    KeyPress,
+    KeyRepeat,
+}
+
+enum Run {
+    Wheel { at: Instant, tile: String },
+    Key { tile: String },
+}
+
 /// What the tile bar remembers of the pointer. The tiles and their order are the scene's.
 #[derive(Default)]
 pub(super) struct TileBar {
@@ -38,10 +53,19 @@ pub(super) struct TileBar {
     scrolled: f32,
     /// A trackpad's fingers have lifted, so what it still scrolls is momentum.
     lifted: bool,
-    /// When scrolling last stepped, and to which tile.
-    run: Option<(Instant, String)>,
+    /// The active wheel burst or held-key run, and the tile it last landed on.
+    run: Option<Run>,
     /// When a key last went to a tile or a zoom level.
     keyed: Option<Instant>,
+}
+
+impl TileBar {
+    /// Ends an active held-key run once its key is released or loses ownership.
+    pub(super) fn end_key_run(&mut self) {
+        if matches!(self.run, Some(Run::Key { .. })) {
+            self.run = None;
+        }
+    }
 }
 
 /// The tick under the pointer.
@@ -277,7 +301,7 @@ impl Viewer {
             self.bar_tip(icon_button(id, icon, false, 24., chrome), does, None)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    viewer.step_tile_bar(steps, false, window, cx);
+                    viewer.step_tile_bar(steps, StepOrigin::Click, window, cx);
                 }))
         };
         let leave = group.map(|group| {
@@ -309,7 +333,7 @@ impl Viewer {
                 if !viewer.dialogs().into_iter().any(|open| open) {
                     let steps = viewer.tile_bar.steps(event.delta, terminal_view::scroll_phase(event));
                     if steps != 0 {
-                        viewer.step_tile_bar(steps, true, window, cx);
+                        viewer.step_tile_bar(steps, StepOrigin::Wheel, window, cx);
                     }
                 }
             }))
@@ -334,12 +358,12 @@ impl Viewer {
         Some((tiles.get(picked)?.id.to_owned(), current == Some(picked)))
     }
 
-    /// Goes `steps` tiles on. By `scrolling`, steps close together are one Back, and one that comes
-    /// round to the current tile does nothing.
-    pub(super) fn step_tile_bar(&mut self, steps: i64, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Goes `steps` tiles on. Wheel bursts close together and held key repeats each share one Back;
+    /// a wheel or key-repeat step that wraps back to the current tile does nothing.
+    pub(super) fn step_tile_bar(&mut self, steps: i64, origin: StepOrigin, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, stays)) = self.picked_tile(|current, count| after(current, steps, count)) else { return };
-        if !(scrolling && stays) {
-            self.go_to_tick(id, scrolling, window, cx);
+        if !(matches!(origin, StepOrigin::Wheel | StepOrigin::KeyRepeat) && stays) {
+            self.go_to_tick(id, origin, window, cx);
         }
     }
 
@@ -353,19 +377,16 @@ impl Viewer {
             return;
         }
         self.tile_bar.keyed = Some(now);
+        let origin = if held { StepOrigin::KeyRepeat } else { StepOrigin::KeyPress };
         match action {
-            Action::PreviousTile if held => self.step_tile_bar(-1, true, window, cx),
-            Action::NextTile if held => self.step_tile_bar(1, true, window, cx),
+            Action::PreviousTile => self.step_tile_bar(-1, origin, window, cx),
+            Action::NextTile => self.step_tile_bar(1, origin, window, cx),
             _ => self.app_action(action, window, cx),
-        }
-        // What is held from here on joins this press.
-        if matches!(action, Action::PreviousTile | Action::NextTile) {
-            self.tile_bar.run = self.selection.single().map(|id| (now, id.to_owned()));
         }
     }
 
     /// Shows all of the tile `id`, at 100% if there is room, and leaves the keys to the board.
-    fn go_to_tick(&mut self, id: String, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn go_to_tick(&mut self, id: String, origin: StepOrigin, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.is_some() || self.edits.preview().is_some() || self.terminals.pointer_active()
             || self.browsers.dragging() || self.zoom_clamp.is_some()
         {
@@ -383,13 +404,23 @@ impl Viewer {
         destination.fit(frame, clear);
         self.terminals.cancel_scroll(&self.browsers);
         self.glide = nav_history::Glide::new(self.camera, destination, clear);
-        let joined = scrolling && self.tile_bar.run.as_ref().is_some_and(|(at, from)| {
-            at.elapsed() < RUN && self.navigation.extend(&mut self.camera, &mut self.selection, destination, &id, from)
-        });
+        let joined = match (origin, &self.tile_bar.run) {
+            (StepOrigin::Wheel, Some(Run::Wheel { at, tile })) if at.elapsed() < RUN => {
+                self.navigation.extend(&mut self.camera, &mut self.selection, destination, &id, tile)
+            }
+            (StepOrigin::KeyRepeat, Some(Run::Key { tile })) => {
+                self.navigation.extend(&mut self.camera, &mut self.selection, destination, &id, tile)
+            }
+            _ => false,
+        };
         if !joined {
             self.navigation.jump(&mut self.camera, &mut self.selection, destination, &id, true);
         }
-        self.tile_bar.run = scrolling.then(|| (Instant::now(), id));
+        self.tile_bar.run = match origin {
+            StepOrigin::Click => None,
+            StepOrigin::Wheel => Some(Run::Wheel { at: Instant::now(), tile: id }),
+            StepOrigin::KeyPress | StepOrigin::KeyRepeat => Some(Run::Key { tile: id }),
+        };
         // It would cover the tile gone to.
         self.tile_bar.quiet = true;
         self.reconcile_group_selection();
@@ -528,7 +559,7 @@ fn strip(marks: Vec<(Option<u32>, bool)>, raised: [Option<usize>; 2], scale: f32
                 cx.stop_propagation();
                 let _ = viewer.update(cx, |viewer, cx| {
                     if let Some((id, _)) = viewer.picked_tile(|_, _| Some(index)) {
-                        viewer.go_to_tick(id, false, window, cx);
+                        viewer.go_to_tick(id, StepOrigin::Click, window, cx);
                     }
                 });
             }
@@ -699,7 +730,7 @@ mod tests {
             handle.update(cx, |viewer, window, cx| {
                 let selected = |viewer: &Viewer| viewer.selection.single().map(str::to_owned);
                 for _ in 0..3 {
-                    viewer.step_tile_bar(1, true, window, cx);
+                    viewer.step_tile_bar(1, StepOrigin::Wheel, window, cx);
                 }
                 assert_eq!(selected(viewer).as_deref(), Some("obj_2"));
                 viewer.navigate(Step::Back, window, cx);
@@ -707,7 +738,7 @@ mod tests {
                 assert!(!viewer.navigation.can_step(Step::Back));
 
                 for id in ["obj_1", "obj_3"] {
-                    viewer.go_to_tick(id.into(), false, window, cx);
+                    viewer.go_to_tick(id.into(), StepOrigin::Click, window, cx);
                 }
                 viewer.navigate(Step::Back, window, cx);
                 assert_eq!(selected(viewer).as_deref(), Some("obj_1"));
@@ -715,9 +746,9 @@ mod tests {
                 assert_eq!(selected(viewer), None);
 
                 // A scroll after a click starts a Back of its own.
-                viewer.go_to_tick("obj_1".into(), false, window, cx);
-                viewer.step_tile_bar(1, true, window, cx);
-                viewer.step_tile_bar(1, true, window, cx);
+                viewer.go_to_tick("obj_1".into(), StepOrigin::Click, window, cx);
+                viewer.step_tile_bar(1, StepOrigin::Wheel, window, cx);
+                viewer.step_tile_bar(1, StepOrigin::Wheel, window, cx);
                 viewer.navigate(Step::Back, window, cx);
                 assert_eq!(selected(viewer).as_deref(), Some("obj_1"));
             }).unwrap();
@@ -790,10 +821,10 @@ mod tests {
         with_keyboard_board(Value::Array(tiles), |cx, handle| {
             handle.update(cx, |viewer, window, cx| {
                 viewer.camera.zoom_to(0.1, [0., 0.]);
-                viewer.step_tile_bar(1, false, window, cx);
+                viewer.step_tile_bar(1, StepOrigin::Click, window, cx);
                 viewer.finish_glide();
                 assert_eq!(viewer.camera.zoom(), 1.);
-                viewer.step_tile_bar(1, false, window, cx);
+                viewer.step_tile_bar(1, StepOrigin::Click, window, cx);
                 viewer.finish_glide();
                 let clear = viewer.clear_of_chrome(viewer.viewport(window));
                 let shown = viewer.camera.screen_frame(viewer.selected_frame().unwrap());
@@ -817,6 +848,153 @@ mod tests {
                 press_viewer_key(viewer, window, cx, "ctrl-alt-shift-super-right");
                 assert_eq!(viewer.selection.single(), Some("obj_1"));
                 assert!(!viewer.composer.focused());
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wheel_after_keyboard_step_keeps_the_keyboard_stop_on_back() {
+        let tiles: Vec<Value> = (0..6).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let at = |viewer: &Viewer| viewer.selection.single().map(str::to_owned);
+                viewer.go_to_tick("obj_0".into(), StepOrigin::Click, window, cx);
+
+                // Keyboard tap followed immediately by wheel scrolling keeps the keyboard stop.
+                viewer.step_key(Action::NextTile, false, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_1"));
+                viewer.step_tile_bar(1, StepOrigin::Wheel, window, cx);
+                viewer.step_tile_bar(1, StepOrigin::Wheel, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_3"));
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_1"));
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_0"));
+
+                // Held keyboard run followed immediately by wheel scrolling keeps the held stop.
+                viewer.step_key(Action::NextTile, false, window, cx);
+                for _ in 0..2 {
+                    viewer.tile_bar.keyed = Instant::now().checked_sub(Duration::from_millis(250));
+                    viewer.step_key(Action::NextTile, true, window, cx);
+                }
+                assert_eq!(at(viewer).as_deref(), Some("obj_3"));
+                viewer.tile_bar.end_key_run();
+                viewer.step_tile_bar(1, StepOrigin::Wheel, window, cx);
+                viewer.step_tile_bar(1, StepOrigin::Wheel, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_5"));
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_3"));
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(at(viewer).as_deref(), Some("obj_0"));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn releasing_modifiers_before_arrow_does_not_leak_into_terminal_or_pan_board() {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+
+        let mut tiles: Vec<Value> = (0..4).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        tiles[1]["type"] = "terminal".into();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let (input, _stopped) = super::super::terminal_view::tests::record_terminal(viewer, "obj_1");
+                viewer.selection.select("obj_1");
+                viewer.terminals.focus("obj_1".into());
+                viewer.camera.zoom_to(0.5, [0., 0.]);
+
+                let hyper_up = Keystroke::parse("ctrl-alt-shift-super-up").unwrap();
+                let ctrl_up = Keystroke::parse("ctrl-up").unwrap();
+                let bare_up = Keystroke::parse("up").unwrap();
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: Some(111), keystroke: hyper_up, is_held: false, prefer_character_input: false,
+                }, window, cx);
+                assert_eq!((viewer.camera.zoom() * 100.).round(), 75.);
+                assert_eq!(viewer.terminals.typing(), Some("obj_1"));
+
+                // Modifiers lift before Up: partial and bare repeats plus key-up must not reach the PTY.
+                for stroke in [&ctrl_up, &bare_up, &bare_up] {
+                    viewer.key_down(&KeyDownEvent {
+                        native_key_code: Some(111), keystroke: stroke.clone(), is_held: true, prefer_character_input: false,
+                    }, window, cx);
+                }
+                viewer.key_up(&KeyUpEvent { native_key_code: Some(111), keystroke: bare_up.clone() }, window, cx);
+                assert!(input.try_recv().is_none(), "arrow leaked into live terminal");
+
+                // A fresh Up press after release reaches the terminal normally.
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: Some(111), keystroke: bare_up.clone(), is_held: false, prefer_character_input: false,
+                }, window, cx);
+                viewer.key_up(&KeyUpEvent { native_key_code: Some(111), keystroke: bare_up }, window, cx);
+                assert_eq!(input.try_recv().unwrap(), b"\x1b[A");
+
+                // On the board, releasing modifiers before Right must not pan the camera off the landed tile.
+                viewer.go_to_tick("obj_0".into(), StepOrigin::Click, window, cx);
+                let hyper_right = Keystroke::parse("ctrl-alt-shift-super-right").unwrap();
+                let bare_right = Keystroke::parse("right").unwrap();
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: Some(114), keystroke: hyper_right, is_held: false, prefer_character_input: false,
+                }, window, cx);
+                viewer.finish_glide();
+                let landed = viewer.camera.offset;
+                for _ in 0..3 {
+                    viewer.key_down(&KeyDownEvent {
+                        native_key_code: Some(114), keystroke: bare_right.clone(), is_held: true, prefer_character_input: false,
+                    }, window, cx);
+                }
+                viewer.key_up(&KeyUpEvent { native_key_code: Some(114), keystroke: bare_right }, window, cx);
+                assert_eq!(viewer.camera.offset, landed);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn holding_hyper_arrows_from_note_editor_repeats_and_does_not_leak_bare_arrows() {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+
+        let mut tiles: Vec<Value> = (0..4).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        tiles[0]["props"]["markdown"] = json!("line one\nline two");
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_0");
+                viewer.edit_selected(window, cx);
+                assert!(viewer.edits.texts.open.is_some());
+
+                // Hold Hyper+Up inside the open note editor, then lift modifiers before Up: editor stays open, no caret move.
+                viewer.camera.zoom_to(0.5, [0., 0.]);
+                let hyper_up = Keystroke::parse("ctrl-alt-shift-super-up").unwrap();
+                let bare_up = Keystroke::parse("up").unwrap();
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: Some(111), keystroke: hyper_up, is_held: false, prefer_character_input: false,
+                }, window, cx);
+                assert_eq!((viewer.camera.zoom() * 100.).round(), 75.);
+                assert!(viewer.edits.texts.open.is_some());
+                let line_before = viewer.edits.texts.open.as_ref().unwrap().line();
+                assert_eq!(line_before, 2);
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: Some(111), keystroke: bare_up.clone(), is_held: true, prefer_character_input: false,
+                }, window, cx);
+                viewer.key_up(&KeyUpEvent { native_key_code: Some(111), keystroke: bare_up }, window, cx);
+                assert_eq!(viewer.edits.texts.open.as_ref().unwrap().line(), line_before);
+
+                // Hold Hyper+Right from the open note editor: leave_text must not latch repeats.
+                let hyper_right = Keystroke::parse("ctrl-alt-shift-super-right").unwrap();
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: Some(114), keystroke: hyper_right.clone(), is_held: false, prefer_character_input: false,
+                }, window, cx);
+                assert!(viewer.edits.texts.open.is_none());
+                assert_eq!(viewer.selection.single(), Some("obj_1"));
+                viewer.tile_bar.keyed = Instant::now().checked_sub(Duration::from_millis(250));
+                viewer.key_down(&KeyDownEvent {
+                    native_key_code: Some(114), keystroke: hyper_right.clone(), is_held: true, prefer_character_input: false,
+                }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_2"));
+                viewer.key_up(&KeyUpEvent { native_key_code: Some(114), keystroke: hyper_right }, window, cx);
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_0"));
             }).unwrap();
         });
     }

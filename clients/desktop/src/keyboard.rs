@@ -794,6 +794,17 @@ impl X11Keys {
         }
     }
 
+    pub(crate) fn last_press(&self) -> Option<u8> {
+        self.log.last
+    }
+
+    /// Clears a dialog/editor latch on the current press when an owned repeating chord takes it.
+    pub(crate) fn unlatch_last(&mut self) {
+        if self.log.latched == self.log.last {
+            self.log.latched = None;
+        }
+    }
+
     /// Whether the key `code` is down, as of the reports taken.
     pub fn is_down(&self, code: u8) -> bool {
         self.log.down.contains(code)

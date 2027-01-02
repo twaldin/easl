@@ -476,8 +476,8 @@ impl Viewer {
             {
                 self.zoom_to_preset(action == Action::ZoomInToPreset, viewport)
             }
-            Action::PreviousTile => self.step_tile_bar(-1, false, window, cx),
-            Action::NextTile => self.step_tile_bar(1, false, window, cx),
+            Action::PreviousTile => self.step_tile_bar(-1, super::tile_bar::StepOrigin::Click, window, cx),
+            Action::NextTile => self.step_tile_bar(1, super::tile_bar::StepOrigin::Click, window, cx),
             Action::ZoomFit
                 if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
             {

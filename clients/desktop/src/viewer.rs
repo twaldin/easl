@@ -470,10 +470,20 @@ impl<'a> StepKeyId<'a> {
     }
 }
 
+struct HeldTileStep {
+    id: StepKeyId<'static>,
+    key_up: StepKeyId<'static>,
+    #[cfg(target_os = "linux")]
+    x11_code: Option<u8>,
+    action: Action,
+    from_text: bool,
+}
+
 #[derive(Default)]
 struct StepKeys {
     captured: Vec<StepKeyId<'static>>,
     picker: Vec<(StepKeyId<'static>, u64)>,
+    tile_steps: Vec<HeldTileStep>,
 }
 
 impl StepKeys {
@@ -482,7 +492,45 @@ impl StepKeys {
     }
 
     fn capture(&mut self, id: StepKeyId<'_>) {
-        self.captured.push(Self::owned(id));
+        let id = Self::owned(id);
+        if !self.captured.contains(&id) {
+            self.captured.push(id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.captured.clear();
+        self.tile_steps.clear();
+    }
+
+    fn own_tile_step(&mut self, held: HeldTileStep) {
+        self.tile_steps.retain(|entry| entry.id != held.id && entry.key_up != held.key_up);
+        self.tile_steps.push(held);
+    }
+
+    fn tile_step(&self, id: &StepKeyId<'_>) -> Option<(Action, bool)> {
+        self.tile_steps
+            .iter()
+            .find(|entry| entry.id == *id || entry.key_up == *id)
+            .map(|entry| (entry.action, entry.from_text))
+    }
+
+    fn take_tile_step(&mut self, id: &StepKeyId<'_>) -> Option<HeldTileStep> {
+        let i = self.tile_steps.iter().position(|entry| entry.id == *id || entry.key_up == *id)?;
+        Some(self.tile_steps.swap_remove(i))
+    }
+
+    fn release_tile_step(&mut self, id: &StepKeyId<'_>) -> bool {
+        let count = self.tile_steps.len();
+        self.tile_steps.retain(|entry| entry.id != *id && entry.key_up != *id);
+        self.tile_steps.len() != count
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prune_x11_tile_steps(&mut self, is_down: impl Fn(u8) -> bool) -> bool {
+        let count = self.tile_steps.len();
+        self.tile_steps.retain(|entry| entry.x11_code.is_none_or(&is_down));
+        self.tile_steps.len() != count
     }
 
     fn owned(id: StepKeyId<'_>) -> StepKeyId<'static> {
@@ -625,7 +673,8 @@ fn open_with_config(
                     cx.notify();
                 }
                 viewer.answering.blur();
-                viewer.step_keys.captured.clear();
+                viewer.step_keys.clear();
+                viewer.tile_bar.end_key_run();
             } else {
                 if viewer.terminals.return_to_window(viewer.selection.single()) | viewer.changes.look_now() {
                     cx.notify();
@@ -3612,7 +3661,7 @@ impl Viewer {
         if self.point_key(&event.keystroke.key, cx) {
             return cx.stop_propagation();
         }
-        let Some(held) = self.held(event) else {
+        let Some((held, key_id)) = self.held(event) else {
             if self.step_keys.contains(&StepKeyId::new(event.native_key_code, &event.keystroke.key))
                 || self.dialogs().into_iter().any(|open| open)
                 || self.composer.focused()
@@ -3627,6 +3676,34 @@ impl Viewer {
             }
             return;
         };
+        // A physical key that began a tile-step or preset-zoom chord owns its repeats until key-up,
+        // so lifting modifiers early never leaks bare or partial arrows into a focused surface.
+        if held && let Some((action, from_text)) = self.step_keys.tile_step(&key_id) {
+            cx.stop_propagation();
+            let dialog_open = self.dialogs().into_iter().any(|open| open);
+            let chord_matches = !dialog_open
+                && self.confirmation.is_none()
+                && self.browsers.dialog().is_none()
+                && self.keyboard.is_focused(window)
+                && if from_text {
+                    self.app_shortcut(&event.keystroke) == Some(action)
+                        && self.shortcuts.is_default(action)
+                } else {
+                    (self.app_shortcut(&event.keystroke) == Some(action)
+                        || self.shortcuts.lookup_from_terminal(&event.keystroke) == Some(action))
+                        && !self.composer.focused()
+                        && self.edits.texts.open.is_none()
+                        && !self.code_input.finding()
+                        && !self.filters_changes()
+                        && matches!(self.answering.keys(), Keys::Browse)
+                };
+            if chord_matches {
+                self.step_key(action, true, window, cx);
+            } else {
+                self.demote_tile_step_key(event, &key_id);
+            }
+            return;
+        }
         // Mod buttons keep the viewer's focus and pass every key through held(), including X11.
         if self.mod_key(event, held, window, cx) {
             return cx.stop_propagation();
@@ -3666,7 +3743,10 @@ impl Viewer {
             && self.shortcuts.is_default(action)
         {
             cx.stop_propagation();
-            return self.step_key(action, held || self.answering.repeats(key), window, cx);
+            if !held {
+                self.begin_tile_step_key(event, key_id, action, true, window, cx);
+            }
+            return;
         }
         if !dialog_open && !composing && self.question_text_key(event, cx) {
             return;
@@ -3880,10 +3960,11 @@ impl Viewer {
                     || action == Action::Quit && self.answering.typing_note().is_none())
             {
                 cx.stop_propagation();
-                let held = held || self.answering.repeats(key);
                 if action.goes_through_tiles() {
-                    self.step_key(action, held, window, cx);
-                } else if !held {
+                    if !held {
+                        self.begin_tile_step_key(event, key_id, action, false, window, cx);
+                    }
+                } else if !held && !self.answering.repeats(key) {
                     self.app_action(action, window, cx);
                 }
             } else {
@@ -3903,6 +3984,42 @@ impl Viewer {
         }
     }
 
+    fn begin_tile_step_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        id: StepKeyId<'static>,
+        action: Action,
+        from_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_key(action, false, window, cx);
+        // Leaving a note editor latches its closing key; keep an owned repeating chord unlatched.
+        self.answering.lift();
+        #[cfg(target_os = "linux")]
+        let x11_code = self.keys.as_mut().and_then(|keys| {
+            keys.unlatch_last();
+            keys.last_press()
+        });
+        let key_up = StepKeys::owned(StepKeyId::new(event.native_key_code, &event.keystroke.key));
+        self.step_keys.own_tile_step(HeldTileStep {
+            id,
+            key_up,
+            #[cfg(target_os = "linux")]
+            x11_code,
+            action,
+            from_text,
+        });
+    }
+
+    fn demote_tile_step_key(&mut self, event: &gpui::KeyDownEvent, id: &StepKeyId<'_>) {
+        if let Some(held) = self.step_keys.take_tile_step(id) {
+            self.step_keys.capture(held.key_up);
+            self.tile_bar.end_key_run();
+        }
+        self.capture_navigation_key(event);
+    }
+
     fn tile_editing_shortcut(&self, key: &gpui::Keystroke, window: &Window) -> bool {
         let selected = self.selection.single();
         if self.terminals.typing().is_some_and(|id| Some(id) == selected) {
@@ -3920,7 +4037,13 @@ impl Viewer {
 
     fn key_up(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        if self.step_keys.release(&StepKeyId::new(event.native_key_code, &key.key)) {
+        let id = StepKeyId::new(event.native_key_code, &key.key);
+        let tile_step_up = self.step_keys.release_tile_step(&id);
+        if tile_step_up {
+            self.tile_bar.end_key_run();
+        }
+        let step_up = self.step_keys.release(&id);
+        if tile_step_up || step_up {
             cx.stop_propagation();
         } else {
             self.browser_key_up(key, window, cx);
@@ -3959,7 +4082,7 @@ impl Viewer {
     /// repeats nothing lifts the answers' latch from the key that it held: that key came up, or
     /// another went down. Elsewhere the platform reports repeats, and Step captures match
     /// only the native key code (or the exact name for events without a code).
-    fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<bool> {
+    fn held(&mut self, event: &gpui::KeyDownEvent) -> Option<(bool, StepKeyId<'static>)> {
         let step_key = StepKeyId::new(event.native_key_code, &event.keystroke.key);
         let picker = self.find.as_ref().and_then(Find::go_to_session);
         #[cfg(target_os = "linux")]
@@ -3979,24 +4102,32 @@ impl Viewer {
                     if press.latched {
                         return None;
                     }
+                    let id = StepKeyId::Physical(event.native_key_code.unwrap_or(u32::from(press.code)));
                     if !press.repeat {
+                        if self.step_keys.release_tile_step(&id) || self.step_keys.release_tile_step(&step_key) {
+                            self.tile_bar.end_key_run();
+                        }
                         self.step_keys.release(&step_key);
                         self.answering.lift();
                     }
-                    let id = StepKeyId::Physical(event.native_key_code.unwrap_or(u32::from(press.code)));
-                    return self.step_keys.picker_press(id, picker, press.repeat).then_some(press.repeat);
+                    return self.step_keys.picker_press(id.clone(), picker, press.repeat)
+                        .then_some((press.repeat, id));
                 }
                 _ if event.keystroke.key == "space" => self.space_key = None,
                 _ => {}
             }
         }
+        let id = StepKeys::owned(step_key);
         if !event.is_held {
-            self.step_keys.release(&step_key);
-        } else if self.step_keys.contains(&step_key) {
+            if self.step_keys.release_tile_step(&id) {
+                self.tile_bar.end_key_run();
+            }
+            self.step_keys.release(&id);
+        } else if self.step_keys.contains(&id) {
             return None;
         }
-        (self.step_keys.picker_press(step_key, picker, event.is_held)
-            && !self.answering.latched(&event.keystroke)).then_some(event.is_held)
+        (self.step_keys.picker_press(id.clone(), picker, event.is_held)
+            && !self.answering.latched(&event.keystroke)).then_some((event.is_held, id))
     }
 
     /// Takes the releases that the window's own record of its keys has before its next press or
@@ -4016,6 +4147,11 @@ impl Viewer {
             follow(keys)?;
             Ok(space.is_some_and(|code| !keys.is_down(code)))
         });
+        if let Some(keys) = &self.keys
+            && self.step_keys.prune_x11_tile_steps(|code| keys.is_down(code))
+        {
+            self.tile_bar.end_key_run();
+        }
         self.browser_releases();
         if up == Some(true) {
             self.space_key = None;
