@@ -15,6 +15,28 @@ use std::time::Duration;
 /// More boards than this are in the list that All Boards opens.
 const BOARDS: usize = 8;
 
+fn board_detail<'a>(board: &'a OpenBoard, shown: impl Iterator<Item = &'a OpenBoard> + Clone) -> Option<&'a str> {
+    let others = shown.filter(|other| other.id != board.id && other.title == board.title);
+    others.clone().next()?;
+
+    // These paths belong to the host, not necessarily the client's OS.
+    const SEP: [char; 2] = ['/', '\\'];
+    let root = board.root.as_deref().unwrap_or_default().trim_end_matches(SEP);
+    if root.is_empty() {
+        return Some(&board.id);
+    }
+    let mut suffixes = root.rmatch_indices(SEP).skip(1).map(|(at, _)| &root[at + 1..]);
+    let shortest = suffixes.find(|suffix| {
+        others.clone().all(|other| {
+            !other.root.as_deref().is_some_and(|path| {
+                path.trim_end_matches(SEP).strip_suffix(*suffix)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(SEP))
+            })
+        })
+    });
+    Some(shortest.unwrap_or(root))
+}
+
 /// The boards of the machine, as it listed them last.
 #[derive(Default)]
 pub(super) struct Boards {
@@ -68,16 +90,21 @@ impl Viewer {
         rows.title("Boards");
         let listed = if self.boards.link == self.link { &self.boards.list[..] } else { &[] };
         let open = self.board_tabs.work().filter(|tab| Some(tab.key.link()) == link && !listed.iter().any(|board| board.id == tab.key.board()));
-        let open: Vec<_> = open.map(|tab| OpenBoard { id: tab.key.board().into(), title: tab.title.into(), objects: None }).collect();
-        for board in listed.iter().chain(&open).take(BOARDS) {
+        let open: Vec<_> = open.map(|tab| OpenBoard { id: tab.key.board().into(), title: tab.title.into(), root: None, objects: None }).collect();
+        let menu_boards = listed.iter().chain(&open).take(BOARDS);
+        for board in menu_boards.clone() {
             let on = shown == Some(board.id.as_str());
+            let detail = board_detail(board, menu_boards.clone()).map(short_line);
             let board = board.clone();
-            rows.call(short_line(&board.title), move |viewer, window, cx| {
+            let row = rows.call(short_line(&board.title), move |viewer, window, cx| {
                 let link = viewer.live.as_ref().map(|live| live.link().clone());
                 if link.is_some_and(|link| !viewer.activate_board(&link, Some(&board.id), window, cx)) {
                     viewer.select_board(board.clone(), cx);
                 }
             }).check(on).only(linked || on);
+            if let Some(detail) = detail {
+                row.says(detail);
+            }
         }
         let more = listed.len() + open.len() > BOARDS;
         let all = rows.run(Action::OpenBoard).only(linked);
@@ -238,6 +265,38 @@ mod tests {
     use super::super::{app_menu::Asked, menu::{Anchor, Menu}};
 
     #[test]
+    fn the_machine_menu_distinguishes_boards_with_the_same_title() {
+        super::super::tests::with_keyboard_board(serde_json::json!([]), |cx, handle| {
+            handle.update(cx, |viewer, _, _| {
+                let board = |id: &str, title: &str, root: Option<&str>| OpenBoard {
+                    id: id.into(), title: title.into(), root: root.map(str::to_owned), objects: None,
+                };
+                viewer.boards.link = viewer.link;
+                viewer.boards.list = vec![
+                    board("brd_easl", "main", Some("/old/easl/main")),
+                    board("brd_sky", "main", Some("/old/sky/main")),
+                    board("brd_agents", "agents", Some("/home/tim/agents")),
+                    board("brd_other_easl", "main", Some("/new/easl/main/")),
+                    board("brd_win", "main", Some(r"C:\terms\main")),
+                    board("brd_unknown", "main", None),
+                ];
+                let rows = viewer.host_rows();
+                let labels: Vec<_> = rows.items().take(6)
+                    .map(|item| (item.label.as_ref(), item.detail.as_deref()))
+                    .collect();
+                assert_eq!(labels, [
+                    ("main", Some("old/easl/main")),
+                    ("main", Some("sky/main")),
+                    ("agents", None),
+                    ("main", Some("new/easl/main")),
+                    ("main", Some(r"terms\main")),
+                    ("main", Some("brd_unknown")),
+                ]);
+            }).unwrap();
+        });
+    }
+
+    #[test]
     fn the_machine_menu_keeps_its_cursor_as_boards_come_in_and_adds_a_machine() {
         super::super::tests::with_keyboard_board(serde_json::json!([]), |cx, handle| {
             handle.update(cx, |viewer, window, cx| {
@@ -251,7 +310,7 @@ mod tests {
                     }
                 };
                 press(viewer, "a d d", window, cx);
-                let board = |id: &str| OpenBoard { id: id.into(), title: id.into(), objects: None };
+                let board = |id: &str| OpenBoard { id: id.into(), title: id.into(), root: None, objects: None };
                 (viewer.boards.link, viewer.boards.list) = (viewer.link, vec![board("one"), board("two")]);
                 viewer.renew_menu(window);
                 let labels: Vec<_> = viewer.host_rows().items().map(|item| item.label.to_string()).collect();

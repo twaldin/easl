@@ -743,16 +743,19 @@ mod tests {
                 OpenBoard {
                     id: "brd_blue".into(),
                     title: "Notes".into(),
+                    root: None,
                     objects: None,
                 },
                 OpenBoard {
                     id: "brd_red".into(),
                     title: "Blue edits".into(),
+                    root: None,
                     objects: Some(3),
                 },
                 OpenBoard {
                     id: "brd_green".into(),
                     title: "Green".into(),
+                    root: None,
                     objects: None,
                 },
             ]),
@@ -783,6 +786,7 @@ mod tests {
         OpenBoard {
             id: id.into(),
             title: title.into(),
+            root: None,
             objects: None,
         }
     }
