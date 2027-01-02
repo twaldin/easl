@@ -110,6 +110,25 @@ pub struct OpenBoard {
     pub objects: Option<u64>,
 }
 
+/// A board the host has saved and not opened, as `board.list` names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedBoard {
+    pub id: String,
+    pub title: String,
+    /// The host's own spelling of the board's folder: what `board.open` takes to open it.
+    pub root: String,
+    pub objects: Option<u64>,
+}
+
+/// What `board.list` has for the board switcher.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HostBoards {
+    /// In the host's order.
+    pub open: Vec<OpenBoard>,
+    /// Most recently saved first.
+    pub closed: Vec<ClosedBoard>,
+}
+
 /// A board that a folder opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opened {

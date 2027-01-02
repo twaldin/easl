@@ -6768,7 +6768,7 @@ impl Render for Viewer {
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
-            .children(self.lifecycle.render(chrome, cx))
+            .children(self.lifecycle.render(self.connection.local(), chrome, cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(chrome, cx)))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))

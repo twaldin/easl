@@ -5,7 +5,7 @@ use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::{MUTED, rgb};
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
-use easl_desktop::{Answers, BoardTarget, OpenBoard};
+use easl_desktop::{Answers, BoardTarget, HostBoards, OpenBoard};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Task, Window, div,
     prelude::*, px, };
@@ -14,10 +14,50 @@ use std::path::Path;
 
 pub(super) enum List {
     Loading,
-    Ready(Vec<OpenBoard>),
+    Ready(HostBoards),
     Failed(String),
     Folder(Folder),
     Code(Listing),
+}
+
+/// A row of the board list, where the open boards come before the closed ones.
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    id: &'a str,
+    title: &'a str,
+    objects: Option<u64>,
+    state: State<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum State<'a> {
+    Open(&'a OpenBoard),
+    /// Closed on the host, which listed this root for it.
+    Closed(&'a str),
+}
+
+fn entry(boards: &HostBoards, index: usize) -> Entry<'_> {
+    match boards.open.get(index) {
+        Some(board) => Entry { id: &board.id, title: &board.title, objects: board.objects, state: State::Open(board) },
+        None => {
+            let board = &boards.closed[index - boards.open.len()];
+            Entry { id: &board.id, title: &board.title, objects: board.objects, state: State::Closed(&board.root) }
+        }
+    }
+}
+
+fn entries(boards: &HostBoards) -> impl Iterator<Item = Entry<'_>> {
+    (0..boards.open.len() + boards.closed.len()).map(|index| entry(boards, index))
+}
+
+/// What choosing a row of the board list does.
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    /// The board already shows.
+    Stay,
+    Switch(OpenBoard),
+    /// Has the host open the board at this root, its own spelling of it.
+    Open(String),
 }
 
 pub(super) struct Switcher {
@@ -82,12 +122,12 @@ impl Switcher {
         self.cursor = 0;
         if let List::Ready(boards) = &self.list {
             let filter = self.filter.text().to_lowercase();
-            for (index, board) in boards.iter().enumerate() {
+            for (index, board) in entries(boards).enumerate() {
                 if filter.is_empty()
                     || board.title.to_lowercase().contains(&filter)
                     || board.id.to_lowercase().contains(&filter)
                 {
-                    if active == Some(board.id.as_str()) {
+                    if active == Some(board.id) {
                         self.cursor = self.matches.len();
                     }
                     self.matches.push(index);
@@ -123,11 +163,21 @@ impl Switcher {
         self.chosen()
     }
 
-    fn board(&self, row: usize) -> Option<&OpenBoard> {
+    fn board(&self, row: usize) -> Option<Entry<'_>> {
         let List::Ready(boards) = &self.list else {
             return None;
         };
-        self.matches.get(row).map(|&index| &boards[index])
+        self.matches.get(row).map(|&index| entry(boards, index))
+    }
+
+    /// A closed board opens even if it is the `active` one, which then shows what it last held.
+    fn choice(&self, row: usize, active: Option<&str>) -> Option<Choice> {
+        let board = self.board(row)?;
+        Some(match board.state {
+            State::Closed(root) => Choice::Open(root.to_owned()),
+            State::Open(_) if active == Some(board.id) => Choice::Stay,
+            State::Open(open) => Choice::Switch(open.clone()),
+        })
     }
 
     pub(super) fn code(&self) -> Option<&Listing> {
@@ -340,16 +390,23 @@ impl Switcher {
             }
             List::Loading => vec![empty("Listing boards…".into())],
             List::Failed(error) => vec![empty(format!("Could not list boards: {error}"))],
-            List::Ready(boards) if boards.is_empty() => vec![empty("No open boards".into())],
+            List::Ready(boards) if entries(boards).next().is_none() => vec![empty("No open boards".into())],
             List::Ready(_) if self.matches.is_empty() => vec![empty("No matching boards".into())],
             List::Ready(boards) => self
                 .matches
                 .iter()
                 .enumerate()
                 .map(|(row, &index)| {
-                    let board = &boards[index];
-                    let current = active == Some(board.id.as_str());
-                    let twin = boards.iter().any(|other| other.id != board.id && other.title == board.title);
+                    let board = entry(boards, index);
+                    let closed = matches!(board.state, State::Closed(_));
+                    let current = !closed && active == Some(board.id);
+                    let twin = entries(boards).any(|other| other.id != board.id && other.title == board.title);
+                    // What tells two boards of one name apart: a closed one's folder, else its ID.
+                    let apart = twin.then_some(match board.state {
+                        State::Closed(root) => root,
+                        State::Open(_) => board.id,
+                    });
+                    let note = |text: String| div().flex_none().text_size(chrome.px(11.)).child(text);
                     list_row(row == self.cursor)
                         .h(chrome.px(LIST_ROW))
                         .child(
@@ -360,26 +417,19 @@ impl Switcher {
                                     div()
                                         .truncate()
                                         .text_size(chrome.px(13.))
-                                        .child(short_line(&board.title)),
+                                        .child(short_line(board.title)),
                                 )
-                                .children(twin.then(|| {
+                                .children(apart.map(|apart| {
                                     div()
                                         .truncate()
                                         .text_size(chrome.px(11.))
                                         .text_color(rgb(MUTED))
-                                        .child(short_line(&board.id))
+                                        .child(short_line(apart))
                                 })),
                         )
-                        .children(board.objects.map(|count| {
-                            div()
-                                .flex_none()
-                                .text_size(chrome.px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(format!("{count} objects"))
-                        }))
-                        .children(
-                            current.then(|| div().flex_none().text_size(chrome.px(11.)).child("Active")),
-                        )
+                        .children(board.objects.map(|count| note(format!("{count} objects")).text_color(rgb(MUTED))))
+                        .children(closed.then(|| note("Not open".into()).text_color(rgb(MUTED))))
+                        .children(current.then(|| note("Active".into())))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
@@ -394,10 +444,11 @@ impl Switcher {
                 })
                 .collect::<Vec<_>>(),
         };
+        let closed = matches!(&self.list, List::Ready(boards) if !boards.closed.is_empty());
         let panel = div()
             .max_w(chrome.px(480.))
             .text_size(chrome.px(15.))
-            .child(chrome_heading("Open Boards", chrome))
+            .child(chrome_heading(if closed { "Boards" } else { "Open Boards" }, chrome))
             .child(field(
                 &self.filter,
                 self.composition.composing(),
@@ -473,14 +524,20 @@ impl Viewer {
         self.show_switcher(
             List::Loading,
             cx.spawn(async move |this, cx| {
-                let listed = host.list().await;
+                let listed = host.boards().await;
                 let _ = this.update(cx, |viewer, cx| {
                     let active = viewer.active_board().map(str::to_owned);
                     if let Some(switcher) = &mut viewer.switcher
                         && matches!(switcher.list, List::Loading)
                     {
                         let list = match listed {
-                            Ok(boards) => List::Ready(boards),
+                            Ok(mut boards) => {
+                                // Here Open Board opens folders, and the list stays the open ones.
+                                if viewer.connection.local() {
+                                    boards.closed.clear();
+                                }
+                                List::Ready(boards)
+                            }
                             Err(error) => List::Failed(error.to_string()),
                         };
                         if let Some(row) = switcher.listed(list, active.as_deref()) {
@@ -682,19 +739,16 @@ impl Viewer {
             }
             return;
         }
-        let Some(board) = self
-            .switcher
-            .as_ref()
-            .and_then(|switcher| switcher.board(row))
-        else {
-            return;
-        };
-        if self.active_board() == Some(board.id.as_str()) {
-            self.switcher = None;
-            cx.notify();
-            return;
+        let choice = self.switcher.as_ref().and_then(|switcher| switcher.choice(row, self.active_board()));
+        match choice {
+            Some(Choice::Stay) => {
+                self.switcher = None;
+                cx.notify();
+            }
+            Some(Choice::Switch(board)) => self.select_board(board, cx),
+            Some(Choice::Open(root)) => self.open_root(root, false, cx),
+            None => {}
         }
-        self.select_board(board.clone(), cx);
     }
 
     pub(super) fn select_board(&mut self, board: OpenBoard, cx: &mut Context<Self>) {
@@ -735,11 +789,12 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use easl_desktop::ClosedBoard;
 
     #[test]
     fn matches_title_and_id_and_moves_within_filtered_rows() {
         let mut switcher = Switcher {
-            list: List::Ready(vec![
+            list: open_only(vec![
                 OpenBoard {
                     id: "brd_blue".into(),
                     title: "Notes".into(),
@@ -791,9 +846,13 @@ mod tests {
         }
     }
 
+    fn open_only(open: Vec<OpenBoard>) -> List {
+        List::Ready(HostBoards { open, closed: Vec::new() })
+    }
+
     fn listing(boards: Vec<OpenBoard>) -> Switcher {
         let mut switcher = Switcher {
-            list: List::Ready(boards),
+            list: open_only(boards),
             filter: TextInput::new(String::new(), LINE),
             waiting: Waiting::default(),
             composition: Composition::default(),
@@ -807,6 +866,32 @@ mod tests {
         };
         switcher.refilter(None);
         switcher
+    }
+
+    #[test]
+    fn closed_boards_follow_the_open_ones_filter_alike_and_open_by_the_hosts_root() {
+        let mut switcher = listing(Vec::new());
+        switcher.list = List::Loading;
+        let closed = |id: &str, title: &str, root: &str| ClosedBoard {
+            id: id.into(),
+            title: title.into(),
+            root: root.into(),
+            objects: None,
+        };
+        let boards = List::Ready(HostBoards {
+            open: vec![board("brd_live", "Plans")],
+            closed: vec![closed("brd_old", "Notes", "/work/notes"), closed("brd_gone", "Plans 2", "~/plans")],
+        });
+        assert_eq!(switcher.listed(boards, Some("brd_live")), None);
+        assert_eq!(switcher.choice(0, Some("brd_live")), Some(Choice::Stay));
+        assert_eq!(switcher.choice(0, None), Some(Choice::Switch(board("brd_live", "Plans"))));
+        assert_eq!(switcher.choice(1, Some("brd_live")), Some(Choice::Open("/work/notes".into())));
+        // A board that still shows what it held when the host closed it.
+        assert_eq!(switcher.choice(1, Some("brd_old")), Some(Choice::Open("/work/notes".into())));
+        assert!(switcher.type_text(None, "plans"));
+        assert_eq!(switcher.choice(0, None), Some(Choice::Switch(board("brd_live", "Plans"))));
+        assert_eq!(switcher.choice(1, None), Some(Choice::Open("~/plans".into())));
+        assert_eq!(switcher.choice(2, None), None);
     }
 
     #[test]
@@ -1069,7 +1154,7 @@ mod tests {
                 Some(SwitcherKey::Choose)
             );
             assert_eq!(switcher.choose(), None);
-            let boards = List::Ready(vec![board("brd_team", "Team"), board("brd_notes", "Notes")]);
+            let boards = open_only(vec![board("brd_team", "Team"), board("brd_notes", "Notes")]);
             let row = if paste_first {
                 assert!(switcher.paste(paste, Some("notes".into())));
                 assert_eq!(switcher.chosen(), None, "the list still has no rows");
@@ -1105,7 +1190,7 @@ mod tests {
             };
             switcher.key(&Keystroke::parse("enter").unwrap());
             assert_eq!(switcher.choose(), None);
-            let boards = List::Ready(vec![
+            let boards = open_only(vec![
                 board("brd_plans_a", "Plans A"),
                 board("brd_plans_b", "Plans B"),
                 board("brd_notes", "Notes"),
@@ -1129,7 +1214,7 @@ mod tests {
         // An untouched filter starts on the active board.
         let mut switcher = listing(vec![]);
         switcher.list = List::Loading;
-        let boards = List::Ready(vec![board("brd_a", "A"), board("brd_b", "B")]);
+        let boards = open_only(vec![board("brd_a", "A"), board("brd_b", "B")]);
         assert_eq!(switcher.listed(boards, Some("brd_b")), None);
         assert_eq!(switcher.board(switcher.cursor).unwrap().id, "brd_b");
     }
