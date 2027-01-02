@@ -60,6 +60,17 @@ fn activate(mods: &mut Mods, one: &Mod, press: Press) -> Result<Act, smol::chann
     accept(mods, one, press).map(|(_, act)| act)
 }
 
+fn reset_request() -> (Ask, Receiver<Result<(), Arc<str>>>) {
+    let (reply, receipt) = smol::channel::bounded(1);
+    (Ask::Reset { reply }, receipt)
+}
+
+fn reset_mods(mods: &mut Mods) -> Result<(), Arc<str>> {
+    let (ask, receipt) = reset_request();
+    mods.take(ask);
+    receipt.try_recv().unwrap()
+}
+
 fn change(one: &Mod, presses: u32) -> Ask {
     let changes = json!({"presses": presses}).as_object().unwrap().clone();
     Ask::Change { name: one.name.clone(), generation: one.generation, changes }
@@ -165,9 +176,10 @@ fn old_buttons_and_results_cannot_change_an_off_revoked_removed_or_replaced_mod(
     mods.take(Ask::Read);
     mods.take(allow(&only(&mods)));
 
+    let (reset, receipt) = reset_request();
     for stop in [
         Some(Ask::Turn { name: "pen".into(), on: false }),
-        Some(Ask::Reset),
+        Some(reset),
         Some(Ask::Revoke { name: "pen".into() }),
         None,
     ] {
@@ -194,6 +206,7 @@ fn old_buttons_and_results_cannot_change_an_off_revoked_removed_or_replaced_mod(
         mods.take(change(&shown, 7));
         assert_eq!(first(&only(&mods)).as_deref(), Some("Back 0"));
     }
+    assert_eq!(receipt.try_recv().unwrap(), Ok(()));
 
     let shown = only(&mods);
     mods.take(change(&shown, 2));
@@ -417,25 +430,31 @@ fn what_cannot_be_saved_holds_until_the_app_quits_and_says_so() {
 }
 
 #[test]
-fn a_reset_turns_mods_off_until_their_files_change_and_keeps_the_files() {
+fn a_reset_keeps_an_approved_mod_off_through_repairs_and_late_results() {
     let home = Home::new();
     let mut mods = home.mods();
     home.write("pen.js", &palette("Pen"));
-    home.write("bad.js", "export default {");
     mods.take(Ask::Read);
-    mods.take(allow(mods.shown().iter().find(|one| &*one.name == "pen").unwrap()));
-    mods.take(Ask::Reset);
-    for shown in [mods.shown(), home.mods().shown()] {
-        assert!(shown.iter().all(|one| !one.on && one.panels.is_empty() && one.error.is_none()), "{shown:?}");
+    mods.take(allow(&only(&mods)));
+    let shown = only(&mods);
+    let (version, _) = accept(&mut mods, &shown, press(&shown, 0)).unwrap();
+    home.write("pen.js", "export default {");
+    assert_eq!(reset_mods(&mut mods), Ok(()));
+    assert_eq!(fs::read_to_string(mods.dir.join("pen.js")).unwrap(), "export default {");
+
+    // A new broken draft must not bring back the last good version.
+    home.write("pen.js", "export default [");
+    mods.take(Ask::Read);
+    for one in [only(&mods), only(&home.mods())] {
+        assert!(!one.on && one.panels.is_empty() && one.error.is_none(), "{one:?}");
+        assert_eq!(one.permissions.as_ref(), [draw()]);
     }
-    assert_eq!(fs::read_to_string(home.0.path().join("mods/pen.js")).unwrap(), palette("Pen"));
-    fs::remove_file(home.0.path().join("mods/bad.js")).unwrap();
+
     home.write("pen.js", &palette("Again"));
     mods.take(Ask::Read);
-    assert_eq!((only(&mods).on, first(&only(&mods)).as_deref()), (true, Some("Again 0")));
-    mods.take(Ask::Turn { name: "pen".into(), on: false });
-    assert_eq!((only(&mods).on, first(&only(&mods))), (false, None));
+    assert!(!only(&mods).on);
     mods.take(Ask::Turn { name: "pen".into(), on: true });
+    mods.take(Ask::Complete { name: shown.name, version, key: "presses".into(), value: 9.into() });
     assert_eq!((only(&mods).on, first(&only(&mods)).as_deref()), (true, Some("Again 0")));
 }
 
@@ -450,7 +469,7 @@ fn reset_keeps_an_unreadable_mod_off_when_its_draft_is_readable_again() {
     let path = home.0.path().join(FOLDER).join("pen.js");
     let backup = path.with_extension("bak");
     fs::rename(&path, &backup).unwrap();
-    mods.take(Ask::Reset);
+    assert_eq!(reset_mods(&mut mods), Ok(()));
     fs::rename(&backup, &path).unwrap();
     mods.take(Ask::Read);
     for shown in [only(&mods), only(&home.mods())] {
@@ -460,13 +479,54 @@ fn reset_keeps_an_unreadable_mod_off_when_its_draft_is_readable_again() {
     mods.take(Ask::Turn { name: "pen".into(), on: true });
     assert_eq!(first(&only(&mods)).as_deref(), Some("Pen 0"));
     for i in 0..MODS { home.write(&format!("a{i:02}.js"), "export default {}"); }
-    mods.take(Ask::Reset);
+    assert_eq!(reset_mods(&mut mods), Ok(()));
     fs::remove_file(path.with_file_name("a00.js")).unwrap();
     mods.take(Ask::Read);
     let pen = mods.shown().iter().find(|one| &*one.name == "pen").cloned().unwrap();
     assert!(!pen.on && pen.panels.is_empty());
     mods.take(Ask::Turn { name: "pen".into(), on: true });
     assert_eq!(mods.shown().iter().find(|one| &*one.name == "pen").and_then(first).as_deref(), Some("Pen 0"));
+}
+
+#[test]
+fn a_reset_keeps_an_absent_mod_off_across_a_restart_without_retaining_its_grant() {
+    let home = Home::new();
+    let mut mods = home.mods();
+    home.write("pen.js", &palette("Pen"));
+    mods.take(Ask::Read);
+    mods.take(allow(&only(&mods)));
+    fs::remove_file(mods.dir.join("pen.js")).unwrap();
+    assert_eq!(reset_mods(&mut mods), Ok(()));
+    assert!(home.mods().shown().is_empty());
+
+    home.write("pen.js", &palette("Back"));
+    let mut reopened = home.mods();
+    let one = only(&reopened);
+    assert!(!one.on && one.panels.is_empty() && one.permissions.is_empty());
+    reopened.take(Ask::Turn { name: one.name, on: true });
+    let one = only(&reopened);
+    assert_eq!(one.asks, [draw()]);
+    assert!(one.panels.is_empty());
+}
+
+#[test]
+fn a_reset_receipt_reports_a_storage_failure_even_when_the_mod_is_already_off_in_memory() {
+    let home = Home::new();
+    let mut mods = home.mods();
+    home.write("pen.js", &palette("Pen"));
+    mods.take(Ask::Read);
+    mods.take(allow(&only(&mods)));
+
+    let blocked = mods.dir.join(format!("{KEPT}.{}.new", std::process::id()));
+    fs::create_dir(&blocked).unwrap();
+    assert!(reset_mods(&mut mods).unwrap_err().contains(KEPT));
+    assert!(!only(&mods).on && only(&mods).panels.is_empty());
+    assert_eq!(first(&only(&home.mods())).as_deref(), Some("Pen 0"));
+    assert!(reset_mods(&mut mods).unwrap_err().contains(KEPT));
+
+    fs::remove_dir(&blocked).unwrap();
+    assert_eq!(reset_mods(&mut mods), Ok(()));
+    assert!(!only(&home.mods()).on);
 }
 
 #[test]
@@ -567,11 +627,14 @@ fn the_guide_and_its_example_are_this_versions() {
 #[test]
 fn following_sends_only_changes_and_ends_with_its_channels() {
     let home = Home::new();
-    drop(home.mods());
-    home.write("pen.js", &palette("Pen"));
     let ((ask, asks), (send, shown)) = (smol::channel::unbounded(), smol::channel::unbounded());
     let running = smol::spawn(follow(home.0.path().join(FOLDER), COMMANDS.to_vec(), asks, send));
     smol::block_on(async {
+        let (reset, receipt) = reset_request();
+        ask.send(reset).await.unwrap();
+        assert_eq!(receipt.recv().await.unwrap(), Ok(()));
+        home.write("pen.js", &palette("Pen"));
+        ask.send(Ask::Read).await.unwrap();
         let pending = shown.recv().await.unwrap();
         assert_eq!(pending[0].asks, [draw()]);
         ask.send(Ask::Read).await.unwrap();
@@ -580,6 +643,14 @@ fn following_sends_only_changes_and_ends_with_its_channels() {
         assert_eq!(first(&pen[0]).as_deref(), Some("Pen 0"));
         ask.send(change(&pen[0], 7)).await.unwrap();
         assert_eq!(first(&shown.recv().await.unwrap()[0]).as_deref(), Some("Pen 7"));
+        let (reset, receipt) = reset_request();
+        ask.send(reset).await.unwrap();
+        assert_eq!(receipt.recv().await.unwrap(), Ok(()));
+        let off = shown.recv().await.unwrap();
+        assert!(!off[0].on && off[0].panels.is_empty());
+        let (reset, receipt) = reset_request();
+        ask.send(reset).await.unwrap();
+        assert_eq!(receipt.recv().await.unwrap(), Ok(()));
         drop(ask);
         running.await;
         assert!(shown.recv().await.is_err());

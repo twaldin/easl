@@ -2190,9 +2190,12 @@ impl Composer {
         cx: &Context<super::Viewer>,
     ) -> Div {
         let chrome = viewer.chrome_text();
-        let mut panel = floating(div())
+        let appearance = crate::settings::get().prompt_appearance;
+        let surface = floating(div());
+        let surface = if let Some(corners) = appearance.corners { surface.rounded(chrome.px(f32::from(corners))) } else { surface };
+        let mut panel = surface
             .w_full()
-            .max_w(chrome.px(760.))
+            .max_w(chrome.px(f32::from(appearance.max_width)))
             .when(self.focused, |panel| {
                 panel.border_color(rgb(FOCUS_RING)).max_h((canvas_height - px(24.)).max(px(0.)))
             })

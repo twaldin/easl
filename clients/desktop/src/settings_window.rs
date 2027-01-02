@@ -183,9 +183,46 @@ pub(super) struct SettingsWindow {
     /// The digits typed so far for a color.
     typed: Option<(Seed, String)>,
     error: Option<SharedString>,
-    reset_status: Option<SharedString>,
+    reset: DesktopReset,
     mod_buttons: RefCell<ModButtons>,
     scroll: ScrollHandle,
+}
+
+#[derive(Default)]
+enum DesktopReset {
+    #[default]
+    Idle,
+    Pending,
+    Finished(Result<(), SharedString>),
+}
+
+impl DesktopReset {
+    fn receipt(appearance: Option<&str>, shortcuts: Option<&str>, mods: Option<&str>) -> Self {
+        let mut errors = String::new();
+        for (part, error) in [("appearance", appearance), ("shortcuts", shortcuts), ("mods", mods)] {
+            if let Some(error) = error {
+                if !errors.is_empty() { errors.push(' '); }
+                use std::fmt::Write;
+                let _ = write!(&mut errors, "Could not reset {part}: {error}");
+            }
+        }
+        Self::Finished(if errors.is_empty() { Ok(()) } else { Err(errors.into()) })
+    }
+
+    fn message(&self) -> Option<(SharedString, u32)> {
+        match self {
+            Self::Idle => None,
+            Self::Pending => Some(("Resetting…".into(), MUTED)),
+            Self::Finished(Ok(())) => Some(("Defaults restored. Mods turned off.".into(), MUTED)),
+            Self::Finished(Err(error)) => Some((error.clone(), crate::palette::ERROR)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModLocation {
+    Row(usize),
+    Footer,
 }
 
 #[derive(Default)]
@@ -197,7 +234,7 @@ struct ModButtons {
 struct ModFocus {
     action: ModButton,
     /// Until a render highlights this choice, there is nothing to activate.
-    row: Option<usize>,
+    location: Option<ModLocation>,
 }
 
 impl ModButtons {
@@ -206,13 +243,13 @@ impl ModButtons {
         self.focus.take()
     }
 
-    fn draw(&mut self, action: &ModButton, row: usize, previous: &mut Option<ModFocus>, scroll: &ScrollHandle) -> bool {
+    fn draw(&mut self, action: &ModButton, location: ModLocation, previous: &mut Option<ModFocus>, scroll: &ScrollHandle) -> bool {
         self.buttons.push(action.clone());
         let Some(mut focus) = previous.take_if(|focus| &focus.action == action) else { return false };
-        if focus.row != Some(row) {
+        if focus.location != Some(location) && let ModLocation::Row(row) = location {
             scroll.scroll_to_item(row);
         }
-        focus.row = Some(row);
+        focus.location = Some(location);
         self.focus = Some(focus);
         true
     }
@@ -220,16 +257,18 @@ impl ModButtons {
     fn choose(&mut self, down: bool) {
         let index = self.focus.as_ref().and_then(|focus| self.buttons.iter().position(|button| button == &focus.action))
             .map_or(0, |index| if down { (index + 1).min(self.buttons.len() - 1) } else { index.saturating_sub(1) });
-        self.focus = self.buttons.get(index).map(|action| ModFocus { action: action.clone(), row: None });
+        self.focus = self.buttons.get(index).map(|action| ModFocus { action: action.clone(), location: None });
     }
 
     fn activate(&mut self, scroll: &ScrollHandle) -> Option<ModButton> {
-        let row = scroll.bounds_for_item(self.focus.as_ref()?.row?)?;
-        let view = scroll.bounds();
-        let offset = scroll.offset().y;
-        // A mouse scroll can move the ring off screen after it was drawn.
-        if row.top() + offset < view.top() - px(1.) || row.bottom() + offset > view.bottom() + px(1.) {
-            return None;
+        if let ModLocation::Row(row) = self.focus.as_ref()?.location? {
+            let row = scroll.bounds_for_item(row)?;
+            let view = scroll.bounds();
+            let offset = scroll.offset().y;
+            // A mouse scroll can move the ring off screen after it was drawn.
+            if row.top() + offset < view.top() - px(1.) || row.bottom() + offset > view.bottom() + px(1.) {
+                return None;
+            }
         }
         self.focus.take().map(|focus| focus.action)
     }
@@ -240,27 +279,29 @@ enum ModButton {
     Allow { name: Arc<str>, generation: Generation, permissions: Vec<Permission> },
     Turn { name: Arc<str>, on: bool },
     Revoke(Arc<str>),
-    Reset,
+    ResetDesktop,
 }
 
 impl ModButton {
+    const RESET_LABEL: &str = "Reset desktop configuration";
     fn label(&self) -> &'static str {
         match self {
             Self::Allow { .. } => "Allow",
             Self::Turn { on: true, .. } => "Turn on",
             Self::Turn { on: false, .. } => "Turn off",
             Self::Revoke(_) => "Revoke access",
-            Self::Reset => "Reset mods",
+            Self::ResetDesktop => Self::RESET_LABEL,
         }
     }
 
-    fn ask(self) -> ModAsk {
-        match self {
+    fn run(self, viewer: &mut Viewer, cx: &mut Context<Viewer>) {
+        let ask = match self {
             Self::Allow { name, generation, permissions } => ModAsk::Allow { name, generation, permissions },
             Self::Turn { name, on } => ModAsk::Turn { name, on },
             Self::Revoke(name) => ModAsk::Revoke { name },
-            Self::Reset => ModAsk::Reset,
-        }
+            Self::ResetDesktop => return viewer.reset_desktop_configuration(cx),
+        };
+        viewer.ask_mods(ask, cx);
     }
 }
 
@@ -492,10 +533,11 @@ impl SettingsWindow {
     pub(super) fn render(&self, viewer: &Viewer, cx: &Context<Viewer>) -> Div {
         let chrome = viewer.chrome_text();
         let scroll = div().id("settings-body").size_full().pr_2().overflow_y_scroll().track_scroll(&self.scroll);
+        let mut mod_focus = if self.tab == Tab::Mods { self.mod_buttons.borrow_mut().begin_render() } else { None };
         let body = match &self.fonts {
             Some(fonts) => scroll.child(self.font_list(fonts, chrome, cx)),
             None if self.tab == Tab::Theme => scroll.child(self.theme_page(viewer, chrome, cx)),
-            None if self.tab == Tab::Mods => self.mod_page(scroll, viewer, chrome, cx),
+            None if self.tab == Tab::Mods => self.mod_page(scroll, viewer, chrome, &mut mod_focus, cx),
             None => scroll.child(div().flex().flex_col().children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
                 div().py(px(2.)).when(at > 0, |line| line.border_t_1().border_color(rgb(HAIRLINE)))
                     .child(div().flex().items_center().justify_between().gap_4().px_2().mx(px(-8.)).min_h(chrome.px(44.)).rounded(control())
@@ -504,39 +546,47 @@ impl SettingsWindow {
                         .child(viewer.setting(row, chrome, cx)))
             })).px_2()),
         };
-        let reset = self.tab == Tab::Theme && viewer.config_dir.is_some() && self.fonts.is_none();
-        let status = settings::get().recovery.clone().or_else(|| self.reset_status.clone());
+        let reset = matches!(self.tab, Tab::Theme | Tab::Mods) && viewer.config_dir.is_some() && self.fonts.is_none();
         let body = div().flex().flex_col().gap_2()
             .child(div().relative().flex_1().min_h_0().child(body).child(scroll_cue(self.scroll.clone())))
-            .children(status.map(|status| {
+            .children(settings::get().recovery.clone().map(|status| {
                 div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(status)
+            }))
+            .children(self.reset.message().map(|(status, color)| {
+                div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(color)).child(status)
             }))
             .children(self.error.clone().map(|error| {
                 div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(crate::palette::ERROR)).child(error)
             }))
             .when(reset, |body| {
                 let ready = viewer.shortcuts.can_restore();
-                let focused = self.at_keys(self.tab.rows().len());
-                let button = super::connect::button("Reset appearance & shortcuts", focused, false)
-                    .id("reset-appearance-shortcuts").h(chrome.px(30.)).text_size(chrome.px(13.))
+                let focused = if self.tab == Tab::Mods {
+                    self.mod_buttons.borrow_mut().draw(&ModButton::ResetDesktop, ModLocation::Footer, &mut mod_focus, &self.scroll)
+                } else {
+                    self.at_keys(self.tab.rows().len())
+                };
+                let button = super::connect::button(ModButton::RESET_LABEL, focused, false)
+                    .id("reset-desktop-configuration").h(chrome.px(30.)).text_size(chrome.px(13.))
                     .when(!ready, |button| button.opacity(0.5))
                     .when(ready, |button| button.active(|button| button.opacity(0.7))
                         .on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             viewer.reset_desktop_configuration(cx);
                         })));
-                body.child(div().flex().flex_none().px_2().pt_2().border_t_1().border_color(rgb(HAIRLINE)).child(button))
+                body.child(div().flex().flex_col().flex_none().items_start().gap_1().px_2().pt_2().border_t_1().border_color(rgb(HAIRLINE))
+                    .child(button)
+                    .child(div().text_size(chrome.px(12.)).text_color(rgb(MUTED))
+                        .child("Restore appearance and shortcuts, and turn off mods. Draft files stay.")))
             });
         let close = |viewer: &mut Viewer| viewer.settings_window = None;
         dialog(self.tab, body, chrome, cx, close, close)
     }
 
     fn mod_page(
-        &self, body: Stateful<Div>, viewer: &Viewer, chrome: ChromeTextSize, cx: &Context<Viewer>,
+        &self, body: Stateful<Div>, viewer: &Viewer, chrome: ChromeTextSize, previous: &mut Option<ModFocus>, cx: &Context<Viewer>,
     ) -> Stateful<Div> {
         let mods = viewer.shown_mods(cx);
         let mut buttons = self.mod_buttons.borrow_mut();
-        let mut previous = buttons.begin_render();
         let mut body = body.flex().flex_col();
         if mods.is_empty() {
             return body.child(div().px_2().text_size(chrome.px(13.)).text_color(rgb(MUTED))
@@ -545,12 +595,12 @@ impl SettingsWindow {
         let commands = super::shortcuts_config::Action::names();
         let mut button = |action: ModButton, row| {
             let index = buttons.buttons.len();
-            let focused = buttons.draw(&action, row, &mut previous, &self.scroll);
+            let focused = buttons.draw(&action, ModLocation::Row(row), previous, &self.scroll);
             super::connect::button(action.label(), focused, false)
                 .id(("mod-setting", index)).h(chrome.px(28.)).text_size(chrome.px(12.))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    viewer.ask_mods(action.clone().ask(), cx);
+                    action.clone().run(viewer, cx);
                 }))
         };
         for (index, one) in mods.iter().enumerate() {
@@ -579,7 +629,7 @@ impl SettingsWindow {
                 .child(div().flex().flex_none().flex_wrap().gap_2().mx_2().pt_1().pb_2().border_b_1()
                     .border_color(rgb(HAIRLINE)).children(allow).child(toggle).children(revoke));
         }
-        body.child(div().flex().flex_none().px_2().pt_4().child(button(ModButton::Reset, 2 * mods.len())))
+        body
     }
 
     fn at_keys(&self, at: usize) -> bool {
@@ -693,7 +743,11 @@ impl Viewer {
             self.shortcuts.open();
         } else {
             self.shortcuts.close();
-            self.settings_window = Some(SettingsWindow::at(tab));
+            let mut next = SettingsWindow::at(tab);
+            if let Some(previous) = self.settings_window.take() {
+                next.reset = previous.reset;
+            }
+            self.settings_window = Some(next);
         }
     }
 
@@ -935,11 +989,12 @@ impl Viewer {
     fn reset_desktop_configuration(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.config_dir.clone() else { return };
         let Some(shortcut_reset) = self.shortcuts.begin_desktop_reset() else { return };
+        let mod_reset = self.reset_mods(dir.clone(), cx);
         if let Some(window) = &mut self.settings_window {
             window.error = None;
             window.typed = None;
             window.drag = None;
-            window.reset_status = Some("Resetting…".into());
+            window.reset = DesktopReset::Pending;
         }
         self.setting_write_revision += 1;
         let revision = self.setting_write_revision;
@@ -951,27 +1006,27 @@ impl Viewer {
                 let pending = if appearance.is_ok() { Vec::new() } else { pending };
                 (appearance, shortcut_reset.write(), pending)
             }).await;
+            let mods = mod_reset.await;
             let _ = this.update(cx, |viewer, cx| {
-                let shortcut_error = shortcuts.as_ref().err().map(|error| format!("Could not reset shortcuts: {error}"));
+                let shortcut_error = shortcuts.as_ref().err().map(ToString::to_string);
                 if viewer.shortcuts.finish_save(shortcuts) {
                     viewer.refresh_shortcut_menu(cx);
                 }
-                if viewer.setting_write_revision == revision {
-                    let appearance_error = match appearance {
-                        Ok(settings) => {
+                let appearance_error = match appearance {
+                    Ok(settings) => {
+                        if viewer.setting_write_revision == revision
+                            && !viewer.settings_window.as_ref().is_some_and(SettingsWindow::dragged)
+                        {
                             viewer.show_settings(settings, cx);
-                            None
                         }
-                        Err(error) => Some(format!("Could not reset appearance: {error}")),
-                    };
-                    if let Some(window) = &mut viewer.settings_window {
-                        window.reset_status = None;
-                        match (appearance_error, shortcut_error) {
-                            (Some(appearance), Some(shortcuts)) => window.failed(format!("{appearance} {shortcuts}")),
-                            (Some(error), None) | (None, Some(error)) => window.failed(error),
-                            (None, None) => window.reset_status = Some("Defaults restored.".into()),
-                        }
+                        None
                     }
+                    Err(error) => Some(error),
+                };
+                if let Some(window) = &mut viewer.settings_window {
+                    window.reset = DesktopReset::receipt(
+                        appearance_error.as_deref(), shortcut_error.as_deref(), mods.as_ref().err().map(AsRef::as_ref),
+                    );
                 }
                 cx.notify();
             });
@@ -983,7 +1038,9 @@ impl Viewer {
     fn change_settings(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
         if let Some(window) = &mut self.settings_window {
             window.error = None;
-            window.reset_status = None;
+            if !matches!(window.reset, DesktopReset::Pending) {
+                window.reset = DesktopReset::Idle;
+            }
         }
         // The file may have been repaired since we last read it, even without a watcher.
         if settings::get().recovery.is_none() {
@@ -1099,7 +1156,7 @@ impl Viewer {
                 "down" => buttons.choose(true),
                 "enter" | "space" => {
                     if let Some(action) = buttons.activate(&window.scroll) {
-                        self.ask_mods(action.ask(), cx);
+                        action.run(self, cx);
                     }
                 }
                 _ => {}
@@ -1169,16 +1226,51 @@ mod tests {
         let before = ModButton::Turn { name: "sample.js".into(), on: false };
         let after = ModButton::Turn { name: "sample.js".into(), on: true };
 
-        buttons.draw(&before, 1, &mut None, &scroll);
+        let row = ModLocation::Row(1);
+        buttons.draw(&before, row, &mut None, &scroll);
         buttons.choose(true);
         let mut previous = buttons.begin_render();
-        assert!(buttons.draw(&before, 1, &mut previous, &scroll));
+        assert!(buttons.draw(&before, row, &mut previous, &scroll));
 
         let mut previous = buttons.begin_render();
-        assert!(!buttons.draw(&after, 1, &mut previous, &scroll));
+        assert!(!buttons.draw(&after, row, &mut previous, &scroll));
         assert!(buttons.focus.is_none());
 
         let mut previous = buttons.begin_render();
-        assert!(!buttons.draw(&before, 1, &mut previous, &scroll));
+        assert!(!buttons.draw(&before, row, &mut previous, &scroll));
+    }
+
+    #[test]
+    fn reset_is_keyboard_reachable_when_the_mods_list_is_empty() {
+        let mut buttons = ModButtons::default();
+        let scroll = ScrollHandle::new();
+        let reset = ModButton::ResetDesktop;
+        buttons.draw(&reset, ModLocation::Footer, &mut None, &scroll);
+        buttons.choose(true);
+        assert!(buttons.activate(&scroll).is_none());
+
+        let mut previous = buttons.begin_render();
+        assert!(buttons.draw(&reset, ModLocation::Footer, &mut previous, &scroll));
+        assert!(matches!(buttons.activate(&scroll), Some(ModButton::ResetDesktop)));
+    }
+
+    #[test]
+    fn desktop_reset_receipt_names_each_failed_part() {
+        let appearance = "settings.json is read only";
+        let shortcuts = "shortcuts.json is read only";
+        let mods = "mod storage is read only";
+        for (inputs, failed) in [
+            ((None, None, None), &[][..]),
+            ((Some(appearance), None, None), &[("appearance", appearance)][..]),
+            ((None, Some(shortcuts), None), &[("shortcuts", shortcuts)][..]),
+            ((None, None, Some(mods)), &[("mods", mods)][..]),
+            ((Some(appearance), Some(shortcuts), Some(mods)), &[("appearance", appearance), ("shortcuts", shortcuts), ("mods", mods)][..]),
+        ] {
+            let (message, color) = DesktopReset::receipt(inputs.0, inputs.1, inputs.2).message().unwrap();
+            assert_eq!(color == crate::palette::ERROR, !failed.is_empty(), "{message}");
+            for &(part, error) in failed {
+                assert!(message.contains(part) && message.contains(error), "{message}");
+            }
+        }
     }
 }

@@ -20,14 +20,13 @@ impl Authority {
         let (ask, asks) = channel::bounded(32);
         let (show, shown) = channel::bounded(1);
         let mut tasks = vec![cx.background_executor().spawn(mods::follow(dir.clone(), Action::names(), asks, show))];
-        #[cfg(target_os = "linux")]
-        {
-            let changes = super::settings::watch(dir);
-            let ask = ask.clone();
-            tasks.push(cx.background_executor().spawn(async move {
-                while changes.recv().await.is_ok() && ask.send(Ask::Read).await.is_ok() {}
-            }));
-        }
+        let watcher = ask.clone();
+        tasks.push(cx.background_executor().spawn(async move {
+            let Some((_watch, changes)) = super::settings::watch(dir, super::settings::WatchFiles::Mods).await else { return };
+            loop {
+                if watcher.send(Ask::Read).await.is_err() || changes.recv().await.is_err() { return; }
+            }
+        }));
         cx.new(|cx: &mut Context<Self>| {
             tasks.push(cx.spawn(async move |authority, cx| {
                 while let Ok(shown) = shown.recv().await {
@@ -66,7 +65,6 @@ impl Viewer {
                 Ask::Revoke { name } | Ask::Turn { name, on: false } => Some(name.clone()),
                 _ => None,
             };
-            let reset = matches!(ask, Ask::Reset);
             if authority.ask.try_send(ask).is_err() {
                 self.edits.notice = Some("Mods are busy. Try again.".into());
                 cx.notify();
@@ -74,12 +72,32 @@ impl Viewer {
                 if let Some(latch) = authority.active.remove(&name).and_then(|latch| latch.upgrade()) {
                     latch.set(true);
                 }
-            } else if reset {
+            }
+        });
+    }
+
+    pub(super) fn reset_mods(
+        &mut self, dir: PathBuf, cx: &mut Context<Self>,
+    ) -> impl Future<Output = Result<(), Arc<str>>> + use<> {
+        let request = cx.try_global::<Shared>().map(|shared| shared.0.clone()).map(|authority| {
+            let (reply, receipt) = channel::bounded(1);
+            authority.update(cx, |authority, _| -> Result<_, &'static str> {
+                authority.ask.try_send(Ask::Reset { reply }).map_err(|error| {
+                    if error.is_full() { "Mods are busy. Try again." } else { "The mods service stopped. Try again." }
+                })?;
                 for latch in authority.active.drain().filter_map(|(_, latch)| latch.upgrade()) {
                     latch.set(true);
                 }
-            }
+                Ok(receipt)
+            })
         });
+        async move {
+            match request {
+                Some(Ok(receipt)) => receipt.recv().await.map_err(|_| Arc::<str>::from("The mods service stopped before confirming the reset."))?,
+                Some(Err(error)) => Err(error.into()),
+                None => mods::reset(dir.join(mods::FOLDER), Action::names()).await,
+            }
+        }
     }
 
     pub(super) fn press_mod(&mut self, name: &Arc<str>, generation: Generation, press: &Press, window: &mut Window, cx: &mut Context<Self>) {

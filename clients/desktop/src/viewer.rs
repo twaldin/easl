@@ -5235,30 +5235,24 @@ impl Viewer {
     /// Shows the settings in `dir` now, which `ready` tells, and after every change.
     fn follow_settings(&mut self, dir: PathBuf, ready: smol::channel::Sender<()>, cx: &mut Context<Self>) {
         let mut ready = Some(ready);
-        #[cfg(target_os = "linux")]
-        let changes = settings::watch(dir.clone());
-        cx.spawn(async move |this, cx| loop {
-            let from = dir.clone();
-            let read = smol::unblock(move || settings::load(&from, &crate::ghostty::Places::here())).await;
-            let shown = this.update(cx, |viewer, cx| match read {
-                // What is dragged goes to the file, and comes back from there, when it is let go.
-                Ok(_) if viewer.settings_window.as_ref().is_some_and(|window| window.dragged()) => {}
-                Ok(read) => viewer.show_settings(read, cx),
-                Err(error) => {
-                    viewer.edits.notice = Some(error.into());
-                    cx.notify();
-                }
-            });
-            if shown.is_err() {
-                return;
-            }
-            ready.take();
-            #[cfg(target_os = "linux")]
-            let changed = changes.recv().await.is_ok();
-            #[cfg(not(target_os = "linux"))]
-            let changed = false;
-            if !changed {
-                return;
+        cx.spawn(async move |this, cx| {
+            let watch = settings::watch(dir.clone(), settings::WatchFiles::Settings).await;
+            loop {
+                let from = dir.clone();
+                let read = smol::unblock(move || settings::load(&from, &crate::ghostty::Places::here())).await;
+                let shown = this.update(cx, |viewer, cx| match read {
+                    // A drag writes when it ends. Do not replace its appearance mid-gesture.
+                    Ok(_) if viewer.settings_window.as_ref().is_some_and(|window| window.dragged()) => {}
+                    Ok(read) => viewer.show_settings(read, cx),
+                    Err(error) => {
+                        viewer.edits.notice = Some(error.into());
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() { return; }
+                ready.take();
+                let Some((_, changes)) = &watch else { return };
+                if changes.recv().await.is_err() { return; }
             }
         }).detach();
     }

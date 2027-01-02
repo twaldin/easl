@@ -26,7 +26,9 @@ Use `"auto"` for the default Prompt behavior, `"slim"` for the default footer, o
 
 Set `"tileBar": true` to show the tile navigation strip above the Prompt. Leave it off unless the user wants it.
 
-On Linux, Desktop follows `settings.json` while it runs. On macOS and Windows, restart after a file edit. Check the footer for a settings error, and check the Prompt and footer on the board. Open the Work panel with H on the board to check its side and section order.
+Set `"promptAppearance": { "maxWidth": 640, "corners": 6 }` to change the Prompt without changing the board's cards. Width ranges from 320 to 1200, and corners from 0 to 32. The default maximum width is 760; omit `corners` to follow the theme.
+
+Desktop follows `settings.json` while it runs. Check the footer for a settings error, and check the Prompt and footer on the board. Open the Work panel with H on the board to check its side and section order.
 
 ## Add a named theme
 

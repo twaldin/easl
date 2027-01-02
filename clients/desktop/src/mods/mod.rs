@@ -55,8 +55,8 @@ pub enum Ask {
     /// The user takes back all that the mod may do.
     Revoke { name: Arc<str> },
     Turn { name: Arc<str>, on: bool },
-    /// Turns every mod off. The files stay, and one that is edited comes back.
-    Reset,
+    /// Keeps every known mod off until turned on. Replies after saving, without touching the drafts.
+    Reset { reply: Sender<Result<(), Arc<str>>> },
     /// A button's [`Act::Set`] from the current panels.
     Change { name: Arc<str>, generation: Generation, changes: Map<String, Value> },
     /// A result from the active version, even if its panels changed while the action ran.
@@ -88,6 +88,15 @@ pub async fn follow(dir: PathBuf, commands: Commands, asks: Receiver<Ask>, shown
     }
 }
 
+/// Resets the stored mods without starting a live mod session.
+pub async fn reset(dir: PathBuf, commands: Commands) -> Result<(), Arc<str>> {
+    smol::unblock(move || {
+        let (reply, receipt) = smol::channel::bounded(1);
+        Mods::open(dir, commands).take(Ask::Reset { reply });
+        receipt.try_recv().expect("reset replies after saving")
+    }).await
+}
+
 /// What outlives a restart, for each mod.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -97,7 +106,7 @@ struct Kept {
     allowed: Arc<[Permission]>,
     /// The version of the file that shows: all that it declares is allowed.
     good: Option<String>,
-    /// The file as it was when its user turned it off. It stays off until it is another.
+    /// The draft as it was when turned off, or empty if only an explicit Turn on can restore it.
     off: Option<String>,
 }
 
@@ -187,11 +196,13 @@ impl Mods {
             self.disk_unreadable = !fresh;
             reload.extend(self.live.keys().cloned());
         }
-        let scan = matches!(ask, Ask::Read | Ask::Reset) || !reload.is_empty();
+        let resetting = matches!(ask, Ask::Reset { .. });
+        let scan = resetting || matches!(ask, Ask::Read) || !reload.is_empty();
         if scan {
-            self.read(reload, matches!(ask, Ask::Reset), fresh);
+            self.read(reload, resetting, fresh);
         }
         let mut action = None;
+        let mut reset = None;
         match ask {
             Ask::Read => {}
             Ask::Allow { name, generation, permissions } if fresh => {
@@ -245,12 +256,13 @@ impl Mods {
             }
             Ask::Turn { name, on: false } => {
                 if !scan { self.refresh(&name, false); }
-                self.turn_off(&name);
+                self.turn_off(&name, false);
             }
-            Ask::Reset => {
+            Ask::Reset { reply } => {
                 let names: Vec<_> = self.live.keys().chain(self.kept.keys().filter(|name| !self.live.contains_key(*name)))
                     .cloned().collect();
-                for name in names { self.turn_off(&name); }
+                for name in names { self.turn_off(&name, true); }
+                reset = Some(reply);
             }
             _ => {}
         }
@@ -263,6 +275,9 @@ impl Mods {
         self.disk_error = read_error.map(|error| format!("{KEPT}: {error}. Changes are not saved").into());
         if let Some((reply, act)) = action {
             let _ = reply.try_send(act);
+        }
+        if let Some(reply) = reset {
+            let _ = reply.try_send(self.disk_error.clone().map_or(Ok(()), Err));
         }
     }
 
@@ -285,7 +300,7 @@ impl Mods {
 
     fn read(&mut self, reload: BTreeSet<String>, resetting: bool, fresh: bool) {
         let files = files(&self.dir);
-        if fresh {
+        if fresh && !resetting {
             let now = Instant::now();
             let gone: Vec<_> = self.kept.keys().filter(|name| !files.contains_key(*name)
                 && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
@@ -440,11 +455,16 @@ impl Mods {
         })
     }
 
-    fn turn_off(&mut self, name: &str) {
+    fn turn_off(&mut self, name: &str, resetting: bool) {
         let live = self.live.get(name);
-        if live.is_none() && !self.kept.contains_key(name) { return; }
-        // An unreadable draft stays off even when its contents become available again.
-        let file = live.and_then(Live::source).unwrap_or_default().to_owned();
+        let kept = self.kept.get(name);
+        if live.is_none() && kept.is_none() { return; }
+        if kept.and_then(|kept| kept.off.as_deref()) == Some("") { return; }
+        let file = if resetting {
+            String::new()
+        } else {
+            live.and_then(Live::source).unwrap_or_default().to_owned()
+        };
         self.keep(name, |kept| {
             kept.epoch = kept.epoch.wrapping_add(1);
             kept.off = Some(file);
@@ -471,9 +491,19 @@ impl Mods {
 
     fn forget(&mut self, name: &str) {
         self.missing_since.remove(name);
-        if self.kept.contains_key(name) {
-            self.unsaved.get_or_insert_with(|| self.kept.clone());
-            Arc::make_mut(&mut self.kept).remove(name);
+        match self.kept.get(name) {
+            // Forget the grant, not the user's request to keep the mod off.
+            Some(kept) if kept.off.as_deref() == Some("") => self.keep(name, |kept| {
+                if !kept.allowed.is_empty() || kept.good.is_some() {
+                    kept.epoch = kept.epoch.wrapping_add(1);
+                    (kept.allowed, kept.good) = Default::default();
+                }
+            }),
+            Some(_) => {
+                self.unsaved.get_or_insert_with(|| self.kept.clone());
+                Arc::make_mut(&mut self.kept).remove(name);
+            }
+            None => {}
         }
     }
 
