@@ -2,6 +2,16 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.26
+
+**Added**
+- Save settings, themes, or mods and see the change without reopening Easl. The Prompt can use its own width and corners.
+- Reset desktop configuration from Theme or Mods. One button restores appearance and shortcuts and turns off mods without deleting drafts.
+
+**Fixed**
+- An incomplete editor save no longer removes the last working settings. Edits to linked theme and settings files are picked up too.
+- Recipients scroll inside a narrow Prompt, leaving **+ Add** in reach.
+
 ## desktop-v0.3.25
 
 **Added**
