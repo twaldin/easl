@@ -37,6 +37,21 @@ func idsOf(event model.Event) []string {
 	return out
 }
 
+func TestManagedOmpComposerDoesNotDrainCommands(t *testing.T) {
+	b, terminal, _ := composerBoard(t)
+	if err := b.ReportLifecycle(Report{Tile: terminal.ID, Kind: "omp-managed", State: "idle"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{" /model", "!ls", "$ ls"} {
+		if !SkipsDrain(command, b.objects[terminal.ID]) {
+			t.Errorf("managed OMP command %q would take staged mentions", command)
+		}
+	}
+	if SkipsDrain("fix the parser", b.objects[terminal.ID]) {
+		t.Error("managed OMP prose would leave mentions behind")
+	}
+}
+
 func TestComposerQueueNumbersOriginsAndLeavesTheOtherTerminal(t *testing.T) {
 	b, alpha, note := composerBoard(t)
 	beta, _ := b.Create(model.Terminal, map[string]any{"name": "beta"}, frameAt(200, 0, 100, 100), "", "")

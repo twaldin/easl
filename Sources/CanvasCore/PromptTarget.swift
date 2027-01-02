@@ -94,7 +94,7 @@ public enum PromptTarget {
         guard let first = text.trimmingCharacters(in: .whitespacesAndNewlines).first else { return true }
         switch terminal.props["agent"]?["kind"]?.string {
         case "claude", "codex", "gemini": return first == "/" || first == "!"
-        case "omp": return first == "/" || first == "!" || first == "$"
+        case "omp", "omp-managed": return first == "/" || first == "!" || first == "$"
         default: return false
         }
     }
