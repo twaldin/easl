@@ -1615,10 +1615,11 @@ impl Viewer {
 
     /// Has a page run that a turn of the wheel may scroll, for the turn to go to it.
     pub(super) fn web_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !SUPPORTED || self.tool == Tool::Move || self.space_down || !self.terminals.chooses_scroll(event) {
+        if !SUPPORTED || self.tool == Tool::Move || self.space_down {
             return;
         }
-        let at = xy(event.position);
+        let Some(position) = self.terminals.scroll_target(event) else { return };
+        let at = xy(position);
         let delta = Browsers::pan_delta(event.delta, event.modifiers.shift);
         let Some(object) = self.page_at(at).filter(|object| object.kind == Kind::Html) else { return };
         let Some(body) = self.page_body(object) else { return };

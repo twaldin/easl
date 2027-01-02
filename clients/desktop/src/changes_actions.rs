@@ -126,6 +126,11 @@ pub(super) struct Review {
 }
 
 impl Review {
+    /// Whether the pointer holds a selection of text.
+    pub(super) fn dragging(&self) -> bool {
+        self.picked.as_ref().is_some_and(|picked| picked.held)
+    }
+
     pub(super) fn leave(&mut self) {
         self.keys = None;
         self.filtering = false;

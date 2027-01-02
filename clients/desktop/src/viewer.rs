@@ -6426,6 +6426,50 @@ fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Opt
     }
 }
 
+impl Viewer {
+    fn scroll_board(&mut self, event: &gpui::ScrollEvent, over_work: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use terminal_view::{ChromeScroll, ScrollChrome::WorkPanel};
+
+        if event.touch_phase != gpui::TouchPhase::Cancelled
+            && (self.dialogs().into_iter().any(|open| open) || self.drag.as_ref().is_some_and(Drag::canvas))
+        {
+            return;
+        }
+        match self.scroll_chrome(event, over_work.then_some(WorkPanel), window, cx) {
+            ChromeScroll::Owned(WorkPanel) if over_work => return, // Keep GPUI's native list scrolling.
+            ChromeScroll::Owned(_) | ChromeScroll::Swallow => return cx.stop_propagation(),
+            ChromeScroll::Pass => {}
+        }
+        if over_work {
+            cx.stop_propagation();
+        }
+        self.attention.focus_tile = None;
+        if self.wheel_zooms_tile(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let viewport = self.viewport(window);
+        let zooming = event.modifiers.secondary(cx);
+        if !zooming {
+            self.web_wheel(event, window, cx);
+        }
+        if self.content_scroll(event, zooming, viewport, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if event.touch_phase == gpui::TouchPhase::Cancelled {
+            return;
+        }
+        let [dx, dy] = xy(event.delta.pixel_delta(px(16. * terminal_view::NOTCH_LINES)));
+        // A turn that is mostly sideways pans with the zoom key held too.
+        if zooming && dy.abs() >= dx.abs() {
+            self.zoom_by(f64::exp2(dy / ZOOM_DOUBLED), xy(event.position), window, cx);
+        } else {
+            self.pan_board_scroll([dx, dy], cx);
+        }
+    }
+}
+
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.picture.is_some() {
@@ -6668,43 +6712,11 @@ impl Render for Viewer {
                     viewer.zoom_by(1. + f64::from(event.delta), anchor, window, cx);
                 }
             }))
-            .on_scroll(
-                cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
-                    if event.touch_phase != gpui::TouchPhase::Cancelled
-                        && (viewer.dialogs().into_iter().any(|open| open)
-                            || viewer.drag.as_ref().is_some_and(Drag::canvas))
-                    {
-                        return;
-                    }
-                    if viewer.over_panel(xy(event.position), window) {
-                        return;
-                    }
-                    viewer.attention.focus_tile = None;
-                    if viewer.wheel_zooms_tile(event, cx) {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    let viewport = viewer.viewport(window);
-                    let zooming = event.modifiers.secondary(cx);
-                    if !zooming {
-                        viewer.web_wheel(event, window, cx);
-                    }
-                    if viewer.content_scroll(event, zooming, viewport, cx) {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if event.touch_phase == gpui::TouchPhase::Cancelled {
-                        return;
-                    }
-                    let [dx, dy] = xy(event.delta.pixel_delta(px(16. * terminal_view::NOTCH_LINES)));
-                    // A turn that is mostly sideways pans with the zoom key held too.
-                    if zooming && dy.abs() >= dx.abs() {
-                        viewer.zoom_by(f64::exp2(dy / ZOOM_DOUBLED), xy(event.position), window, cx);
-                    } else {
-                        viewer.pan_board_scroll([dx, dy], cx);
-                    }
-                }),
-            )
+            .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
+                if !viewer.over_panel(xy(event.position), window) {
+                    viewer.scroll_board(event, false, window, cx);
+                }
+            }))
             .children(self.begin_mod_buttons(window, cx))
             .child(board)
             .children(slim)
@@ -7373,7 +7385,12 @@ mod tests {
         objects: serde_json::Value,
         test: impl FnOnce(&mut App, gpui::WindowHandle<Viewer>) + 'static,
     ) {
-        gpui_platform::headless().run(move |cx| {
+        let app = if std::env::var_os("EASL_TEST_SCROLL_X11").is_some() {
+            gpui_platform::application()
+        } else {
+            gpui_platform::headless()
+        };
+        app.run(move |cx| {
             let handle = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
                 open(Launch {
                     source: Source::Reply(Default::default()),
@@ -7391,6 +7408,39 @@ mod tests {
             test(cx, handle);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
         });
+    }
+
+    /// Runs the test `name` with the tile bar on, in a process of its own: a whole process shares
+    /// its settings. Returns whether this is that process.
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_tile_bar(name: &str) -> bool {
+        const CHILD: &str = "EASL_TEST_TILE_BAR";
+        if std::env::var_os(CHILD).is_some() {
+            settings::install(settings::with(vec![(&["tileBar"], Some(json!(true)))]).unwrap(), true);
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
+    /// The middle of the tile bar in the window.
+    #[cfg(target_os = "linux")]
+    pub(super) fn tile_bar_middle(viewer: &Viewer, window: &Window) -> gpui::Point<Pixels> {
+        let view = viewer.viewport(window);
+        gpui::point(pixels(view.x + view.w / 2.), pixels(view.y + view.h - viewer.composer_insets(None, view)[1] + 17.))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn draw(cx: &mut App, handle: gpui::WindowHandle<Viewer>) {
+        gpui::AnyWindowHandle::from(handle).update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn dispatch(cx: &mut App, handle: gpui::WindowHandle<Viewer>, event: gpui::PlatformInput) {
+        gpui::AnyWindowHandle::from(handle).update(cx, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
     }
 
     #[cfg(target_os = "linux")]

@@ -219,6 +219,33 @@ fn browser_horizontal_wheel_and_native_swipe_are_not_history_navigation() {
 }
 
 #[test]
+fn the_tile_bar_leaves_a_permission_prompt_in_view() {
+    use super::super::tests::{dispatch, draw, tile_bar_middle, with_tile_bar};
+
+    if !with_tile_bar("viewer::browser_tiles::gesture_tests::the_tile_bar_leaves_a_permission_prompt_in_view") { return }
+    with_page(|cx, handle, _| {
+        let bar = handle.update(cx, |viewer, window, _| {
+            streamed_board(viewer);
+            viewer.browsers.dialogs.push_back(PageDialog::new(1, easl_desktop::browser_surface::Dialog {
+                id: "dlg_1".into(), origin: "https://example.test".into(), message: "Use your camera?".into(), kind: DialogKind::Permission,
+            }, 1));
+            assert!(viewer.browsers.dialog().is_some());
+            tile_bar_middle(viewer, window)
+        }).unwrap();
+        draw(cx, handle);
+        let place = |cx: &mut gpui::App| handle.update(cx, |viewer, _, _| {
+            (viewer.camera.offset, viewer.camera.zoom(), viewer.selection.single().map(str::to_owned))
+        }).unwrap();
+        let before = place(cx);
+        // The ticks and both arrows.
+        for x in (-50..50).step_by(5) {
+            dispatch(cx, handle, PlatformInput::MouseDown(press(MouseButton::Left, point(bar.x + px(x as f32), bar.y))));
+            assert_eq!(place(cx), before, "{x}");
+        }
+    });
+}
+
+#[test]
 fn browser_decline_pans_each_sample_once_including_the_final_momentum_delta() {
     use TouchPhase::*;
 

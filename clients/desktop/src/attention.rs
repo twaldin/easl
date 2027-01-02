@@ -6,7 +6,7 @@ use easl_desktop::{
 use gpui::{Context, Div, Task, Window, div, prelude::*, px};
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -76,12 +76,22 @@ impl Item {
 }
 
 pub(super) fn reason(scene: &Scene, object: &BoardObject) -> Option<Reason> {
+    reason_if(scene, object, |id| scene.asks.iter().any(|ask| ask.id == id))
+}
+
+/// [`reason`] for many objects of `scene`.
+pub(super) fn reasons(scene: &Scene) -> impl Fn(&BoardObject) -> Option<Reason> {
+    let asks: HashSet<&str> = scene.asks.iter().map(|ask| ask.id.as_str()).collect();
+    move |object| reason_if(scene, object, |id| asks.contains(id))
+}
+
+fn reason_if(scene: &Scene, object: &BoardObject, asks: impl Fn(&str) -> bool) -> Option<Reason> {
     if object.archived() || scene.closed {
         return None;
     }
     classify(
         object,
-        object.kind == Kind::Question && scene.asks.iter().any(|ask| ask.id == object.id),
+        object.kind == Kind::Question && asks(&object.id),
         scene.marker(&object.id).is_some(),
     )
 }

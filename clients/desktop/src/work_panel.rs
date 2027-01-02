@@ -1462,6 +1462,10 @@ impl Viewer {
                     .min_h_0()
                     .pb(px(12.)),
             )
+            // Painted after the list, so ownership is resolved before the list's bubble listener.
+            .child(div().absolute().inset_0().on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
+                viewer.scroll_board(event, true, window, cx);
+            })))
             .child(canvas(move |_, window, cx| look(&(), window, cx), |_, (), _, _| {}).absolute().size_0())
             .child(edge)
     }
@@ -2312,6 +2316,89 @@ mod tests {
         assert_eq!(age(at, at + 3 * 3600), "3h");
         assert_eq!(age(at, at + 15 * 24 * 3600), "2w");
         assert_eq!(age(at + 2 * 24 * 3600, at), "in 2d");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wheel_across_work_and_tile_bar(start_on_bar: bool) {
+        use super::super::tests::{dispatch, draw, tile_bar_middle, with_keyboard_board};
+        use gpui::{PlatformInput, ScrollDelta, ScrollEvent, point};
+
+        let tiles = (0..3).map(|ix| json!({
+            "id": format!("obj_tile_{ix}"), "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": ix * 700, "y": 0, "w": 300, "h": 400}, "props": {},
+        }));
+        let asks = (0..60).map(|ix| json!({
+            "id": format!("obj_ask_{ix}"), "type": "question", "rev": 1, "z": 0,
+            "frame": {"x": 0, "y": 0, "w": 0, "h": 0},
+            "props": {"question": format!("Question {ix}?"), "options": [{"id": "yes", "label": "Yes"}]},
+        }));
+        with_keyboard_board(tiles.chain(asks).collect(), move |cx, handle| {
+            handle.update(cx, |viewer, _, _| viewer.work.open = true).unwrap();
+            draw(cx, handle);
+            let (bar, panel) = handle.update(cx, |viewer, window, _| {
+                let panel = viewer.work.list.viewport_bounds().center();
+                assert!(viewer.over_panel(xy(panel), window));
+                (tile_bar_middle(viewer, window), panel)
+            }).unwrap();
+            let selection = |cx: &mut gpui::App| handle.update(cx, |viewer, _, _| {
+                viewer.selection.single().map(str::to_owned)
+            }).unwrap();
+            let top = |cx: &mut gpui::App| handle.update(cx, |viewer, _, _| viewer.work.list.logical_scroll_top()).unwrap();
+            let wheel = |cx: &mut gpui::App, position| dispatch(cx, handle, PlatformInput::Scroll(ScrollEvent {
+                position, delta: ScrollDelta::Lines(point(0., -3.)), ..Default::default()
+            }));
+            let initial = top(cx);
+            if start_on_bar {
+                wheel(cx, bar);
+                assert_eq!(selection(cx).as_deref(), Some("obj_tile_0"));
+                wheel(cx, panel);
+                assert_eq!(top(cx), initial, "the Work list took a tile-bar wheel event");
+                assert_eq!(selection(cx).as_deref(), Some("obj_tile_1"));
+            } else {
+                let board = point(bar.x, px(150.));
+                let offset = |cx: &mut gpui::App| handle.update(cx, |viewer, _, _| viewer.camera.offset).unwrap();
+                let before = offset(cx);
+                wheel(cx, panel);
+                assert_ne!(top(cx), initial, "the fixture's Work list did not scroll");
+                wheel(cx, bar);
+                assert_eq!(selection(cx), None, "the tile bar took a Work-list wheel event");
+                wheel(cx, board);
+                assert_eq!(offset(cx), before, "the canvas took a Work-list wheel event");
+
+                draw(cx, handle);
+                let touch = |cx: &mut gpui::App, position, touch_phase| dispatch(cx, handle, PlatformInput::Scroll(ScrollEvent {
+                    position, touch_phase, source: gpui::ScrollSource::Touch,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-40.))), ..Default::default()
+                }));
+                let list_top = top(cx);
+                touch(cx, board, gpui::TouchPhase::Started);
+                let panned = offset(cx);
+                assert_eq!(panned, [before[0], before[1] - 40.]);
+                touch(cx, panel, gpui::TouchPhase::Moved);
+                assert_eq!(offset(cx), [panned[0], panned[1] - 40.], "Work interrupted a canvas pan");
+                assert_eq!(top(cx), list_top, "a canvas pan moved the Work list");
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_work_list_does_not_take_a_tile_bar_wheel() {
+        use super::super::tests::with_tile_bar;
+
+        if with_tile_bar("viewer::work_panel::tests::the_work_list_does_not_take_a_tile_bar_wheel") {
+            wheel_across_work_and_tile_bar(true);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tile_bar_does_not_take_a_work_list_wheel() {
+        use super::super::tests::with_tile_bar;
+
+        if with_tile_bar("viewer::work_panel::tests::the_tile_bar_does_not_take_a_work_list_wheel") {
+            wheel_across_work_and_tile_bar(false);
+        }
     }
 
     #[test]
