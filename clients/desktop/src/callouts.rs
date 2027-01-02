@@ -87,7 +87,7 @@ impl Room {
         while let Some(taken) = self.placed.iter().find(|taken| taken.intersects(at)) {
             at.y = taken.y - GAP - h;
         }
-        Some(at)
+        (at.y >= clear.y).then_some(at)
     }
 }
 
@@ -242,9 +242,11 @@ impl Viewer {
             } else if blocked || item.reason == Reason::Marked && readable {
                 let tile = room.tiles.iter().find(|tile| std::ptr::eq(&board.objects[tile.at], object));
                 let tile = tile.map_or(Tile { at: usize::MAX, frame, title: 0. }, |tile| Tile { frame, ..*tile });
-                // Where its title is out of view, a pill says it. How wide the bubble gets does not matter for that.
-                if room.bubble(tile, ring, [0., height]).is_none() { away.push(one) } else { bubbles.push((one, tile, ring, readable)) }
+                bubbles.push((one, tile, ring, readable));
             }
+        }
+        if away.is_empty() && bubbles.is_empty() {
+            return marks;
         }
         let mut style = window.text_style();
         style.font_family = settings::ui_font();
@@ -257,55 +259,33 @@ impl Viewer {
         let pill_max = f64::from(chrome.px(PILL as f32));
         let name_max = f64::from(chrome.px(NAME as f32));
         let pill_gap = f64::from(chrome.px(PILL_GAP)).ceil();
+        let least = f64::from(chrome.px(super::drawing_toolbar::CALLOUT_SIDE_MIN));
+        let (y, free) = self.beside_toolbar(viewport, MARGIN, height, least);
+        // A bubble pushed out of room can join the pill row without moving that row.
+        room.clear.y = room.clear.y.max(y + height);
 
-        // What the work panel says beside the board needs no pill.
-        away.retain(|one| !self.work.shows(one.item.id()));
-        let more = |count: usize| SharedString::from(format!("+{count}"));
-        let count_width = |len: usize, measure: &mut dyn FnMut(&SharedString, FontWeight) -> f64| {
-            let widest = SharedString::from(format!("+{}", "8".repeat(len.max(1).to_string().len())));
-            (2. * pad + icon + space + measure(&widest, FontWeight::BOLD) + 2.).ceil()
-        };
-        let pill_row = |len: usize, measure: &mut dyn FnMut(&SharedString, FontWeight) -> f64| {
-            let count = count_width(len, measure);
-            let least = f64::from(chrome.px(super::drawing_toolbar::CALLOUT_SIDE_MIN)).max(shortest + pill_gap + count);
-            let (y, free) = self.beside_toolbar(viewport, MARGIN, height, least);
-            (count, y, free)
-        };
-        let (mut count, mut y, mut free) = if away.is_empty() { (0., 0., Vec::new()) } else { pill_row(away.len(), &mut width) };
-        if !away.is_empty() && y + height > room.clear.y {
-            let drop = (y + height) - room.clear.y;
-            room.clear.y += drop;
-            room.clear.h = (room.clear.h - drop).max(0.);
-            let mut kept = Vec::with_capacity(bubbles.len());
-            let mut moved = false;
-            for (one, tile, ring, readable) in bubbles {
-                if room.bubble(tile, ring, [0., height]).is_none() {
-                    if !self.work.shows(one.item.id()) {
-                        away.push(one);
-                        moved = true;
-                    }
-                } else {
-                    kept.push((one, tile, ring, readable));
-                }
-            }
-            bubbles = kept;
-            if moved {
-                (count, y, free) = pill_row(away.len(), &mut width);
-            }
-        }
-
-        for (Away { item, object, .. }, tile, ring, readable) in bubbles {
+        for (one, tile, ring, readable) in bubbles {
+            let Away { item, object, .. } = one;
             let (name, says) = words(item);
             let natural = 2. * pad + width(&says, FontWeight::MEDIUM) + 1.;
-            let place = |room: &Room, width: f64| room.bubble(tile, ring, [width, height]).unwrap();
-            let mut at = place(&room, natural.min(ring.w.clamp(2. * SHORTEST, LONGEST)));
+            let place = |width| room.bubble(tile, ring, [width, height]);
+            let Some(at) = place(natural.min(ring.w.clamp(2. * SHORTEST, LONGEST))) else {
+                away.push(one);
+                continue;
+            };
             // Where the title cannot be read, or is under the bubble, that has the name.
             let named = !readable || at.y + height > tile.frame.y + 2.;
             let natural = if named { natural + width(&name, FontWeight::BOLD).min(name_max) + space } else { natural };
-            if named {
+            let at = if named {
                 let most = if readable { tile.frame.w - CONTROLS * zoom } else { ring.w.min(pill_max) };
-                at = place(&room, natural.min(most.clamp(SHORTEST, LONGEST)));
-            }
+                let Some(at) = place(natural.min(most.clamp(SHORTEST, LONGEST))) else {
+                    away.push(one);
+                    continue;
+                };
+                at
+            } else {
+                at
+            };
             room.placed.push(at);
             let cut = (at.w < natural).then(|| whole(board, item, object)).flatten();
             marks.push(told(self.callout("bubble", item, at, cx), cut, size)
@@ -314,9 +294,14 @@ impl Viewer {
                 .into_any_element());
         }
 
+        // What the work panel says beside the board needs no pill.
+        away.retain(|one| !self.work.shows(one.item.id()));
         if away.is_empty() {
             return marks;
         }
+        let more = |count: usize| SharedString::from(format!("+{count}"));
+        let widest = SharedString::from(format!("+{}", "8".repeat(away.len().ilog10() as usize + 1)));
+        let count = (2. * pad + icon + space + width(&widest, FontWeight::BOLD) + 2.).ceil();
         let pills: Vec<_> = away.iter().map(|one| {
             let (name, says) = words(one.item);
             let natural = (2. * pad + icon + 2. * space + width(&name, FontWeight::BOLD).min(name_max) + width(&says, FontWeight::MEDIUM) + 1.).ceil();
@@ -415,6 +400,16 @@ mod tests {
                 last = at;
             }
         }
+    }
+
+    #[test]
+    fn stacking_bubbles_cannot_push_them_into_the_pill_row() {
+        let clear = Frame { y: 82., w: 520., ..CLEAR };
+        let first = tile(0, 100., 120., 350., 200.);
+        let second = tile(1, 110., 120., 350., 200.);
+        let mut room = Room { clear, tiles: vec![first, second], placed: Vec::new() };
+        room.placed.push(room.bubble(first, grown(first.frame, 6.), SIZE).unwrap());
+        assert!(room.bubble(second, grown(second.frame, 6.), SIZE).is_none());
     }
 
     #[test]
