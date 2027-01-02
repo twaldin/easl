@@ -733,7 +733,7 @@ impl Viewer {
             reveal(self.camera, frame, viewport).offset != self.camera.offset
                 && reveal(self.camera, both, viewport).zoom() == self.camera.zoom()
         });
-        self.show_link_target_in(id, both.unwrap_or(frame), viewport);
+        self.show_link_target_with_prompt(id, both.unwrap_or(frame), window, true);
     }
 }
 

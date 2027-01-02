@@ -239,8 +239,11 @@ impl Viewer {
             .map_or([false; 4], |layout| layout.docks.map(|dock| dock.is_some()));
         top && shows_top || bottom && shows_bottom || left && shows_left || right && shows_right
             // When the toolbar is replaced, the Needs You row starts 12 px into the board.
-            || float && float_room(board, board.y + 12. + f64::from(self.chrome_text().px(26.)),
-                self.composer_dock_height_in(None, Some(board)), self.chrome_text()).is_some()
+            || float && {
+                let [top, bottom] = self.composer_insets(None, board);
+                let pill_bottom = board.y + 12. + f64::from(self.chrome_text().px(26.));
+                float_room(board, pill_bottom.max(board.y + top), bottom, self.chrome_text()).is_some()
+            }
             || prompt && self.composer_visible() && self.mod_prompt_height(board).is_some()
     }
 
@@ -361,13 +364,9 @@ impl Viewer {
         }).absolute().inset_0())
     }
 
-    fn mod_prompt_height(&self, board: Frame) -> Option<Pixels> {
+    pub(super) fn mod_prompt_height(&self, board: Frame) -> Option<Pixels> {
         if self.hide_board_chrome || !self.mod_chrome.occupied[5] { return None }
         prompt_height(board, self.chrome_text())
-    }
-
-    pub(super) fn mod_prompt_height_in(&self, board: Option<Frame>) -> Option<Pixels> {
-        self.mod_prompt_height(board.or_else(|| self.mod_chrome.layout.map(|layout| layout.board))?)
     }
 
     pub(super) fn mod_prompt(&self, cx: &Context<Self>) -> Option<(Pixels, Div)> {
@@ -434,7 +433,8 @@ impl Viewer {
                 // Use the same row as callouts, including when they have to go below the toolbar.
                 let pill_height = f64::from(chrome.px(26.));
                 let (pill_top, _) = viewer.beside_toolbar(board, 12., pill_height, 120.);
-                let Some(room) = float_room(board, pill_top + pill_height, viewer.composer_dock_height(), chrome)
+                let [top, bottom] = viewer.composer_insets(None, board);
+                let Some(room) = float_room(board, (pill_top + pill_height).max(board.y + top), bottom, chrome)
                     else { return Vec::new() };
                 let width = chrome.px(256.).min(pixels(room.w));
                 let height = chrome.px(196.).min(pixels(room.h));

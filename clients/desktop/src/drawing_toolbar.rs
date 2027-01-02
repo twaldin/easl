@@ -113,6 +113,24 @@ impl Viewer {
         if self.hide_board_chrome || self.mod_replaces_tools(viewport) || !bar.fits(viewport) { 0. } else { bar.bottom() - viewport.y }
     }
 
+    /// Where an opt-in top Prompt fits beneath the drawing and away-notice controls.
+    pub(super) fn top_prompt(&self, scene: Option<&easl_desktop::Scene>, viewport: Frame) -> Option<f64> {
+        if super::settings::get().prompt_appearance.edge != super::settings::PromptEdge::Top {
+            return None;
+        }
+        let chrome = self.chrome_text();
+        let bar = Layout::new(viewport, chrome, true, self.styles_apply());
+        let pills = f64::from(chrome.px(26.));
+        let top = if !self.hide_board_chrome && bar.fits(viewport) {
+            bar.bottom() + f64::from(GAP) + pills
+        } else {
+            viewport.y + 12. + pills
+        };
+        let mod_row = self.mod_prompt_height(viewport).map_or(0., f64::from);
+        let room = viewport.y + viewport.h - top - self.tile_bar_height(scene, false) - mod_row;
+        (room >= f64::from(chrome.px(180.))).then_some(top)
+    }
+
     /// What is free in the row of the toolbar, `margin` from it and from the sides of `viewport`, in stretches of
     /// `least` at least, and where in it something `height` high goes. Where there is none, below the toolbar.
     pub(super) fn beside_toolbar(&self, viewport: Frame, margin: f64, height: f64, least: f64) -> (f64, Vec<[f64; 2]>) {
@@ -155,12 +173,13 @@ impl Viewer {
         let toolbar = layout.map(|layout| (self.tools(layout.writable, chrome, cx), layout.styles.map(|_| self.styles(chrome, cx))));
         Some(canvas(move |_, window, cx| {
             // The Prompt measures itself in prepaint, before this sibling.
-            let (dock, replaced) = viewer.upgrade().map_or((0., false), |viewer| {
+            let ([top, bottom], replaced) = viewer.upgrade().map_or(([0.; 2], false), |viewer| {
                 let viewer = viewer.read(cx);
-                (viewer.composer_dock_height(), viewer.mod_replaces_tools(viewport))
+                (viewer.composer_insets(None, viewport), viewer.mod_replaces_tools(viewport))
             });
-            let space = Frame { h: (viewport.h - dock).max(0.), ..viewport };
-            let shown = layout.filter(|bar| !replaced && bar.fits(space));
+            let room = Frame { h: (viewport.h - bottom).max(0.), ..viewport };
+            let space = Frame { y: viewport.y + top, h: (room.h - top).max(0.), ..room };
+            let shown = layout.filter(|bar| !replaced && bar.fits(room));
             let (tools, styles) = toolbar.zip(shown).map_or((None, None), |((tools, styles), layout)| {
                 let mut place = |bar: Div, bounds: Frame| {
                     let mut bar = bar.into_any_element();
