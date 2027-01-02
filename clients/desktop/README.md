@@ -801,6 +801,8 @@ A custom theme is under `custom` in `settings.json`:
 
 `contrast` goes from 0 to 100 and `corners` from 0 to 16. `colors` replaces single colors of this theme. To keep a theme under a name, put what `custom` holds in `themes/NAME.json` beside `settings.json`; it then shows with the others. In a custom or named theme, terminals have the theme's background and text color. Their 16 colors stay those of your Ghostty config, unless the theme sets them.
 
+If an edit is invalid, Desktop uses the last good settings, active theme or shortcuts, including after restart if a backup was saved. **Settings… ▸ Theme ▸ Reset appearance & shortcuts** restores the default appearance and keys without resetting terminal preferences or connections. Replaced files are kept in `.easl-recovery` beside the config files.
+
 ## Build and package locally
 
 From `clients/desktop`, build with Rust 1.100.0:

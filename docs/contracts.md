@@ -1099,11 +1099,11 @@ Stored question answers are normalized when board files are read, snapshots beco
 - **Load cleanup**: before constructing a live board, the host archives saved closed questions whose deadlines have passed. It saves only a changed snapshot, preserving board revision, object revisions, timestamps, status, and answer, without adding an undo step. Recent closed questions retain their remaining delay. Kept questions remain visible.
 - **Needs you**: an open question not past `expiresAt` is a `NeedsYouItem` with reason `.question`, after blocked terminals and before markers, so ⌘J (which gives it the keyboard: 1–9 pick, Return answers, Tab to the note, Esc back) and Go to's flagged rows visit it; `AsksChip` beside the drawing toolbar counts `Board.waitingQuestions` and goes to the next on a click. `object.find` with `type` (and `status`) lists them, oldest first.
 
-## Desktop keyboard settings
+## Desktop settings and shortcuts
 
-The GPUI desktop viewer stores keyboard overrides in `easl/shortcuts.json` under the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). An absolute `EASL_DESKTOP_CONFIG_DIR` overrides the containing `easl` directory. Bindings are per user, not per board, and changes replace the JSON file atomically.
+The GPUI desktop viewer stores `settings.json` in `easl-desktop` on Linux or `EaslDesktop` on macOS and Windows, and keyboard overrides in `easl/shortcuts.json`, under the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). An absolute `EASL_DESKTOP_CONFIG_DIR` overrides both folders. Settings and shortcuts are per user, not per board. Changes use the adjacent `settings.lock` or `shortcuts.lock` and replace the JSON atomically.
 
-If the viewer cannot read or validate the file, it uses defaults without changing the file. **Restore Defaults** explicitly replaces it; other edits are unavailable until then.
+Each folder's `.easl-recovery` holds the last accepted `settings.json` (including the active named theme) or `shortcuts.json`. If a file cannot be read or validated, the viewer uses its last accepted copy, or defaults if none is usable, without changing the file. Valid files work even when no backup can be saved. **Restore Defaults** replaces invalid shortcuts; **Reset appearance & shortcuts** resets appearance and keys, not other settings. Both keep replaced files under `draft-*` in that file's `.easl-recovery`.
 
 ## Ownership rules for slices
 

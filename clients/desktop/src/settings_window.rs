@@ -179,6 +179,7 @@ pub(super) struct SettingsWindow {
     /// The digits typed so far for a color.
     typed: Option<(Seed, String)>,
     error: Option<SharedString>,
+    reset_status: Option<SharedString>,
     scroll: ScrollHandle,
 }
 
@@ -420,13 +421,31 @@ impl SettingsWindow {
                         .child(viewer.setting(row, chrome, cx)))
             })).px_2(),
         };
+        let reset = self.tab == Tab::Theme && viewer.config_dir.is_some() && self.fonts.is_none();
+        let status = settings::get().recovery.clone().or_else(|| self.reset_status.clone());
         let body = div().flex().flex_col().gap_2()
             .child(div().relative().flex_1().min_h_0()
                 .child(div().id("settings-body").size_full().pr_2().overflow_y_scroll().track_scroll(&self.scroll).child(body))
                 .child(scroll_cue(self.scroll.clone())))
+            .children(status.map(|status| {
+                div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(status)
+            }))
             .children(self.error.clone().map(|error| {
                 div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(crate::palette::ERROR)).child(error)
-            }));
+            }))
+            .when(reset, |body| {
+                let ready = viewer.shortcuts.can_restore();
+                let focused = self.at_keys(self.tab.rows().len());
+                let button = super::connect::button("Reset appearance & shortcuts", focused, false)
+                    .id("reset-appearance-shortcuts").h(chrome.px(30.)).text_size(chrome.px(13.))
+                    .when(!ready, |button| button.opacity(0.5))
+                    .when(ready, |button| button.active(|button| button.opacity(0.7))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            viewer.reset_desktop_configuration(cx);
+                        })));
+                body.child(div().flex().flex_none().px_2().pt_2().border_t_1().border_color(rgb(HAIRLINE)).child(button))
+            });
         let close = |viewer: &mut Viewer| viewer.settings_window = None;
         dialog(self.tab, body, chrome, cx, close, close)
     }
@@ -737,7 +756,9 @@ impl Viewer {
         window.keys = false;
         window.typed = None;
         window.cursor = at(window.tab.rows(), &row);
-        if let Ok(settings) = settings::with(changes.clone()) {
+        if settings::get().recovery.is_some() {
+            window.drag = Some((row, changes));
+        } else if let Ok(settings) = settings::with(changes.clone()) {
             window.drag = Some((row, changes));
             settings::install(settings, true);
             settings::dress_window(cx);
@@ -779,30 +800,107 @@ impl Viewer {
         self.change_settings(vec![(path, value)], cx);
     }
 
-    fn change_settings(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
-        match settings::with(changes.clone()) {
-            Ok(settings) => self.show_settings(settings, cx),
-            Err(error) => {
-                if let Some(window) = &mut self.settings_window {
-                    window.failed(error);
+    fn reset_desktop_configuration(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.config_dir.clone() else { return };
+        let Some(shortcut_reset) = self.shortcuts.begin_desktop_reset() else { return };
+        if let Some(window) = &mut self.settings_window {
+            window.error = None;
+            window.typed = None;
+            window.drag = None;
+            window.reset_status = Some("Resetting…".into());
+        }
+        self.setting_write_revision += 1;
+        let revision = self.setting_write_revision;
+        let previous = self.setting_write.take();
+        self.setting_write = Some(cx.spawn(async move |this, cx| {
+            let pending = if let Some(previous) = previous { previous.await } else { Vec::new() };
+            let (appearance, shortcuts, pending) = smol::unblock(move || {
+                let appearance = settings::reset_appearance(&dir, &crate::ghostty::Places::here());
+                let pending = if appearance.is_ok() { Vec::new() } else { pending };
+                (appearance, shortcut_reset.write(), pending)
+            }).await;
+            let _ = this.update(cx, |viewer, cx| {
+                let shortcut_error = shortcuts.as_ref().err().map(|error| format!("Could not reset shortcuts: {error}"));
+                if viewer.shortcuts.finish_save(shortcuts) {
+                    viewer.refresh_shortcut_menu(cx);
                 }
-                return cx.notify();
+                if viewer.setting_write_revision == revision {
+                    let appearance_error = match appearance {
+                        Ok(settings) => {
+                            viewer.show_settings(settings, cx);
+                            None
+                        }
+                        Err(error) => Some(format!("Could not reset appearance: {error}")),
+                    };
+                    if let Some(window) = &mut viewer.settings_window {
+                        window.reset_status = None;
+                        match (appearance_error, shortcut_error) {
+                            (Some(appearance), Some(shortcuts)) => window.failed(format!("{appearance} {shortcuts}")),
+                            (Some(error), None) | (None, Some(error)) => window.failed(error),
+                            (None, None) => window.reset_status = Some("Defaults restored.".into()),
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            pending
+        }));
+        cx.notify();
+    }
+
+    fn change_settings(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
+        if let Some(window) = &mut self.settings_window {
+            window.error = None;
+            window.reset_status = None;
+        }
+        // The file may have been repaired since we last read it, even without a watcher.
+        if settings::get().recovery.is_none() {
+            match settings::with(changes.clone()) {
+                Ok(settings) => self.show_settings(settings, cx),
+                Err(error) => {
+                    if let Some(window) = &mut self.settings_window {
+                        window.failed(error);
+                    }
+                    return cx.notify();
+                }
             }
         }
         let Some(dir) = self.config_dir.clone() else { return };
+        self.setting_write_revision += 1;
+        let revision = self.setting_write_revision;
         let previous = self.setting_write.take();
         self.setting_write = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let written = smol::unblock(move || settings::write(&dir, changes)).await;
-            // What the file says now shows through the watch; here only a failure does.
+            let mut pending = if let Some(previous) = previous { previous.await } else { Vec::new() };
+            pending.retain(|(path, _)| !changes.iter().any(|(changed, _)| path == changed));
+            pending.extend(changes);
+            let (accepted, error, pending) = smol::unblock(move || {
+                let work = pending.iter().filter(|(path, _)| path.first() == Some(&"workPanel")).cloned().collect();
+                match settings::write(&dir, pending) {
+                    Ok(settings) => (Some(settings), None, Vec::new()),
+                    Err(error) => {
+                        let recovered = settings::load(&dir, &crate::ghostty::Places::here()).ok()
+                            .filter(|settings| settings.recovery.is_some());
+                        if recovered.is_some() { (recovered, None, Vec::new()) } else { (None, Some(error), work) }
+                    }
+                }
+            }).await;
             let _ = this.update(cx, |viewer, cx| {
-                if let (Err(error), Some(window)) = (written, &mut viewer.settings_window) {
+                if viewer.setting_write_revision != revision {
+                    return;
+                }
+                if let Some(settings) = accepted
+                    && !viewer.settings_window.as_ref().is_some_and(SettingsWindow::dragged)
+                {
+                    viewer.show_settings(settings, cx);
+                }
+                if let Some(error) = error
+                    && let Some(window) = &mut viewer.settings_window
+                {
                     window.failed(error);
                     cx.notify();
                 }
             });
+            pending
         }));
         cx.notify();
     }
@@ -864,8 +962,10 @@ impl Viewer {
         }
         window.keys = true;
         let rows = window.tab.rows();
-        window.cursor = window.cursor.min(rows.len() - 1);
-        let row = rows[window.cursor];
+        let reset = window.tab == Tab::Theme && self.config_dir.is_some();
+        let end = rows.len() - usize::from(!reset);
+        window.cursor = window.cursor.min(end);
+        let row = rows.get(window.cursor).copied();
         match stroke.key.as_str() {
             "escape" => self.settings_window = None,
             "tab" => {
@@ -874,10 +974,11 @@ impl Viewer {
                 self.show_settings_tab(Tab::ALL[(at + step) % count]);
             }
             "up" => window.cursor = window.cursor.saturating_sub(1),
-            "down" => window.cursor = (window.cursor + 1).min(rows.len() - 1),
-            "enter" | "space" if row.font().is_some() => self.open_fonts(row, cx),
-            "enter" | "space" if let Row::Color(seed) = row => self.type_color(seed),
-            key @ ("left" | "right") if row.slides() => {
+            "down" => window.cursor = (window.cursor + 1).min(end),
+            "enter" | "space" if row.is_none() => self.reset_desktop_configuration(cx),
+            "enter" | "space" if let Some(row) = row.filter(|row| row.font().is_some()) => self.open_fonts(row, cx),
+            "enter" | "space" if let Some(Row::Color(seed)) = row => self.type_color(seed),
+            key @ ("left" | "right") if let Some(row) = row.filter(|row| row.slides()) => {
                 let Some(seeds) = &settings::get().look.seeds else { return };
                 let now = match row {
                     Row::Axis(seed, axis) => seed.slid(window.seed(seed, seeds), axis, seeds.light()),
@@ -888,7 +989,7 @@ impl Viewer {
                 let changes = self.slide_changes(row, (now + if key == "left" { -step } else { step }).clamp(0., 1.));
                 self.change_settings(changes, cx);
             }
-            key @ ("left" | "right" | "enter" | "space") => {
+            key @ ("left" | "right" | "enter" | "space") if let Some(row) = row => {
                 let back = key == "left";
                 let at = if row == Row::TerminalSize {
                     usize::from(!back)

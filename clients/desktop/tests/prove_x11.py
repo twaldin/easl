@@ -3424,7 +3424,7 @@ def prove_connect(box, viewer, easld, receipt, save):
 
         return until("saved recents", proc, probe)
 
-    def lock_contention(proc):
+    def lock_contention(proc, label="recent.lock"):
         pid = str(proc.pid)
         tasks = Path(f"/proc/{pid}/task")
         lock_wait = "locks_lock_inode_wait"
@@ -3441,10 +3441,10 @@ def prove_connect(box, viewer, easld, receipt, save):
                         return main
                 except (FileNotFoundError, ProcessLookupError):
                     continue
-            raise AssertionError("no viewer thread is waiting on recent.lock")
+            raise AssertionError(f"no viewer thread is waiting on {label}")
 
-        main = until("recent.lock contention", proc, probe)
-        require(main != lock_wait, "the viewer's main thread is blocked on recent.lock")
+        main = until(f"{label} contention", proc, probe)
+        require(main != lock_wait, f"the viewer's main thread is blocked on {label}")
         return dict(main_wchan=main, worker_wchan=lock_wait)
 
     with ExitStack() as stack:
@@ -3485,29 +3485,19 @@ def prove_connect(box, viewer, easld, receipt, save):
         details = receipt["connect"] = dict(recents=recents)
         save()
 
-        settings, fields = config / "settings.json", (config / "settings.json").read_bytes()
-        settings.unlink()
-        os.mkfifo(settings)
-
-        def write_late():
-            """The settings come well after the board does. Its first view still has to fit above their footer."""
-            with settings.open("wb") as pipe:
-                until("the board's relay", proc, lambda: require(any(
-                    row["pid"] == call["pid"] and row["request"]["method"] == "board.get"
-                    for call in rows(calls)[known:] for row in rows(traffic)), "the board was not asked for"))
-                time.sleep(0.5)
-                pipe.write(fields)
-
         known, started = len(rows(calls)), time.monotonic()
-        with box.child("connect-restart", viewer, env=env) as (proc, _):
-            late = threading.Thread(target=write_late, daemon=True)
-            late.start()
+        with (config / "settings.lock").open("a+b") as lock, ExitStack() as restart:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proc, _ = restart.enter_context(box.child("connect-restart", viewer, env=env))
             window = Window(box, display, proc)
-            # A bare launch goes back to the host that was left.
+            # Delay settings until the board has been requested, without blocking the main thread.
+            details["startup_settings_lock"] = lock_contention(proc, "settings.lock")
+            until("the board's relay", proc, lambda: require(any(
+                row["pid"] == call["pid"] and row["request"]["method"] == "board.get"
+                for call in rows(calls)[known:] for row in rows(traffic)), "the board was not asked for"))
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            # A bare launch goes back to the host that was left and fits above the loaded footer.
             live(window, "connect-05-reopened-second-board", second, started)
-            late.join()
-            settings.unlink()
-            settings.write_bytes(fields)
             started = time.monotonic()
             window.xdo("key", "ctrl+alt+super+o")
             launcher(window, "connect-05-recents", started, needs_recents=True)
@@ -3549,8 +3539,10 @@ def prove_connect(box, viewer, easld, receipt, save):
             window.xdo("key", "--delay", 25, "Return", "Return")
             live(window, "connect-09-chosen-local", first, started)
             window.quit()
-        # `client-id` names this installation, not a host.
-        written = {path.name for path in no_recents.iterdir()} - {"settings.json", "client-id"}
+        # These are installation and configuration files, not host metadata.
+        written = {path.name for path in no_recents.iterdir()} - {
+            "settings.json", "settings.lock", ".easl-recovery", "agent-guide", "client-id",
+        }
         require(not written, f"--no-recent wrote host metadata: {written}")
         details.update(auto_connected_to_private_socket=True, forced_launcher_with_socket=True, no_recent_writes=True)
 
