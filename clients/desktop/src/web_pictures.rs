@@ -565,6 +565,8 @@ fn private(dir: &Path) -> io::Result<()> {
 fn read(file: &[u8]) -> Option<(Header, Arc<RenderImage>)> {
     let (header, picture) = file.split_at(file.iter().position(|&byte| byte == b'\n')?);
     let header: Header = serde_json::from_slice(header).ok()?;
+    // Places on the page are found in its picture by its size.
+    header.taken.size.iter().all(|side| side.is_finite() && *side > 0.).then_some(())?;
     Some((header, decoded(&picture[1..], ImageFormat::Png, PIXELS)?))
 }
 
@@ -654,6 +656,21 @@ mod tests {
         let store = Store::new(dir.path().to_owned());
         assert_eq!(shades(&store, HERE), []);
         assert!(!store.has(HERE, "obj_a"), "it would be read in every frame");
+    }
+
+    #[test]
+    fn a_picture_of_a_page_without_a_size_is_not_shown() {
+        for size in [[-40., 30.], [40., 0.]] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path().to_owned());
+            store.follow(HERE, ["obj_a"].into_iter());
+            let mut kept = picture(1);
+            kept.taken.size = size;
+            store.put(HERE, "obj_a", kept);
+            smol::block_on(store.stop());
+            let store = Store::new(dir.path().to_owned());
+            assert_eq!(shades(&store, HERE), [], "{size:?}");
+        }
     }
 
     #[test]
