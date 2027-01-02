@@ -2524,7 +2524,7 @@ struct Displayed {
 
 /// Where the chips of a field are on screen, once it has been drawn.
 pub(crate) struct Chips {
-    shown: Shown,
+    shown: Option<Shown>,
     /// Which chip of the whole text each one is, and its bytes in the text that shows.
     places: Vec<(usize, Range<usize>)>,
 }
@@ -2532,7 +2532,7 @@ pub(crate) struct Chips {
 impl Chips {
     /// The chip under `at`.
     pub(crate) fn at(&self, at: Point<Pixels>) -> Option<usize> {
-        let index = self.shown.index(at)?;
+        let index = self.shown.as_ref()?.index(at)?;
         self.places.iter().find(|(_, place)| place.contains(&index)).map(|(chip, _)| *chip)
     }
 }
@@ -2541,6 +2541,11 @@ impl Chips {
 pub(crate) fn render_chips(
     input: &TextInput, composing: Option<Composing>, focused: bool, placeholder: &str, (mark, labels): (char, &[String]),
 ) -> (Div, Chips) {
+    if !focused && input.text.is_empty() && composing.is_none() {
+        let text = div().min_w_0().w_full().truncate().text_color(rgb(MUTED)).child(SharedString::from(placeholder));
+        let chips = Chips { shown: None, places: Vec::new() };
+        return (text, chips);
+    }
     let shown = input.shown();
     let first = input.text[..shown.start].matches(mark).count();
     let replaced = composing.as_ref().map_or(0..0, |composing| composing.at.clone());
@@ -2559,7 +2564,7 @@ pub(crate) fn render_chips(
         .collect();
     let highlights = combine_highlights(field.highlights, numbers).collect();
     let text = ZoomText::new(field.text, 1.).highlights(highlights).chips(places.clone()).links(places.clone());
-    let chips = Chips { shown: text.shown(), places: chips.into_iter().zip(places).collect() };
+    let chips = Chips { shown: Some(text.shown()), places: chips.into_iter().zip(places).collect() };
     let text = caret(text, focused.then_some(field.caret)).text_color(rgb(if field.placeholding { MUTED } else { INK }));
     (around(input, text, 1.), chips)
 }

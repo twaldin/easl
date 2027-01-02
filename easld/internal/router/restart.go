@@ -20,7 +20,7 @@ import (
 // does. The caller holds the lock and has made the restart's first checks. rid is the request's
 // id: the relaunch's record and the reply that says it went are measured before the terminal is
 // held or the job queued, and again before the kill.
-func (r *Router) restartOwned(rid any, b *board.Board, terminal model.Object, mode string, args []string, force bool) (any, error) {
+func (r *Router) restartOwned(rid any, b *board.Board, terminal model.Object, mode string, args []string, force, viewer bool) (any, error) {
 	agent := asMap(terminal.Props["agent"])
 	// A fresh default shell has neither an agent nor a command; Spawn handles its empty argv.
 	launch, _ := relaunchOf(terminal, mode, args)
@@ -28,7 +28,12 @@ func (r *Router) restartOwned(rid any, b *board.Board, terminal model.Object, mo
 	tile := terminal.ID
 	// Refuse an unsendable relaunch before holding or killing the terminal. The lifecycle
 	// worker checks again, as what came meanwhile may have grown it.
-	if err := b.CheckWrite(func() error { return b.RestartedAgent(tile, launch.Command, relaunched) }, r.restartReply(rid, b, tile, launch.Argv)); err != nil {
+	if err := b.CheckWrite(func() error {
+		if viewer {
+			return nil
+		}
+		return b.RestartedAgent(tile, launch.Command, relaunched)
+	}, r.restartReply(rid, b, tile, launch.Argv)); err != nil {
 		return nil, err
 	}
 	r.restartSeq++
@@ -36,7 +41,7 @@ func (r *Router) restartOwned(rid any, b *board.Board, terminal model.Object, mo
 	r.restarts[tile] = op
 	var failure error
 	var result map[string]any
-	r.queueSession(func() { result, failure = r.relaunch(rid, b, tile, launch, relaunched, force) })
+	r.queueSession(func() { result, failure = r.relaunch(rid, b, tile, launch, relaunched, force, viewer) })
 	queued := r.queuedSessions()
 	r.reg.Mu.Unlock()
 	r.waitSessions(queued)
@@ -44,7 +49,9 @@ func (r *Router) restartOwned(rid any, b *board.Board, terminal model.Object, mo
 	if r.restarts[tile] == op {
 		delete(r.restarts, tile)
 	}
-	b.AgentRestartEnded(tile)
+	if !viewer {
+		b.AgentRestartEnded(tile)
+	}
 	r.serveInbox(tile, b)
 	if failure != nil {
 		return nil, failure
@@ -61,6 +68,9 @@ func (r *Router) restartOwned(rid any, b *board.Board, terminal model.Object, mo
 func relaunchOf(terminal model.Object, mode string, args []string) (session.Relaunch, bool) {
 	agent := asMap(terminal.Props["agent"])
 	kind, _ := agent["kind"].(string)
+	if board.OwnerViewerCommand(terminal) {
+		kind = "" // Never infer an agent to launch when the command is an owner viewer.
+	}
 	resumed := ""
 	if mode == "resume" {
 		resumed = session.ResumedSession(agent)
@@ -111,7 +121,7 @@ func (r *Router) restartReply(rid any, b *board.Board, tile string, argv []strin
 // session, logged in its board's history as a failed start is. Relaunched, it answers with the
 // result measured with the record of the relaunch, as that record left the tile: what comes to
 // the tile while it starts doesn't grow the reply past what was measured.
-func (r *Router) relaunch(rid any, b *board.Board, tile string, launch session.Relaunch, agent any, force bool) (map[string]any, error) {
+func (r *Router) relaunch(rid any, b *board.Board, tile string, launch session.Relaunch, agent any, force, viewer bool) (map[string]any, error) {
 	// Checked again at the kill: a turn, prompt or draft that came since would be lost too.
 	r.reg.Mu.Lock()
 	err := r.restartable(b, tile, force)
@@ -119,9 +129,14 @@ func (r *Router) relaunch(rid any, b *board.Board, tile string, launch session.R
 	reply := r.restartReply(rid, b, tile, launch.Argv)
 	if err == nil {
 		// One easld couldn't record or send ends nothing.
-		err = b.CheckWrite(func() error { return b.RestartedAgent(tile, launch.Command, agent) }, reply)
+		err = b.CheckWrite(func() error {
+			if viewer {
+				return nil
+			}
+			return b.RestartedAgent(tile, launch.Command, agent)
+		}, reply)
 	}
-	if err == nil {
+	if err == nil && !viewer {
 		// From the kill until the relaunch is recorded, the killed agent's release waits for that
 		// record, which replaces it, so the tile keeps showing its lifecycle (an unseen done
 		// stays: Board.RestartedAgent). A restart ending without it applies it (restartOwned).
@@ -160,15 +175,19 @@ func (r *Router) relaunch(rid any, b *board.Board, tile string, launch session.R
 		// the queue; there is nothing to relaunch into.
 		return nil, fail(api.CodeNotFound, "terminal %s was closed while it restarted: nothing was relaunched", tile)
 	}
-	b.EndAgentSession(tile)
-	delete(r.pendingPrompts, tile)
+	if !viewer {
+		b.EndAgentSession(tile)
+		delete(r.pendingPrompts, tile)
+	}
 	// Recorded as an API write (Board.Sending), with the reply that says it went, as the record
 	// leaves the tile: one easld couldn't send is refused, and nothing is relaunched, as when the
 	// record fails.
 	var result map[string]any
 	err = b.Sending(func() error {
-		if err := b.RestartedAgent(tile, launch.Command, agent); err != nil {
-			return err
+		if !viewer {
+			if err := b.RestartedAgent(tile, launch.Command, agent); err != nil {
+				return err
+			}
 		}
 		result = restartResult(r.agentEntry(b.Objects()[tile], b), launch.Argv)
 		return nil

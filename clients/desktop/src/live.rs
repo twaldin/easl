@@ -1,6 +1,6 @@
 use super::{
     AnswerRequests, Answers, BoardTarget, BoardUpdate, ClipboardObject, Edit, EditAction, EditOutcome, Link, Listing,
-    NOTE_ID, NoteText, OpenBoard, Opened, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
+    NOTE_ID, NoteText, ClosedBoard, HostBoards, OpenBoard, Opened, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
     Worktree, WriteReply, answer_channel, answer_request, check_line, decode_answered, decode_changes, decode_edit,
     decode_clipboard_object, decode_note, decode_stack, edit_request, io_error,
     note_request, seen_request, stack_request,
@@ -413,7 +413,7 @@ enum SeenReply {
 }
 
 enum Command {
-    List(Sender<Result<Vec<OpenBoard>, TransportError>>),
+    List(Sender<Result<HostBoards, TransportError>>),
     Open(String, WriteReply<Opened>),
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
@@ -436,6 +436,11 @@ impl Host {
     /// The boards open on the host, in its order. A refusal is a [`TransportError::Server`], and
     /// leaves the link as it was.
     pub async fn list(&self) -> Result<Vec<OpenBoard>, TransportError> {
+        self.boards().await.map(|boards| boards.open)
+    }
+
+    /// The host's boards, open and closed. It fails as [`Self::list`] does.
+    pub async fn boards(&self) -> Result<HostBoards, TransportError> {
         let (reply, listed) = smol::channel::bounded(1);
         let _ = self.commands.send(Command::List(reply)).await;
         listed
@@ -2167,7 +2172,7 @@ impl Follow<'_> {
                         .send(BoardUpdate::RestoreRefused { root, message })
                         .await;
                 }
-                let first = listing.boards.into_iter().next();
+                let first = listing.boards.open.into_iter().next();
                 if let Some(board) = &first {
                     self.select(board.id.clone());
                 }
@@ -2590,7 +2595,7 @@ impl Follow<'_> {
 }
 
 struct BoardListing {
-    boards: Vec<OpenBoard>,
+    boards: HostBoards,
     refused: Vec<RestoreRefusal>,
 }
 
@@ -2606,8 +2611,11 @@ struct BoardInfo {
     title: Option<String>,
     root: Option<String>,
     objects: Option<u64>,
-    #[serde(default)]
-    open: bool,
+    /// Only a listing says it. A board is closed only if the host says it is not open.
+    open: Option<bool>,
+    /// When the board was last saved. Only orders the closed boards, so any type passes.
+    #[serde(rename = "updatedAt")]
+    updated: Option<serde_json::Value>,
     #[serde(default)]
     closed: bool,
     #[serde(default)]
@@ -2636,7 +2644,7 @@ impl BoardInfo {
     }
 }
 
-/// The boards open on the host, in its order, and any restore refusals needed for discovery.
+/// The host's boards that this client can show, and any restore refusals needed for discovery.
 fn decode_boards(reply: Reply<'_>, discover: bool) -> Result<BoardListing, TransportError> {
     #[derive(Deserialize)]
     struct Listing<'a> {
@@ -2653,18 +2661,29 @@ fn decode_boards(reply: Reply<'_>, discover: bool) -> Result<BoardListing, Trans
         }
         _ => Vec::new(),
     };
-    let boards = boards
-        .into_iter()
-        .filter(|listed| {
-            listed.open
-                && !listed.closed
-                && !listed.archived
-                && !listed.remote
-                && !listed.board.is_empty()
-        })
-        .map(BoardInfo::into_open_board)
-        .collect();
-    Ok(BoardListing { boards, refused })
+    let (mut open, mut closed) = (Vec::new(), Vec::new());
+    for listed in boards {
+        if listed.closed || listed.archived || listed.remote || listed.board.is_empty() {
+            continue;
+        }
+        match listed.open {
+            Some(true) => open.push(listed.into_open_board()),
+            Some(false) => closed.push(listed),
+            None => {}
+        }
+    }
+    closed.sort_by(|a, b| saved(b).cmp(&saved(a)));
+    let closed = closed.into_iter().filter_map(|listed| {
+        let OpenBoard { id, title, root, objects } = listed.into_open_board();
+        let root = root.filter(|root| !root.is_empty())?;
+        Some(ClosedBoard { id, title, root, objects })
+    }).collect();
+    Ok(BoardListing { boards: HostBoards { open, closed }, refused })
+}
+
+/// ISO 8601 times of one host, which sort as text.
+fn saved(board: &BoardInfo) -> Option<&str> {
+    board.updated.as_ref()?.as_str()
 }
 
 fn decode_opened(reply: Reply<'_>, _: &str) -> Result<Opened, TransportError> {

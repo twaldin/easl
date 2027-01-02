@@ -336,7 +336,7 @@ The same commands are in **File**. **Close Window** (Shift+Cmd+W on macOS) close
 
 Ctrl+W (Cmd+W) with nothing selected closes the board's tab in this window alone. With tiles selected it [closes those](#close-tiles).
 
-SSH and custom relay connections can switch between already open boards. The local controls never send a local folder path to a remote host.
+Over SSH or a custom relay, the picker also lists the boards that the host has saved and closed, after the open ones, marked **Not open**, the most recently saved first. Choosing one opens it on the host, or shows the host's reason for refusing. The app asks for it by the folder path that the host listed. It never sends a local folder path to a remote host. A board whose folder is gone is not listed, and a tab of the last session never opens its board by itself.
 
 ### Recover a refused board
 
@@ -616,7 +616,7 @@ In a terminal, Ctrl+W belongs to the shell on Linux and Windows. Press Ctrl+Shif
 
 An intervening host edit or deletion can cancel the drag or cause the host to refuse the release. The footer reports the outcome and the viewer shows the host's geometry. If the connection ends before the reply arrives, the viewer does not retry the write. Reconnect to see what the host saved.
 
-Use **+**, `b`, or **File ▸ Open Board…** to list open boards on the connected host. Type to filter by title or ID. Right-click a tab to close it or the others, or to copy the path of its folder. A middle click closes a tab too. Move with ↑/↓ or Ctrl+P/Ctrl+N (`k`/`j` with an empty filter), then press Enter or click a board. Press Esc or click outside to dismiss. The first visit fits the board if no viewport was saved.
+Use **+**, `b`, or **File ▸ Open Board…** to list the boards open on the connected host, and over SSH or a relay [its closed boards](#manage-local-boards) too. Type to filter by title or ID. Right-click a tab to close it or the others, or to copy the path of its folder. A middle click closes a tab too. Move with ↑/↓ or Ctrl+P/Ctrl+N (`k`/`j` with an empty filter), then press Enter or click a board. Press Esc or click outside to dismiss. The first visit fits the board if no viewport was saved.
 
 Board picker shortcuts don't take keys away from the ask composer. An answer draft stays with its board; review it if the board or ask changed before sending.
 

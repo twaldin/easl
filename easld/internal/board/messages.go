@@ -166,7 +166,8 @@ type Bounce struct {
 func TakesMessages(terminal model.Object) bool {
 	agent, _ := terminal.Props["agent"].(map[string]any)
 	version, _ := TruncInt(agent["protocol"])
-	return Drains(terminal) && version >= 1
+	return version >= 1 && RunsAgent(terminal) && !NotifyingReports(terminal) &&
+		(agent["kind"] != managedOMP || !ManagedLeaseExpired(terminal, time.Now()))
 }
 
 // PageDataProtocol is the inbox protocol that explicitly reads page data (agent.inbox without

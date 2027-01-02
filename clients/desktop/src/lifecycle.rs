@@ -206,7 +206,8 @@ impl Lifecycle {
         self.0.push_back(Dialog::Refused { root, message });
     }
 
-    pub(super) fn render(&self, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Option<Div> {
+    /// `local`: folders of this machine can be opened on the host, so it offers to open another.
+    pub(super) fn render(&self, local: bool, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Option<Div> {
         let (title, message) = match self.0.front()? {
             Dialog::Pending(title) => {
                 return Some(modal(
@@ -247,11 +248,13 @@ impl Lifecycle {
                 viewer.retry_board(cx);
             }));
         }
-        buttons = buttons
-            .child(click("Open another…", false, chrome, cx, |viewer, window, cx| {
+        if local {
+            buttons = buttons.child(click("Open another…", false, chrome, cx, |viewer, window, cx| {
                 viewer.lifecycle.0.clear();
                 viewer.board_action(Action::Open, window, cx);
-            }))
+            }));
+        }
+        buttons = buttons
             .child(click("Dismiss", false, chrome, cx, |viewer, _, cx| {
                 viewer.dismiss_board();
                 cx.notify();

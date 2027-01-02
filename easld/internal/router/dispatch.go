@@ -258,8 +258,9 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 			thinking = &s
 		}
 		result := map[string]any{}
+		lease, _ := model.Int(p["lease"])
 		if err := b.Sending(func() error {
-			return b.ReportSession(tile, kind, sid, spath, agentModel, thinking)
+			return b.ReportSession(tile, kind, sid, spath, agentModel, thinking, lease)
 		}, replyLine(rid, &result)); err != nil {
 			return nil, err
 		}
@@ -281,7 +282,12 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 			return nil, err
 		}
 		result := map[string]any{}
-		if err := b.Sending(func() error { return b.ReleaseAgent(tile) }, replyLine(rid, &result)); err != nil {
+		kind, err := str(p, "kind")
+		if err != nil {
+			return nil, err
+		}
+		lease, _ := model.Int(p["lease"])
+		if err := b.Sending(func() error { return b.ReleaseParams(tile, kind, lease) }, replyLine(rid, &result)); err != nil {
 			return nil, err
 		}
 		return result, nil

@@ -47,7 +47,10 @@ export type Item =
   | { type: "row"; items: Item[] }
   | { type: "column"; items: Item[] }
   | { type: "rule" }
-  /** Live names and states on this window's current board. Not passed to the mod's JavaScript. */
+  /**
+   * Live names and states on this window's current board. Not passed to the mod's JavaScript.
+   * Clicking a row, or choosing it with F6, visits and focuses its terminal on this board.
+   */
   | { type: "agents"; prefix?: string; limit?: number };
 
 /** What a button does when the user presses it. All but `set` need their permission in the list. */

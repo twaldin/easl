@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "a6da23327531ca43"
+    static let schemaHash = "91433c3e5bbb743c"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels", "board", "opening", "rev"], ["id", "maxPixels"]),
@@ -50,14 +50,14 @@ enum ApiParams {
         "tray.unstage": (["id"], ["id"]),
         "tray.drain": (["board", "caller", "peek", "prompt"], []),
         "tray.commit": (["board", "ids"], ["ids"]),
-        "agent.report": (["tile", "kind", "state", "message", "seq", "source", "call", "final", "serial", "error", "turnOutcome", "turnEndedAt", "protocol", "draft", "pid"], ["tile", "kind", "state"]),
-        "agent.report_session": (["tile", "kind", "sessionId", "sessionPath", "model", "thinking"], ["tile", "kind"]),
-        "agent.release": (["tile", "kind", "source"], ["tile", "kind"]),
+        "agent.report": (["tile", "kind", "state", "message", "seq", "source", "call", "final", "serial", "error", "turnOutcome", "turnEndedAt", "protocol", "draft", "pid", "lease", "terminalInput"], ["tile", "kind", "state"]),
+        "agent.report_session": (["tile", "kind", "sessionId", "sessionPath", "model", "thinking", "lease"], ["tile", "kind"]),
+        "agent.release": (["tile", "kind", "source", "lease"], ["tile", "kind"]),
         "agent.list": ([], []),
         "agent.prompt": (["target", "board", "text", "mentions", "staged", "viewer", "caller", "from", "when", "message", "force", "composer", "submission", "reconcile", "answer"], ["target", "text"]),
         "agent.wait": (["target", "caller", "until", "timeoutMs"], ["target"]),
         "agent.read": (["target", "caller", "lines", "since", "block", "final"], ["target"]),
-        "agent.inbox": (["tile", "protocol", "wakeOnly", "ack", "noticeAck", "started", "waitMs"], ["tile"]),
+        "agent.inbox": (["tile", "lease", "protocol", "wakeOnly", "ack", "noticeAck", "started", "waitMs"], ["tile"]),
         "agent.restart": (["target", "caller", "mode", "args", "force"], ["target", "mode"]),
         "page.send": (["id", "board", "opening", "payload", "submit", "gesture"], ["id"]),
         "follow.report": (["tile", "path", "range", "changes", "action"], ["tile", "path", "action"]),

@@ -139,7 +139,7 @@ func SkipsDrain(text string, terminal model.Object) bool {
 	switch kind {
 	case "claude", "codex", "gemini":
 		return first == '/' || first == '!'
-	case "omp":
+	case "omp", "omp-managed":
 		return first == '/' || first == '!' || first == '$'
 	default:
 		return false

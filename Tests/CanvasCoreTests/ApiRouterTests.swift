@@ -712,6 +712,21 @@ final class ApiRouterTests {
         #expect(board.tray.isEmpty)
     }
 
+    @Test func selectingAManagedViewerDoesNotGiveItsOwnerTheUnaddressedTray() async throws {
+        let owner = terminal()
+        let target = terminal()
+        _ = try board.update(owner, props: .object(["command": .array(["tstack-v2", "owner", "terminal", "project"])]))
+        showTray(to: owner)
+        try board.stage(.object(target))
+        let client = try connect()
+        let held = try #require(try await call(client, "tray.drain", ["caller": .string(owner)])["result"])
+        #expect(held["mentions"] == .array([]))
+        #expect(held["held"] == .number(1))
+        #expect(board.tray.count == 1)
+        let drained = try #require(try await call(client, "tray.drain", [:])["result"])
+        #expect(drained["mentions"]?.array?.count == 1)
+    }
+
     @Test func withNoTargetShownEveryCallerTerminalIsHeldBack() async throws {
         let a = terminal()
         _ = terminal()

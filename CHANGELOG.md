@@ -2,6 +2,23 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.31
+
+**Fixed**
+- Fitted boards stop repeatedly redrawing previews of the same HTML tiles.
+- Status bubbles and pills stay clear of the tools and Prompt on narrow and read-only boards. A lone pill keeps as much of its tile name as fits.
+- An empty, narrow Prompt shows the beginning of its hint instead of the last wrapped word.
+
+## desktop-v0.3.30
+
+**Fixed**
+- Crowded status bubbles turn into pills rather than covering the drawing tools or the pills already there.
+
+## desktop-v0.3.29
+
+**Fixed**
+- Top status and ask pills move cleanly below the drawing toolbar (and its styles bar) when the canvas is too narrow for them beside it, and keep clear spacing from the toolbar and each other at every window width.
+
 ## desktop-v0.3.28
 
 **Added**
