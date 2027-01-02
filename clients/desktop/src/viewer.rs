@@ -101,7 +101,6 @@ mod confirm;
 #[path = "connect.rs"]
 mod connect;
 pub(crate) use connect::atomic_private_write;
-#[cfg(unix)]
 pub(crate) use connect::config_dir;
 #[path = "file_open.rs"]
 mod file_open;
