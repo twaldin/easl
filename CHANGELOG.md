@@ -5,7 +5,7 @@ Each version's section is its GitHub release's notes.
 ## desktop-v0.3.31
 
 **Fixed**
-- Fitted boards stop repeatedly redrawing previews of the same HTML and browser tiles.
+- Fitted boards stop repeatedly redrawing previews of the same HTML tiles.
 - Status bubbles and pills stay clear of the tools and Prompt on narrow and read-only boards. A lone pill keeps as much of its tile name as fits.
 - An empty, narrow Prompt shows the beginning of its hint instead of the last wrapped word.
 
