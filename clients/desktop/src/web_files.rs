@@ -7,7 +7,7 @@ use gpui::SharedString;
 use std::{
     env, fs,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::Arc,
 };
 
@@ -128,6 +128,13 @@ fn opened(path: &Path) -> Result<(fs::File, PathBuf), Missing> {
     Ok((file, place))
 }
 
+/// Whether `path` may be opened. On Windows only one on a drive: to open `\\server\share` is to
+/// sign in to that server, and `\\.\name` is a device.
+pub(super) fn on_a_drive(path: &Path) -> bool {
+    !cfg!(windows) || matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
 fn small_text(path: &Path) -> Option<String> {
     let mut text = String::new();
     opened(path).ok()?.0.take(4096).read_to_string(&mut text).ok()?;
@@ -149,8 +156,10 @@ fn repository(dir: &Path) -> Option<PathBuf> {
     if !kind.is_file() {
         return None;
     }
-    let git = fs::canonicalize(link.parent()?.join(small_text(&link)?.strip_prefix("gitdir:")?.trim())).ok()?;
-    let listed = fs::canonicalize(git.join(small_text(&git.join("gitdir"))?.trim())).ok()?;
+    // What these two files name may be anywhere.
+    let real = |path: PathBuf| on_a_drive(&path).then(|| fs::canonicalize(path).ok())?;
+    let git = real(link.parent()?.join(small_text(&link)?.strip_prefix("gitdir:")?.trim()))?;
+    let listed = real(git.join(small_text(&git.join("gitdir"))?.trim()))?;
     let worktrees = git.parent()?;
     (listed == link && worktrees.file_name()? == "worktrees").then(|| worktrees.parent().map(Path::to_owned))?
 }
@@ -158,6 +167,9 @@ fn repository(dir: &Path) -> Option<PathBuf> {
 /// The real directory of `root`, if it is in the board's own or in a worktree of its repository.
 /// The host checks only how a tile spells its root, which may go through a link.
 fn real_root(board: &str, root: &str) -> Result<PathBuf, Missing> {
+    if !on_a_drive(Path::new(board)) || !on_a_drive(Path::new(root)) {
+        return Err(Missing::Refused);
+    }
     let board = fs::canonicalize(board).map_err(|_| Missing::NotFound)?;
     let root = fs::canonicalize(root).map_err(|_| Missing::NotFound)?;
     if root.starts_with(&board) || repository(&root).is_some_and(|shared| repository(&board) == Some(shared)) {
@@ -168,7 +180,11 @@ fn real_root(board: &str, root: &str) -> Result<PathBuf, Missing> {
 }
 
 fn confined(root: &Path, path: &Path) -> Result<File, Missing> {
-    let (file, place) = opened(&root.join(path))?;
+    let path = root.join(path);
+    if !on_a_drive(&path) {
+        return Err(Missing::Refused);
+    }
+    let (file, place) = opened(&path)?;
     if !place.starts_with(root) {
         return Err(Missing::Refused);
     }
@@ -349,7 +365,8 @@ pub(super) async fn video_file(
     if link.on_this_machine() {
         let path = media_file(path).ok_or("Not a file in the board's folder")?.into_owned();
         let root = root.to_owned();
-        return smol::unblock(move || confined(&real_root(&root, &root)?, Path::new(&path))).await
+        // A `file:` URL of Windows leaves a `/` before the drive.
+        return smol::unblock(move || confined(&real_root(&root, &root)?, whole(&path).unwrap_or(Path::new(&path)))).await
             .map_err(|error| say(error).into());
     }
     let from = (link.clone(), board.0.to_owned(), board.1.map(str::to_owned), path.to_owned());
@@ -443,6 +460,40 @@ mod tests {
             assert!(page_file(root, root, path).is_err(), "{path}");
         }
         assert_eq!(whole("/C:/Temp/a.png"), Some(Path::new("C:/Temp/a.png")));
+    }
+
+    /// Windows signs in to the server of a share that it opens, and a tile's path and root are
+    /// whatever its author wrote.
+    #[cfg(windows)]
+    #[test]
+    fn a_tile_opens_only_files_on_this_machines_drives() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp4"), "video").unwrap();
+        let root = dir.path().to_str().unwrap();
+        let real = real_root(root, root).unwrap();
+        // `.invalid` names no server, so nothing goes over the network.
+        let url = media_file("file:////easl.invalid/share/x.mp4").unwrap();
+        let shares = [r"\\easl.invalid\share\x.mp4", "//easl.invalid/share/x.mp4", r"\\?\UNC\easl.invalid\share\x.mp4", r"\\.\pipe\x", &url];
+        for path in shares {
+            assert!(matches!(confined(&real, Path::new(path)), Err(Missing::Refused)), "{path}");
+        }
+        assert!(matches!(real_root(root, r"\\easl.invalid\share"), Err(Missing::Refused)));
+        for path in ["a.mp4", dir.path().join("a.mp4").to_str().unwrap()] {
+            assert!(confined(&real, Path::new(path)).is_ok(), "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_video_on_this_machine_may_be_named_by_its_url() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp4"), "video").unwrap();
+        let root = dir.path().to_str().unwrap();
+        let link = easl_desktop::Relay::local(&dir.path().join("easld.exe"), &dir.path().join("easl.sock")).unwrap();
+        let (lease, _told) = Lease::fake(dir.path());
+        let url = format!("file:///{}", dir.path().join("a.mp4").to_str().unwrap().replace('\\', "/"));
+        let file = smol::block_on(video_file(&Link::Relay(link), ("brd", None), root, &url, &lease, 100, |_| ()));
+        assert!(file.is_ok(), "{url}");
     }
 
     #[cfg(unix)]

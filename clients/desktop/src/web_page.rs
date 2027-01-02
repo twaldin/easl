@@ -6,7 +6,7 @@ use super::web_engine::{
     Budget, Engine, Event, Fault, Lease, ORIGIN, Page, REDRAWN, RENDERED, RESIZED, Share, TALLEST, View, bordered, input, picture,
     within,
 };
-use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, video_file};
+use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, on_a_drive, video_file};
 use super::web_message::{
     EXCERPT_BYTES, Gesture, Message, PAYLOAD_BYTES, Permit, Place, Reply, Target, allowed_host, excerpt, refused,
     set_state, submit,
@@ -1035,7 +1035,8 @@ impl Session {
 
     /// `path` as it was at `commit`, on a board whose files are on this machine.
     async fn committed(&self, root: &str, commit: &str, path: &str) -> Result<Vec<u8>, Missing> {
-        if !self.source.link.on_this_machine() || commit.starts_with('-') {
+        // `git` opens the root, which the tile names.
+        if !self.source.link.on_this_machine() || !on_a_drive(std::path::Path::new(root)) || commit.starts_with('-') {
             return Err(Missing::NotFound);
         }
         blob(root, commit, path).await
@@ -2030,7 +2031,7 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
     Fault::Gone
 }
 
-/// Pages of a browser that is not there. Links to this machine, and browsers, are only on Unix.
+/// Pages of a browser that is not there.
 #[cfg(test)]
 mod session_tests {
     use super::super::web_engine::{Queued, sent};
@@ -2341,9 +2342,9 @@ mod session_tests {
         });
     }
 
-    #[cfg(unix)]
     /// What the page hears of each of its messages, with a click before those that have one, and what the host
     /// was asked, which answers with `answers`.
+    #[cfg(unix)]
     fn talk(messages: Vec<(bool, Value)>, answers: Vec<Value>) -> (Vec<Reply>, Vec<Value>) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("s");
